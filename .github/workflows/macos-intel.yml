@@ -1,0 +1,105 @@
+name: macOS Intel (Big Sur)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-intel:
+    runs-on: macos-15-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CARGO_TARGET_DIR: target
+      RUST_TARGET: x86_64-apple-darwin
+      RUST_TOOLCHAIN: "1.101.0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inspect runner
+        run: |
+          uname -m
+          test "$(uname -m)" = x86_64
+          sw_vers
+          df -h .
+          xcodebuild -version
+          xcrun --show-sdk-version
+          xcrun clang --version
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$RUST_TARGET"
+          rustc "+$RUST_TOOLCHAIN" -vV
+          cargo "+$RUST_TOOLCHAIN" -V
+
+      - name: Check GPUI Metal shader features
+        run: |
+          cargo "+$RUST_TOOLCHAIN" tree --locked --target "$RUST_TARGET" \
+            -e features -i gpui-pre-apple | tee "$RUNNER_TEMP/gpui-apple-features.txt"
+          grep -F 'gpui-pre-apple feature "runtime_shaders"' "$RUNNER_TEMP/gpui-apple-features.txt"
+
+      - name: Build Intel release
+        run: cargo "+$RUST_TOOLCHAIN" build --release --locked --target "$RUST_TARGET"
+
+      - name: Assemble and verify app bundle
+        run: |
+          app=dist/RustTube.app
+          plist="$app/Contents/Info.plist"
+          executable="$app/Contents/MacOS/rusttube"
+          built_binary="$CARGO_TARGET_DIR/$RUST_TARGET/release/rusttube"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          install -m 755 "$built_binary" "$executable"
+          cp packaging/macos/Info.plist "$plist"
+          cp packaging/macos/rusttube.icns LICENSE "$app/Contents/Resources/"
+          cp third_party/smarttube-subtitles/LICENSE-* "$app/Contents/Resources/"
+
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          cmp "$built_binary" "$executable"
+          plutil -lint "$plist"
+          test "$(plutil -extract CFBundleExecutable raw -o - "$plist")" = rusttube
+          test "$(plutil -extract CFBundlePackageType raw -o - "$plist")" = APPL
+          test "$(plutil -extract CFBundleIconFile raw -o - "$plist")" = rusttube.icns
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" = "$version"
+          test "$(plutil -extract CFBundleVersion raw -o - "$plist")" = "$version"
+          test "$(plutil -extract LSMinimumSystemVersion raw -o - "$plist")" = "$MACOSX_DEPLOYMENT_TARGET"
+
+          file "$executable"
+          test "$(lipo -archs "$executable")" = x86_64
+          xcrun vtool -show-build "$executable" | tee "$RUNNER_TEMP/rusttube-build-version.txt"
+          awk -v target="$MACOSX_DEPLOYMENT_TARGET" '
+            $1 == "platform" && $2 == "MACOS" { macos = 1 }
+            $1 == "minos" && $2 == target { minimum = 1 }
+            END { exit !(macos && minimum) }
+          ' "$RUNNER_TEMP/rusttube-build-version.txt"
+
+          # libmpv is loaded at runtime and must be supplied separately for playback.
+          otool -L "$executable" | tee "$RUNNER_TEMP/rusttube-dependencies.txt"
+          awk '
+            NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {
+              print "Unexpected linked dependency: " $0
+              failed = 1
+            }
+            END { exit (NR < 2 || failed) }
+          ' "$RUNNER_TEMP/rusttube-dependencies.txt"
+
+      - name: Archive app and verify checksum
+        working-directory: dist
+        run: |
+          archive=RustTube-macos-x86_64.tar.gz
+          tar -czf "$archive" RustTube.app
+          shasum -a 256 "$archive" > "$archive.sha256"
+          shasum -a 256 -c "$archive.sha256"
+          ls -lh "$archive" "$archive.sha256"
+          df -h .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-x86_64
+          path: |
+            dist/RustTube-macos-x86_64.tar.gz
+            dist/RustTube-macos-x86_64.tar.gz.sha256
+          if-no-files-found: error
