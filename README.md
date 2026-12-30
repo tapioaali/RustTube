@@ -192,6 +192,10 @@ If something doesn't work, please [open an issue](https://github.com/amitskr/Rus
    ```sh
    brew install mpv
    ```
+   If Homebrew libmpv is absent, RustTube also falls back to the complete
+   libmpv stack inside an installed IINA app at `~/Applications/IINA.app` or
+   `/Applications/IINA.app` (including normal Finder launches; see
+   [macOS libmpv discovery](docs/macos-libmpv-discovery.md)).
 4. *(Optional, for high-res downloads)*:
    ```sh
    brew install yt-dlp ffmpeg

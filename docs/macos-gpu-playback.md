@@ -108,6 +108,10 @@ and the locally generated fixtures. Do not install system packages or modify
 system settings. The new binary must be built by free CI (Intel Big Sur
 workflow) or on a separate Mac; the target itself has no Rust toolchain.
 
+On macOS, normal launches also discover libmpv from installed IINA bundles;
+see [macOS libmpv discovery](macos-libmpv-discovery.md). The checks below use
+the existing isolated stack for repeatable GPU tests.
+
 Manual checks after launch with `DYLD_LIBRARY_PATH=$HOME/rt133.4yNdUv/stack`:
 
 1. Enable the preference and restart RustTube, then play an H.264 fixture;

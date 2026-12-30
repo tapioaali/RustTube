@@ -22,8 +22,9 @@ launch the app unless `--launch` is explicitly requested. `--rollback` restores
 the one retained previous development build; `--status` reports current and
 previous commits read-only. An unreachable/asleep Mac exits 3 with
 `DEPLOY_STATUS=skipped-unreachable` and preserves the artifact (build success is
-separate); auth/host-key/config errors are hard failures. Playback from a normal
-Finder launch still depends on #143 for libmpv discovery; never bypass
+separate); auth/host-key/config errors are hard failures. Normal Finder-launch
+libmpv discovery, including the IINA fallback added for #143, is documented in
+[docs/macos-libmpv-discovery.md](docs/macos-libmpv-discovery.md); never bypass
 Gatekeeper or system security settings. See `DOCKER-BUILD.md` for artifact
 forms, exact status/exit semantics, manual rollback and the existing test-only
 scratch/`DYLD_LIBRARY_PATH` workaround.

@@ -497,14 +497,16 @@ and keeps the former current app as the new previous deployment. The stable app
 path is suitable for a persistent Finder/Dock shortcut; routine updates replace
 it in place without changing bundle identity or deleting user settings.
 
-Prerequisites and limits: playback from a normal Finder launch still depends on
-[tapioaali/random#143](https://github.com/tapioaali/random/issues/143) for
-runtime libmpv discovery; deployment does not inject `DYLD_LIBRARY_PATH`,
-modify IINA/libmpv, edit `Info.plist` identity or create a new app bundle ID.
-The existing IINA 1.3.5 stack and normal `/Applications/RustTube.app` remain
-untouched. Artifacts are unsigned; do not disable Gatekeeper or change
-system-wide security settings, and do not bypass any Gatekeeper warning. Keep
-the existing `.github/workflows/macos-intel.yml` CI unchanged as the fallback.
+Prerequisites and limits: runtime libmpv discovery for normal Finder launches
+is documented in [docs/macos-libmpv-discovery.md](docs/macos-libmpv-discovery.md),
+including the IINA fallback added for
+[tapioaali/random#143](https://github.com/tapioaali/random/issues/143);
+deployment does not inject `DYLD_LIBRARY_PATH`, modify IINA/libmpv, edit
+`Info.plist` identity or create a new app bundle ID. The existing IINA 1.3.5
+stack and normal `/Applications/RustTube.app` remain untouched. Artifacts are
+unsigned; do not disable Gatekeeper or change system-wide security settings, and
+do not bypass any Gatekeeper warning. Keep the existing
+`.github/workflows/macos-intel.yml` CI unchanged as the fallback.
 
 #### Explicit test-only scratch launch (pre-#143 workaround)
 
