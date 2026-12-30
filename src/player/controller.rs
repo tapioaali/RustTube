@@ -126,6 +126,9 @@ pub struct Player {
     pub boost: Option<f64>,
     mpv: Option<Arc<Mpv>>,
     force_software_renderer: bool,
+    /// Why the GPU renderer fell back to software copy-back, shown in Stats.
+    renderer_fallback: Option<String>,
+    last_renderer_log: Instant,
     engine_generation: u64,
     foreground: bool,
     /// This player's tab has been in the background for a while, so its video is off.
@@ -394,6 +397,8 @@ impl Player {
             caption_margin: std::cell::Cell::new(CAPTION_MARGIN),
             mpv: None,
             force_software_renderer: false,
+            renderer_fallback: None,
+            last_renderer_log: std::time::Instant::now(),
             engine_generation: 0,
             foreground: true,
             tab_parked: false,
@@ -706,8 +711,18 @@ impl Player {
             opts_owned.push(("log-file".into(), f));
         }
         let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let mut force_software = self.force_software_renderer;
+        #[cfg(target_os = "macos")]
+        {
+            if !s.macos_gpu_composition {
+                force_software = true;
+            } else if s.hwdec == "no" && !self.force_software_renderer {
+                self.renderer_fallback = Some("hardware decoding is disabled".into());
+                force_software = true;
+            }
+        }
         let t_init = std::time::Instant::now();
-        let created = Mpv::new_for_app(&refs, cx, self.force_software_renderer, move |ev| {
+        let created = Mpv::new_for_app(&refs, cx, force_software, move |ev| {
             let _ = tx.unbounded_send(ev);
         });
         if crate::perf::on() {
@@ -716,6 +731,9 @@ impl Player {
         match created {
             Ok(m) => {
                 m.set_analysis_interval(analysis_interval(&s));
+                if let Some(reason) = m.renderer_fallback_reason() {
+                    self.renderer_fallback = Some(reason);
+                }
                 self.mpv = Some(m.clone());
                 self.engine_generation += 1;
                 self.apply_ab_loop();
@@ -772,17 +790,30 @@ impl Player {
         self.mpv.clone()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn recover_renderer(&mut self, reason: &str, cx: &mut Context<Self>) {
-        eprintln!("[mpv] GPU renderer failed, restarting in software: {reason}");
+        eprintln!("[mpv] GPU renderer failed, restarting in software copy-back: {reason}");
+        self.renderer_fallback = Some(reason.to_string());
         self.force_software_renderer = true;
         self.engine_generation += 1;
         if let Some(old) = self.mpv.take() {
             let _ = old.command(&["stop"]);
+            // Joining the old renderer must not stall the UI.
+            std::thread::spawn(move || drop(old));
         }
-        if self.video.is_some() && self.ensure_mpv(cx).is_some() {
-            self.load_current(Some(self.time), true, cx);
+        if let Some(m) = self.ensure_mpv(cx) {
+            // Live controls belong to the player, not to the old mpv engine.
+            m.set_f64("volume", self.volume);
+            m.set_flag("mute", self.muted || self.muted_by_sb);
+            m.set_f64("speed", self.speed);
+            if self.video.is_some() {
+                self.load_current(Some(self.time), true, cx);
+            }
         }
+        toast(
+            cx,
+            tf!("GPU video renderer unavailable, using software copy-back: {0}", reason),
+        );
         cx.notify();
     }
 
@@ -797,10 +828,17 @@ impl Player {
         );
         match ev {
             MpvEvent::Frame => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 if self.mpv.as_ref().is_some_and(|m| m.compositor_changed(cx)) {
                     self.recover_renderer("compositor device changed", cx);
                     return;
+                }
+                #[cfg(target_os = "macos")]
+                if self.mpv.as_ref().is_some_and(|m| m.gpu_active()) {
+                    if let Some(error) = gpui_apple::metal_renderer::take_render_error() {
+                        self.recover_renderer(&format!("Metal composition failed: {error}"), cx);
+                        return;
+                    }
                 }
                 if !self.foreground && !self.in_pip {
                     if let Some(mpv) = &self.mpv { let _ = mpv.take_frame(); }
@@ -913,6 +951,27 @@ impl Player {
                         if t > 0. && self.error.is_none() && !self.loading && !self.buffering && !self.paused && !self.playback_ready {
                             self.set_playback_ready(true, cx);
                         }
+                        if crate::perf::on() && self.last_renderer_log.elapsed() >= std::time::Duration::from_secs(2) {
+                            self.last_renderer_log = std::time::Instant::now();
+                            if let Some(m) = &self.mpv {
+                                let hw = m.get_string("hwdec-current").unwrap_or_default();
+                                let pf = m.get_string("video-params/pixelformat").unwrap_or_default();
+                                let decoder = m.get_f64("decoder-frame-drop-count").unwrap_or(0.0);
+                                let vo = m.get_f64("frame-drop-count").unwrap_or(0.0);
+                                let extra = m.renderer_diagnostics().unwrap_or_default();
+                                eprintln!(
+                                    "[renderer] {} decoder={} pixelformat={} decoder_drops={:.0} vo_drops={:.0} mailbox_drops={} pool_skips={} {}",
+                                    m.renderer_name(),
+                                    hw,
+                                    pf,
+                                    decoder,
+                                    vo,
+                                    m.mailbox_drops(),
+                                    m.pool_skips(),
+                                    extra,
+                                );
+                            }
+                        }
                         if !self.recover_stalled_picture(cx) {
                             self.on_time(cx);
                         }
@@ -977,7 +1036,7 @@ impl Player {
                     cx.notify();
                 }
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             MpvEvent::RenderFailed(error) => self.recover_renderer(&error, cx),
             MpvEvent::Shutdown => self.mpv = None,
         }
@@ -2097,6 +2156,15 @@ impl Player {
             }
             let hw = st("hwdec-current").filter(|s| s != "no").unwrap_or_else(|| translate("off (software)").into());
             out.push(("Hardware decoding", hw));
+            out.push(("Video renderer", m.renderer_name().to_string()));
+            if let Some(reason) = self.renderer_fallback.clone().or_else(|| m.renderer_fallback_reason()) {
+                out.push(("Renderer fallback", reason));
+            }
+            out.push(("Decoder drops", format!("{:.0}", f("decoder-frame-drop-count").unwrap_or(0.0))));
+            out.push(("VO drops", format!("{:.0}", f("frame-drop-count").unwrap_or(0.0))));
+            if let Some(diagnostics) = m.renderer_diagnostics() {
+                out.push(("GPU pipeline", diagnostics));
+            }
             let color = [st("video-params/colormatrix"), st("video-params/primaries"), st("video-params/gamma")].into_iter().flatten().collect::<Vec<_>>();
             if !color.is_empty() {
                 out.push(("Color", color.join(" / ")));

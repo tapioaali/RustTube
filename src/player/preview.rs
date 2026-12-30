@@ -244,9 +244,9 @@ impl Preview {
                         MpvEvent::Frame => frame = true,
                         MpvEvent::PlaybackRestart => started = true,
                         MpvEvent::Shutdown => return,
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "macos"))]
                         MpvEvent::RenderFailed(error) => {
-                            eprintln!("[preview] D3D11 renderer failed: {error}");
+                            eprintln!("[preview] GPU renderer failed: {error}");
                             let _ = this.update(cx, |p, cx| {
                                 if p.engine_generation == generation {
                                     p.recover_renderer(cx);
@@ -303,7 +303,7 @@ impl Preview {
             .or_else(|_| m.command(&["loadfile", &src, "replace", "pause=no"]));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn recover_renderer(&mut self, cx: &mut Context<Self>) {
         self.force_software_renderer = true;
         self.engine_generation += 1;
@@ -315,7 +315,7 @@ impl Preview {
 
     fn on_frame(&mut self, cx: &mut Context<Self>) {
         let Some(m) = &self.mpv else { return };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if m.compositor_changed(cx) {
             self.recover_renderer(cx);
             return;

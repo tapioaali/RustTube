@@ -43,3 +43,11 @@ normal sprite geometry and clipping for GPU images, without inserting them in
 the CPU-backed sprite atlas. The Windows compositor samples the shared texture
 directly. See the corresponding patch in gpui-pre-windows and
 docs/windows-gpu-playback.md.
+
+macOS GPU playback mirrors that path with a macOS-only `MacOSImage` wrapping a
+BGRA IOSurface. `RenderImage::from_macos` carries it through the same
+`paint_image` geometry, clipping, masks, opacity and rounded corners.
+`PaintSurface` keeps optional CoreVideo buffers for the existing surface path
+and, on macOS, a retained IOSurface image plus its polychrome sprite. The Apple
+Metal compositor imports it on the actual device and samples it in scene order.
+See `vendor/gpui-pre-apple/PATCHES.md` and `docs/macos-gpu-playback.md`.

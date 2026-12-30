@@ -965,6 +965,14 @@ impl SettingsPage {
                 ),
                 cx,
             ))
+            .when(cfg!(target_os = "macos"), |d| {
+                d.child(row(
+                    "macOS GPU video composition",
+                    "Takes effect after restart. Render with OpenGL into IOSurfaces and composite with Metal using direct VideoToolbox; falls back to copy-back with the reason in Stats for nerds when unavailable.",
+                    switch("macos-gpu", s.macos_gpu_composition, |s, v| s.macos_gpu_composition = v, cx),
+                    cx,
+                ))
+            })
             .child(row(
                 "Full-resolution rendering",
                 "Render video at its native size, up to 4K, instead of downscaling it to the player. Sharper, but uses more CPU and GPU",

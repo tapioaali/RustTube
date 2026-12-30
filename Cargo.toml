@@ -34,6 +34,8 @@ sha1 = "0.11"
 rquickjs = "0.14"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# already in the tree through GPUI; also exposes the compositor Metal device
+gpui-pre-apple = "=0.3.12"
 # already in the tree through GPUI; used for cursor hiding and Dock progress
 objc2 = "0.6"
 # already in the tree through objc2's AppKit bindings; the Now Playing thumbnail is handed
@@ -80,6 +82,10 @@ gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
 # GPUI core with one fix: a touch pan that starts with a sideways wobble switches
 # to the axis the finger really moves on. See vendor/gpui-pre/PATCHES.md.
 gpui-pre = { path = "vendor/gpui-pre" }
+# GPUI's Apple Metal renderer with an IOSurface BGRA video path and device
+# access for RustTube's macOS GPU playback preference. See
+# vendor/gpui-pre-apple/PATCHES.md.
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 # xim-ctext 0.3 with a decoder that handles non-UTF-8 compound text such as
 # Cyrillic, which made typing in some Linux input methods crash the app (#248).
 # See vendor/xim-ctext/Cargo.toml.

@@ -5324,10 +5324,12 @@ impl Window {
             frame_index,
         };
 
-        // Stream Tube patch: paint a D3D11 image without an atlas upload.
+        // Stream Tube patch: paint a D3D11 or IOSurface image without an atlas upload.
         #[cfg(windows)]
         let gpu = data.d3d11_image().cloned();
-        #[cfg(windows)]
+        #[cfg(target_os = "macos")]
+        let gpu = data.macos_image().cloned();
+        #[cfg(any(windows, target_os = "macos"))]
         let gpu_tile = gpu.as_ref().map(|image| AtlasTile {
             texture_id: crate::AtlasTextureId {
                 index: 0,
@@ -5337,7 +5339,7 @@ impl Window {
             padding: 0,
             bounds: Bounds::new(point(DevicePixels(0), DevicePixels(0)), image.size),
         });
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let gpu_tile: Option<AtlasTile> = None;
 
         let tile = if let Some(tile) = gpu_tile {
@@ -5425,6 +5427,18 @@ impl Window {
             });
             return Ok(());
         }
+        #[cfg(target_os = "macos")]
+        if let Some(image_surface) = gpu {
+            self.next_frame.scene.insert_primitive(crate::PaintSurface {
+                order: 0,
+                bounds: sprite.bounds,
+                content_mask: sprite.content_mask,
+                image_buffer: None,
+                image_surface: Some(image_surface),
+                sprite,
+            });
+            return Ok(());
+        }
         self.next_frame.scene.insert_primitive(sprite);
         Ok(())
     }
@@ -5444,11 +5458,34 @@ impl Window {
 
         let bounds = self.snap_bounds(bounds);
         let content_mask = self.snapped_content_mask();
+        #[cfg(target_os = "macos")]
+        let sprite = PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile: AtlasTile {
+                texture_id: crate::AtlasTextureId {
+                    index: 0,
+                    kind: crate::AtlasTextureKind::Polychrome,
+                },
+                tile_id: crate::TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask,
+            corner_radii: Corners::default(),
+        };
         self.next_frame.scene.insert_primitive(PaintSurface {
             order: 0,
             bounds,
             content_mask,
-            image_buffer,
+            image_buffer: Some(image_buffer),
+            #[cfg(target_os = "macos")]
+            image_surface: None,
+            #[cfg(target_os = "macos")]
+            sprite,
         });
     }
 
@@ -5456,6 +5493,10 @@ impl Window {
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         #[cfg(windows)]
         if data.d3d11_image().is_some() {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if data.macos_image().is_some() {
             return Ok(());
         }
         for frame_index in 0..data.frame_count() {

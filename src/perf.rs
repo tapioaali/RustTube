@@ -10,6 +10,8 @@ pub static UI_HANDLE_US: AtomicU64 = AtomicU64::new(0);
 pub static VIEW_RENDERS: AtomicU64 = AtomicU64::new(0);
 pub static APP_RENDERS: AtomicU64 = AtomicU64::new(0);
 pub static PAGE_RENDERS: AtomicU64 = AtomicU64::new(0);
+/// Time spent waiting for OpenGL completion before publishing an IOSurface.
+pub static GPU_GL_FINISH_US: AtomicU64 = AtomicU64::new(0);
 static ON: AtomicBool = AtomicBool::new(false);
 static START: OnceLock<Instant> = OnceLock::new();
 
@@ -27,21 +29,44 @@ pub fn init() {
     if std::env::var("STREAMTUBE_PERF").is_ok() {
         ON.store(true, Ordering::Relaxed);
         START.get_or_init(Instant::now);
-        std::thread::spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let t = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
-            let (mf, mr, uf, uh, vr, ar, pr) =
-                (t(&MPV_FRAMES), t(&MPV_RENDER_US), t(&UI_FRAMES), t(&UI_HANDLE_US), t(&VIEW_RENDERS), t(&APP_RENDERS), t(&PAGE_RENDERS));
-            eprintln!(
-                "[perf] mpv {:.1} fps ({:.2} ms/render) | ui frames {:.1}/s ({:.2} ms/handle) | player renders {:.1}/s | app renders {:.1}/s | page renders {:.1}/s",
-                mf as f64 / 2.0,
-                if mf > 0 { mr as f64 / mf as f64 / 1000.0 } else { 0.0 },
-                uf as f64 / 2.0,
-                if uf > 0 { uh as f64 / uf as f64 / 1000.0 } else { 0.0 },
-                vr as f64 / 2.0,
-                ar as f64 / 2.0,
-                pr as f64 / 2.0,
-            );
+        std::thread::spawn(|| {
+            #[cfg(target_os = "macos")]
+            let mut last_metal = gpui_apple::metal_renderer::presentation_stats();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let t = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
+                let (mf, mr, uf, uh, vr, ar, pr, gl_finish) = (
+                    t(&MPV_FRAMES),
+                    t(&MPV_RENDER_US),
+                    t(&UI_FRAMES),
+                    t(&UI_HANDLE_US),
+                    t(&VIEW_RENDERS),
+                    t(&APP_RENDERS),
+                    t(&PAGE_RENDERS),
+                    t(&GPU_GL_FINISH_US),
+                );
+                eprintln!(
+                    "[perf] mpv {:.1} fps ({:.2} ms/render) | ui frames {:.1}/s ({:.2} ms/handle) | player renders {:.1}/s | app renders {:.1}/s | page renders {:.1}/s | gl_finish {:.2} ms/frame",
+                    mf as f64 / 2.0,
+                    if mf > 0 { mr as f64 / mf as f64 / 1000.0 } else { 0.0 },
+                    uf as f64 / 2.0,
+                    if uf > 0 { uh as f64 / uf as f64 / 1000.0 } else { 0.0 },
+                    vr as f64 / 2.0,
+                    ar as f64 / 2.0,
+                    pr as f64 / 2.0,
+                    if mf > 0 { gl_finish as f64 / mf as f64 / 1000.0 } else { 0.0 },
+                );
+                #[cfg(target_os = "macos")]
+                {
+                    let now = gpui_apple::metal_renderer::presentation_stats();
+                    eprintln!(
+                        "[perf] metal command-buffer completions {:.1}/s | drawable presents {:.1}/s (GPU completion is not scanout)",
+                        now.gpu_completed.saturating_sub(last_metal.gpu_completed) as f64 / 2.0,
+                        now.presented.saturating_sub(last_metal.presented) as f64 / 2.0,
+                    );
+                    last_metal = now;
+                }
+            }
         });
     }
 }
