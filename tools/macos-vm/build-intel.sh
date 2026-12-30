@@ -10,10 +10,17 @@ if [[ "$(uname -m)" != "x86_64" ]]; then
 fi
 
 cd "$(git rev-parse --show-toplevel)"
-if [[ -n "$(git status --porcelain)" ]]; then
+if ! status=$(git status --porcelain); then
+  echo "error: git status failed" >&2
+  exit 1
+fi
+if [[ -n "$status" ]]; then
   echo "error: working tree is not clean; checkout the requested commit first" >&2
   exit 1
 fi
+
+# Clear stale artifacts before building so a failed build cannot leave an old archive.
+rm -rf dist
 
 export PATH="$HOME/.cargo/bin:$PATH"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
@@ -45,7 +52,6 @@ grep -F 'gpui-pre-apple feature "runtime_shaders"' "$RUNNER_TEMP/gpui-apple-feat
 time -p cargo "+$RUST_TOOLCHAIN" build --release --locked --target "$RUST_TARGET"
 
 # Assemble and verify app bundle (same checks as macos-intel.yml).
-rm -rf dist
 app=dist/RustTube.app
 plist="$app/Contents/Info.plist"
 executable="$app/Contents/MacOS/rusttube"
@@ -90,6 +96,8 @@ archive=RustTube-macos-x86_64.tar.gz
 tar -czf "$archive" RustTube.app
 shasum -a 256 "$archive" > "$archive.sha256"
 shasum -a 256 -c "$archive.sha256"
-ls -lh "$archive" "$archive.sha256"
+git rev-parse HEAD > SOURCE_SHA
+test "$(cat SOURCE_SHA)" = "$(git rev-parse HEAD)"
+ls -lh "$archive" "$archive.sha256" SOURCE_SHA
 df -h .
 echo "ARTIFACT=$PWD/$archive"

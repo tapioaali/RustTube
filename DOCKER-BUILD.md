@@ -261,7 +261,11 @@ git fetch origin --prune
 test "$(git rev-parse --verify "$RESOLVED_REF")" = "$EXPECTED_SHA" || exit 1
 git checkout --detach "$EXPECTED_SHA" || exit 1
 test "$(git rev-parse HEAD)" = "$EXPECTED_SHA" || exit 1
-test -z "$(git status --porcelain)" || exit 1
+if ! status=$(git status --porcelain); then
+  echo "git status failed" >&2
+  exit 1
+fi
+test -z "$status" || { echo "working tree not clean" >&2; exit 1; }
 ```
 
 If a branch or PR head moved since the owner's request, do not silently build the
@@ -278,26 +282,40 @@ scp tools/macos-vm/build-intel.sh rusttube-vm:~/build-intel.sh
 ssh rusttube-vm 'cd ~/rusttube && bash ~/build-intel.sh'
 ```
 
+If `build-intel.sh` exits non-zero, stop and do not transfer or deploy any
+artifact. The script clears `dist/` before building, so a failed build leaves no
+stale archive or checksum.
+
 The script uses `MACOSX_DEPLOYMENT_TARGET=11.0`, `RUST_TARGET=x86_64-apple-darwin`,
 `RUST_TOOLCHAIN=1.101.0`, `CARGO_TARGET_DIR=target`, verifies the
 `gpui-pre-apple` `runtime_shaders` feature, runs the cold/incremental
 `cargo +1.101.0 build --release --locked --target x86_64-apple-darwin`, assembles
-and verifies `dist/RustTube.app`, and writes `dist/RustTube-macos-x86_64.tar.gz`
-plus its `.sha256`. It requires x86_64, CLT/SDK, the installed Rust toolchain and
-a clean working tree. It never runs `cargo clean` or reinstalls the toolchain.
+and verifies `dist/RustTube.app`, and writes `dist/RustTube-macos-x86_64.tar.gz`,
+its `.sha256` and `dist/SOURCE_SHA` (the built HEAD). It requires x86_64,
+CLT/SDK, the installed Rust toolchain and a clean working tree. It never runs
+`cargo clean` or reinstalls the toolchain.
 
 ### 4. Transfer the artifact back to Windows
 
 ```powershell
 $artifactDir = "$env:LOCALAPPDATA\Temp\opencode\rusttube-prN-artifact"
+$EXPECTED_SHA = "<expected-requested-commit-sha>"
 New-Item -ItemType Directory -Force $artifactDir | Out-Null
 scp rusttube-vm:/Users/build/rusttube/dist/RustTube-macos-x86_64.tar.gz `
     rusttube-vm:/Users/build/rusttube/dist/RustTube-macos-x86_64.tar.gz.sha256 `
+    rusttube-vm:/Users/build/rusttube/dist/SOURCE_SHA `
     $artifactDir
 ```
 
-Verify the transferred SHA-256 matches the `.sha256` file and the VM copy before
-deploying.
+Verify the transferred SHA-256 matches the `.sha256` file and the VM copy, and
+require `SOURCE_SHA` to equal the expected requested commit before deploying:
+
+```powershell
+$sourceSha = (Get-Content "$artifactDir\SOURCE_SHA").Trim()
+if ($sourceSha -ne $EXPECTED_SHA) {
+    throw "SOURCE_SHA $sourceSha does not match expected $EXPECTED_SHA"
+}
+```
 
 ### 5. Deploy and verify launch on the physical Big Sur Mac
 
@@ -311,13 +329,19 @@ or the IINA stack:
 ```sh
 MAC_HOST="<user>@<bigsur-host>"
 MAC_KEY="<path-to-existing-private-key>"
+PR_N=3
+SHORT_SHA="<shortsha>"
+TEST_DIR="rt-pr${PR_N}-${SHORT_SHA}"
 ssh -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes "$MAC_HOST" \
-  'mkdir ~/rt-prN-<shortsha>'
+  "mkdir '$TEST_DIR'" || {
+  echo "scratch directory $TEST_DIR already exists or could not be created; refusing to overwrite" >&2
+  exit 1
+}
 scp -i "$MAC_KEY" RustTube-macos-x86_64.tar.gz \
   RustTube-macos-x86_64.tar.gz.sha256 \
-  "$MAC_HOST:~/rt-prN-<shortsha>/"
+  "$MAC_HOST:$TEST_DIR/" || exit 1
 ssh -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes "$MAC_HOST" \
-  'cd ~/rt-prN-<shortsha> && shasum -a 256 -c RustTube-macos-x86_64.tar.gz.sha256 && tar -xzf RustTube-macos-x86_64.tar.gz'
+  "cd ~/$TEST_DIR && shasum -a 256 -c RustTube-macos-x86_64.tar.gz.sha256 && tar -xzf RustTube-macos-x86_64.tar.gz" || exit 1
 ```
 
 Launch in the logged-in desktop session with the read-only IINA 1.3.5 stack
@@ -325,7 +349,8 @@ Launch in the logged-in desktop session with the read-only IINA 1.3.5 stack
 [tapioaali/random#131](https://github.com/tapioaali/random/issues/131)):
 
 ```sh
-cd ~/rt-prN-<shortsha>
+TEST_DIR="rt-pr3-<shortsha>"
+cd ~/"$TEST_DIR" || exit 1
 export IINA_STACK="$HOME/rt133.4yNdUv/stack"
 DYLD_LIBRARY_PATH="$IINA_STACK" STREAMTUBE_PERF=1 \
   ./RustTube.app/Contents/MacOS/rusttube
