@@ -1,0 +1,488 @@
+# Local Docker macOS build environment
+
+This document records the working local Intel macOS build environment used for
+routine RustTube Intel (`x86_64-apple-darwin`, macOS 11.0 deployment target)
+development and testing. Prefer it over waiting for GitHub-hosted runners. Keep
+`.github/workflows/macos-intel.yml` available as a fallback and for upstream
+compatibility checks; do not change that workflow or GPU renderer code as part
+of using or recovering this environment.
+
+Verified in the [tapioaali/random#142](https://github.com/tapioaali/random/issues/142)
+proof of concept, building the head of
+[RustTube PR #2](https://github.com/tapioaali/RustTube/pull/2)
+(`135c900d180df318ca9625108b1a9efe6c89914c`).
+
+## Verified environment and results
+
+| Item | Verified configuration |
+| --- | --- |
+| Host / engine | Windows 11 ASUS workstation, AMD Ryzen 7 5800X, Docker Desktop 4.103.0 Linux engine (`desktop-linux`) |
+| Container | `macos` from `dockurr/macos:latest` (image digest `sha256:08d1bcaac74ad44d548b7ce683b3dded083512d2a0d26416f9a620b763f8ea3d`), web console `http://127.0.0.1:8006/` |
+| Resources | `VERSION=15`, `CPU_CORES=4`, `RAM_SIZE=4G`, `DISK_SIZE=128G`; KVM enabled via `--device=/dev/kvm` |
+| Storage | Docker named volume `macos-data` mounted at `/storage`; restart policy `unless-stopped` |
+| Guest | macOS **15.8.5** (24H350), **x86_64**, 4 vCPUs, 4 GiB RAM, 128 GiB disk |
+| Toolchain | Command Line Tools for Xcode **16.x**: **16.4** (SDK **15.5**, Apple clang 17.0.0) was installed for the POC; **16.2** (SDK **15.2**, Apple clang 16.0.0) was also installed later and remained active for final checks. Both are compatible. rustc/cargo **1.101.0**, target `x86_64-apple-darwin`. |
+| Build result | Cold `cargo +1.101.0 build --release --locked --target x86_64-apple-darwin`: **7m13s** (`real 433.61`, `user 1079.63`, `sys 137.60`); warm no-op repeat: **3.12s** |
+| Artifact | `RustTube-macos-x86_64.tar.gz`, 18,055,068 bytes, SHA-256 `14b0365e778816261d09118a3e9213072b8bc56f05a624214e11f6eb29ddc451`; x86_64, `minos 11.0`, SDK 15.2; all Intel CI bundle checks passed |
+| Physical launch | Deployed to the 2013 MacBook Pro (Big Sur **11.7.11**): window opened at **765 ms**, first frame 713 ms, playback at **30 fps**, no dyld/signing/API errors; IINA stack libraries loaded (`libmpv.2.dylib`, `libavcodec.60.dylib`, `libavformat.60.dylib`) |
+
+Full Xcode is not installed on this VM. `xcodebuild -version` is therefore
+unavailable and is expected to fail; the build and artifact checks use the
+Command Line Tools (`clang`, `lipo`, `vtool`, `otool`, `plutil`, SDK). See
+[tapioaali/random#131](https://github.com/tapioaali/random/issues/131) for the
+physical Mac setup and IINA playback stack.
+
+The VM runs macOS on the owner's non-Apple ASUS hardware, outside Apple's macOS
+license terms. This is the owner-approved local workflow for this project.
+
+## Authorized routine operations
+
+Agents are explicitly authorized to start Docker Desktop and the existing
+`macos` container when needed, and to wait until SSH becomes available. No
+additional owner approval is required for these routine operations:
+
+- Starting Docker Desktop and the existing `macos` container; waiting for the
+  Docker engine and `ssh rusttube-vm`.
+- Fetching/checking out an owner-requested RustTube branch or commit in the
+  guest clone, building, packaging, validating and transferring the artifact.
+- Deploying the artifact to a new scratch directory on the physical Big Sur Mac,
+  launching it with the existing IINA stack, checking its logs/process, and
+  stopping it after verification.
+- Preserving and reusing the existing Cargo cache (`~/rusttube/target`,
+  `~/.cargo`); do not perform unnecessary clean builds or reinstall the toolchain.
+
+## Destructive or recovery operations requiring owner approval
+
+Stop and ask the owner before any of the following:
+
+- Removing or recreating the `macos` container, deleting/replacing/reformatting
+  the `macos-data` volume, reinstalling/upgrading macOS, or restoring a volume
+  backup over existing storage.
+- Changing Docker Desktop resource limits/settings, host BIOS/Hyper-V/WSL
+  settings, the container image/version, guest RAM/CPU/disk allocation, or the
+  toolchain.
+- Reinstalling the Rust toolchain or Command Line Tools, running `cargo clean`,
+  deleting the build cache, or registering any GitHub self-hosted runner.
+- Modifying RustTube production code, CI workflows, the IINA stack, or existing
+  Mac installations to make a build pass.
+
+## Reproducing the environment from scratch
+
+This is recovery documentation for a lost VM. Create resources only with owner
+approval. The host must have Docker Desktop running in Linux-container mode and
+nested virtualization/KVM available; no BIOS, Hyper-V, WSL, or Docker Desktop
+settings were changed for the verified setup.
+
+### 1. Start the container
+
+```sh
+docker pull dockurr/macos:latest
+docker run -d --name macos --restart unless-stopped --stop-timeout 120 \
+  -e "VERSION=15" -e "CPU_CORES=4" -e "RAM_SIZE=4G" -e "DISK_SIZE=128G" \
+  -p 127.0.0.1:8006:8006 \
+  --device=/dev/kvm --device=/dev/net/tun --cap-add NET_ADMIN \
+  -v macos-data:/storage \
+  dockurr/macos:latest
+docker logs -f macos
+```
+
+The verified image digest is
+`dockurr/macos@sha256:08d1bcaac74ad44d548b7ce683b3dded083512d2a0d26416f9a620b763f8ea3d`;
+pin that digest in the `docker run` command if the `latest` tag has moved.
+On Docker Desktop for Windows `/dev/kvm` must be passed explicitly with
+`--device=/dev/kvm`; without it the image exits with a KVM message. The console
+is published on loopback only. First startup downloads the macOS recovery image
+(~848 MB); the installer stage downloads further assets at high network
+throughput. Time estimates can be misleading — do not interrupt or restart a
+running installation.
+
+### 2. Install macOS and enable Remote Login
+
+1. Open `http://127.0.0.1:8006/` and wait for the macOS recovery screen.
+2. Open **Disk Utility**. Select the `Apple Inc. VirtIO Block Media` entry whose
+   capacity is **137.44 GB** (`disk0`) — not the smaller recovery/install media
+   or its `disk2s1` volume. Click **Erase**, choose **APFS** and **GUID Partition
+   Map**, name it (for example `Levy`), and erase.
+3. Close Disk Utility, choose **Reinstall macOS**, and select the erased disk.
+4. Complete setup; create the login user `build`. In **System Settings → General
+   → Sharing**, enable **Remote Login**.
+
+### 3. Install the verified toolchain
+
+In the guest (web console Terminal or SSH):
+
+```sh
+softwareupdate --list
+sudo softwareupdate -i 'Command Line Tools for Xcode-16.4'
+xcode-select -p                 # /Library/Developer/CommandLineTools
+xcrun --show-sdk-version        # 15.5 for 16.4 (15.2 for 16.2)
+xcrun clang --version           # Apple clang 17.0.0 for 16.4 (16.0.0 for 16.2)
+
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+sh /tmp/rustup-init.sh -y --profile minimal \
+  --default-toolchain 1.101.0 --target x86_64-apple-darwin
+source "$HOME/.cargo/env"
+rustc +1.101.0 -vV
+cargo +1.101.0 -V
+```
+
+Install full Xcode 16.4 only if a CLT-only build fails and the owner approves the
+large download. Note that Software Update may offer/install an additional
+Command Line Tools update (16.2 was also installed during the POC after 16.4);
+the verified build and artifact checks succeeded with SDK 15.2 as well.
+
+### 4. Configure passwordless SSH and the stdio proxy
+
+The guest has an internal NAT address (`172.30.0.2`); the Windows host reaches
+it through the `macos` container. The helper [tools/macos-vm/stdio_proxy.py](tools/macos-vm/stdio_proxy.py)
+is copied into the persistent volume once:
+
+```sh
+docker cp tools/macos-vm/stdio_proxy.py macos:/storage/stdio_proxy.py
+```
+
+On the Windows coordinator host, create a dedicated key (never commit it) and
+authorize its public key in the guest:
+
+```powershell
+ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\id_ed25519_rusttube_vm" -N "" -C "rusttube-macos-vm"
+Get-Content "$env:USERPROFILE\.ssh\id_ed25519_rusttube_vm.pub"
+```
+
+Append the printed public key to `~/.ssh/authorized_keys` in the guest as user
+`build` (`chmod 700 ~/.ssh`, `chmod 600 ~/.ssh/authorized_keys`). Add the block
+from [tools/macos-vm/ssh_config.example](tools/macos-vm/ssh_config.example) to
+the Windows `~\.ssh\config`.
+
+Because the config uses `StrictHostKeyChecking yes` with a dedicated
+`UserKnownHostsFile`, an empty known-hosts file rejects the guest instead of
+prompting. First read the guest host-key fingerprint in the guest (web console
+Terminal):
+
+```sh
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Then make one interactive connection that prompts and writes the dedicated
+file, and compare the prompted fingerprint with the guest output before
+accepting:
+
+```powershell
+ssh -o StrictHostKeyChecking=ask -o UserKnownHostsFile="$env:USERPROFILE\.ssh\known_hosts_rusttube_vm" rusttube-vm 'echo ready'
+```
+
+After the verified fingerprint is saved, the proxy requires Docker Desktop and
+the running `macos` container; test it with:
+
+```sh
+ssh -o BatchMode=yes rusttube-vm 'uname -m; sw_vers -productVersion'
+```
+
+Expected: `x86_64` and `15.8.5` (or the restored guest version).
+
+On a fresh VM, create the persistent RustTube clone once (routine builds reuse
+this checkout and its `target` cache):
+
+```sh
+ssh rusttube-vm 'git clone https://github.com/tapioaali/RustTube.git ~/rusttube'
+```
+
+### 5. Persistent storage, cache and recovery
+
+Everything needed to survive container restarts lives in the `macos-data` volume
+(`/storage` in the container) and on the guest APFS disk inside it:
+
+- `/storage/15/`: `base.dmg` recovery image, `boot.img` OpenCore boot disk,
+  `data.img` (128 GiB APFS guest disk), and OpenCore/identity state.
+- Guest `/Users/build/rusttube`: persistent RustTube clone, `target` build cache.
+- Guest `/Users/build/.cargo` and `~/.rustup`: Cargo registry/git cache and Rust
+  toolchain.
+- Guest `~/.ssh/authorized_keys`: the coordinator's public key.
+
+Routine start/stop preserves all of this:
+
+```sh
+docker stop macos
+docker start macos
+```
+
+To preserve a recoverable copy, stop the VM and archive the volume contents to a
+file on the host outside the repository (the existing image supplies `tar` and
+`gzip`):
+
+```sh
+docker stop macos
+mkdir -p "$HOME/backup/macos-data"
+docker run --rm --entrypoint tar -v macos-data:/data:ro \
+  -v "$HOME/backup/macos-data:/backup" dockurr/macos:latest \
+  -czf /backup/macos-data.tgz -C /data .
+docker start macos
+```
+
+Restore is destructive and requires owner approval: create an empty replacement
+volume, extract the archive into it, then recreate the container against that
+volume with the same configuration. Do not overwrite a live volume, and never
+store private keys, passwords, or other credentials in the repository.
+
+## Routine build, package and deployment workflow
+
+### 1. Start Docker Desktop and the existing container
+
+Start Docker Desktop if the engine is not running (on Windows, for example
+`Start-Process 'C:\Program Files\Docker\Docker\Docker Desktop.exe'`), wait for
+`docker info` to succeed, then ensure the existing container is running:
+
+```sh
+docker ps --filter name=^/macos$
+docker start macos       # if stopped; no approval needed for the existing container
+```
+
+Wait until SSH responds (bounded retries); then proceed:
+
+```sh
+ssh -o BatchMode=yes -o ConnectTimeout=5 rusttube-vm 'echo ready'
+```
+
+### 2. Synchronize the requested branch or commit in the guest
+
+Use the persistent guest clone at `/Users/build/rusttube`; do not create a new
+clone or remove `target`. First acquire the shared guest lock so it covers
+checkout, build and artifact retrieval:
+
+```sh
+ssh rusttube-vm 'mkdir ~/.rusttube-build.lock'
+```
+
+If this fails because the lock directory already exists, stop: another session
+owns the guest for a checkout, build or artifact retrieval. Do not blindly
+delete a stale lock; first confirm no build or session is running and holding
+it, then remove it only if it is safe.
+
+With the lock held, resolve and verify the exact requested commit before
+checking it out:
+
+```sh
+ssh rusttube-vm
+set -e
+cd ~/rusttube
+RESOLVED_REF=origin/main            # e.g. origin/main or origin/pr-N
+EXPECTED_SHA=0123456789abcdef0123456789abcdef01234567
+git fetch origin --prune
+# Optional for a pull request:
+# git fetch origin refs/pull/N/head:refs/remotes/origin/pr-N
+test "$(git rev-parse --verify "$RESOLVED_REF")" = "$EXPECTED_SHA" || exit 1
+git checkout --detach "$EXPECTED_SHA" || exit 1
+test "$(git rev-parse HEAD)" = "$EXPECTED_SHA" || exit 1
+if ! working_tree_status=$(git status --porcelain); then
+  echo "git status failed" >&2
+  exit 1
+fi
+test -z "$working_tree_status" || { echo "working tree not clean" >&2; exit 1; }
+```
+
+If a branch or PR head moved since the owner's request, do not silently build the
+new head; report the mismatch and get the commit confirmed. If any sync step
+fails after acquiring the lock (fetch, ref mismatch, checkout, HEAD check or
+dirty tree), release it before reporting or retrying:
+
+```sh
+ssh rusttube-vm 'rmdir ~/.rusttube-build.lock'
+```
+
+### 3. Build, package and validate inside the VM
+
+The verified helper [tools/macos-vm/build-intel.sh](tools/macos-vm/build-intel.sh)
+runs the Intel CI build recipe and bundle checks from the current clean checkout.
+If the checked-out commit does not yet contain the helper, copy it first:
+
+```sh
+scp tools/macos-vm/build-intel.sh rusttube-vm:~/build-intel.sh
+ssh rusttube-vm 'cd ~/rusttube && RUSTTUBE_LOCK_HELD=1 bash ~/build-intel.sh'
+```
+
+`RUSTTUBE_LOCK_HELD=1` tells the helper that the caller already holds
+`~/.rusttube-build.lock` across checkout, build and retrieval: it verifies the
+lock directory exists, fails if it is missing, and leaves the lock in place on
+exit. Direct invocation without `RUSTTUBE_LOCK_HELD=1` still self-locks and
+releases on exit for build-only use, but the full workflow must hold the lock
+from checkout through verified artifact retrieval.
+
+If `build-intel.sh` exits non-zero, stop and do not transfer or deploy any
+artifact. Release the lock before reporting or retrying
+(`ssh rusttube-vm 'rmdir ~/.rusttube-build.lock'`). The script clears `dist/`
+before building, so a failed build leaves no stale archive or checksum.
+
+The lock (`~/.rusttube-build.lock`) serializes checkout, build and artifact
+retrieval across sessions. While it is held, do not check out another commit,
+start another build or otherwise change the guest checkout. The helper captures
+`SOURCE_SHA` once from the clean checkout immediately before clearing `dist/`,
+and aborts if `HEAD` changes during build or packaging. Verify the transferred
+`SOURCE_SHA` matches the expected commit before deploying.
+
+The script uses `MACOSX_DEPLOYMENT_TARGET=11.0`, `RUST_TARGET=x86_64-apple-darwin`,
+`RUST_TOOLCHAIN=1.101.0`, `CARGO_TARGET_DIR=target`, verifies the
+`gpui-pre-apple` `runtime_shaders` feature, runs the cold/incremental
+`cargo +1.101.0 build --release --locked --target x86_64-apple-darwin`, assembles
+and verifies `dist/RustTube.app`, and writes `dist/RustTube-macos-x86_64.tar.gz`,
+its `.sha256` and `dist/SOURCE_SHA` (the captured `SOURCE_SHA`). It requires
+x86_64, CLT/SDK, the installed Rust toolchain and a clean working tree. It never
+runs `cargo clean` or reinstalls the toolchain.
+
+### 4. Transfer the artifact back to Windows
+
+Use a fresh local directory for every transfer attempt so files from an earlier
+failed download cannot satisfy later verification, and stop if `scp` fails:
+
+```powershell
+$EXPECTED_SHA = "<expected-requested-commit-sha>"
+$artifactDir = Join-Path "$env:LOCALAPPDATA\Temp\opencode" (
+    "rusttube-artifact-{0}-{1}" -f
+    (Get-Date -Format 'yyyyMMdd-HHmmss'),
+    ([guid]::NewGuid().ToString('N').Substring(0, 8))
+)
+New-Item -ItemType Directory -Path $artifactDir -ErrorAction Stop | Out-Null
+scp rusttube-vm:/Users/build/rusttube/dist/RustTube-macos-x86_64.tar.gz `
+    rusttube-vm:/Users/build/rusttube/dist/RustTube-macos-x86_64.tar.gz.sha256 `
+    rusttube-vm:/Users/build/rusttube/dist/SOURCE_SHA `
+    $artifactDir
+if ($LASTEXITCODE -ne 0) {
+    throw "scp failed with exit code $LASTEXITCODE"
+}
+```
+
+Verify the transferred SHA-256 against the `.sha256` file (which matches the VM
+copy) and require `SOURCE_SHA` to equal the expected requested commit in that
+fresh directory before deploying:
+
+```powershell
+$expectedHash = ((Get-Content -Raw "$artifactDir\RustTube-macos-x86_64.tar.gz.sha256").Trim() -split '\s+')[0].ToLowerInvariant()
+$actualHash = (Get-FileHash "$artifactDir\RustTube-macos-x86_64.tar.gz" -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actualHash -ne $expectedHash) {
+    throw "artifact SHA-256 $actualHash does not match $expectedHash"
+}
+$sourceSha = (Get-Content "$artifactDir\SOURCE_SHA").Trim()
+if ($sourceSha -ne $EXPECTED_SHA) {
+    throw "SOURCE_SHA $sourceSha does not match expected $EXPECTED_SHA"
+}
+Write-Output "Verified artifact directory: $artifactDir"
+```
+
+Keep the guest lock held through the transfer and this verification. If
+transfer or verification fails, release the lock before reporting or retrying.
+After the artifact is verified, release the lock:
+
+```sh
+ssh rusttube-vm 'rmdir ~/.rusttube-build.lock'
+```
+
+Only after releasing the lock may the checkout be changed or another build
+started.
+
+### 5. Deploy and verify launch on the physical Big Sur Mac
+
+Use the existing strict SSH access documented locally in
+[tapioaali/random#131](https://github.com/tapioaali/random/issues/131) (keep the
+physical Mac's hostname, user and key path in the local SSH configuration; do
+not commit them). Set local variables for the existing host and key, create a
+new scratch directory for the build, and never overwrite existing installations
+or the IINA stack.
+
+Run the deployment block below in a POSIX shell such as Git Bash or WSL, not
+PowerShell: it relies on POSIX variable assignments, `||` error handling and
+scp's `HOST:path/` syntax. Git Bash and WSL do not reliably load the Windows
+OpenSSH config or known-hosts file, so every `ssh` and `scp` call below
+explicitly requires the pinned Big Sur host key and disables global known-hosts
+files with `GlobalKnownHostsFile=none`: the dedicated pin file in
+`MAC_KNOWN_HOSTS` is the only trusted source for host-key verification. Do not
+disable host-key verification. Set `MAC_KNOWN_HOSTS` to the same pinned
+known-hosts file used by the existing Big Sur SSH configuration, converted to a
+path the shell can read (for example `~/.ssh/known_hosts` in Git Bash, or
+`/mnt/c/Users/<user>/.ssh/known_hosts` in WSL). Set `ARTIFACT_DIR` to the POSIX
+path of the verified fresh directory from the transfer step (for example
+`ARTIFACT_DIR="$(cygpath -u '<verified Windows artifactDir>')"` in Git Bash, or
+the `/mnt/c/...` path in WSL):
+
+```sh
+MAC_HOST="<user>@<bigsur-host>"
+MAC_KEY="<path-to-existing-private-key>"
+MAC_KNOWN_HOSTS="<path-to-existing-pinned-known-hosts-file>"
+PR_N=3
+SHORT_SHA="<shortsha>"
+TEST_DIR="rt-pr${PR_N}-${SHORT_SHA}"
+ARTIFACT_DIR="<posix-path-to-verified-artifact-dir>"
+test -f "$ARTIFACT_DIR/SOURCE_SHA" || { echo "verified artifact directory $ARTIFACT_DIR is missing or incomplete" >&2; exit 1; }
+ssh -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes \
+  -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=none \
+  -o UserKnownHostsFile="$MAC_KNOWN_HOSTS" "$MAC_HOST" \
+  "mkdir '$TEST_DIR'" || {
+  echo "scratch directory $TEST_DIR already exists or could not be created; refusing to overwrite" >&2
+  exit 1
+}
+scp -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes \
+  -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=none \
+  -o UserKnownHostsFile="$MAC_KNOWN_HOSTS" \
+  "$ARTIFACT_DIR/RustTube-macos-x86_64.tar.gz" \
+  "$ARTIFACT_DIR/RustTube-macos-x86_64.tar.gz.sha256" \
+  "$MAC_HOST:$TEST_DIR/" || exit 1
+ssh -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes \
+  -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=none \
+  -o UserKnownHostsFile="$MAC_KNOWN_HOSTS" "$MAC_HOST" \
+  "cd ~/$TEST_DIR && shasum -a 256 -c RustTube-macos-x86_64.tar.gz.sha256 && tar -xzf RustTube-macos-x86_64.tar.gz" || exit 1
+```
+
+Launch in the logged-in desktop session with the read-only IINA 1.3.5 stack
+(`IINA_STACK="$HOME/rt133.4yNdUv/stack"` on the verified Mac; see
+[tapioaali/random#131](https://github.com/tapioaali/random/issues/131)):
+
+```sh
+TEST_DIR="rt-pr3-<shortsha>"
+cd ~/"$TEST_DIR" || exit 1
+export IINA_STACK="$HOME/rt133.4yNdUv/stack"
+DYLD_LIBRARY_PATH="$IINA_STACK" STREAMTUBE_PERF=1 \
+  ./RustTube.app/Contents/MacOS/rusttube
+```
+
+Confirm the process stays alive, the log shows `first frame`/`window open`/mpv
+playback without dyld, signing or unavailable-API errors, and `lsof -p <pid>`
+shows the IINA stack's `libmpv.2.dylib`, `libavcodec` and `libavformat` rather
+than another installation. (RustTube's perf log may print candidate path
+`/opt/homebrew/lib/libmpv.2.dylib`; when `/opt/homebrew` is absent, dyld resolves
+the basename from `DYLD_LIBRARY_PATH` to the IINA stack copy.) Stop the test
+process afterward unless the owner asks to leave it open.
+
+## Troubleshooting
+
+- **Docker engine unavailable:** start Docker Desktop and wait for `docker info`.
+  If Docker Desktop/WSL fails to start, stop and ask the owner; do not change
+  WSL/BIOS/Hyper-V/Docker settings yourself.
+- **Container not running or missing:** `docker ps -a --filter name=macos`; start
+  an existing stopped container with `docker start macos` and wait for SSH. If the
+  container or `macos-data` is missing, treat it as owner-approved recovery and
+  check `docker logs macos` first; do not delete volumes to fix startup.
+- **KVM missing:** container logs showing `/dev/kvm` missing/exit 88 mean the
+  container lacks `--device=/dev/kvm` (or Docker Desktop/KVM is unavailable).
+  Inspect `docker inspect macos`; creating a replacement container needs owner
+  approval.
+- **SSH unavailable:** verify Docker Desktop and `macos` are running, the proxy
+  script exists at `/storage/stdio_proxy.py`, and Docker CLI is on Windows
+  `PATH`. Test guest port 22 from the container with
+  `docker exec macos python3 -c "import socket; s=socket.create_connection(('172.30.0.2',22),3); print(s.recv(64))"`.
+  For key failures, check guest `~/.ssh` mode 700 and `authorized_keys` mode 600,
+  the configured `IdentityFile`, and the pinned known-host entry. Wait for guest
+  boot after a container restart.
+- **Insufficient memory:** the guest is allocated 4 GiB inside a Docker Desktop
+  VM with about 8 GiB total. Check `docker stats --no-stream macos`, guest
+  `vm_stat`/`sysctl vm.swapusage`, and avoid concurrent heavy host workloads. Do
+  not change `RAM_SIZE`/container resources or host settings without owner
+  approval; avoid unnecessary parallel builds.
+- **Build failures:** run `xcode-select -p`, `xcrun --show-sdk-version` and
+  `xcrun clang --version`; verify the commit's `Cargo.lock` and the pinned
+  `RUST_TOOLCHAIN`/`RUST_TARGET`; re-run the feature check for
+  `gpui-pre-apple feature "runtime_shaders"`. Do not patch production code or CI
+  to make the experiment pass, and do not run `cargo clean` unless the owner
+  approves; preserve logs and report missing dependencies or SDK/toolchain
+  errors. Remember `xcodebuild -version` failing is expected under CLT-only.
+
+GitHub Actions (`macos-intel.yml`) remains available as a fallback and for
+upstream compatibility checks; prefer the local environment for routine Intel
+macOS development and testing.
