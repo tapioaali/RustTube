@@ -4,8 +4,10 @@
 use anyhow::{Result, anyhow};
 use libloading::Library;
 use parking_lot::{Condvar, Mutex};
+#[cfg(not(target_os = "macos"))]
 use std::error::Error;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
+#[cfg(not(target_os = "macos"))]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod d3d11;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_loader;
 
 type mpv_handle = c_void;
 type mpv_render_context = c_void;
@@ -208,8 +212,15 @@ fn linux_candidates(exe_dir: Option<&std::path::Path>) -> Vec<PathBuf> {
     c
 }
 
-fn lib() -> Result<&'static (Library, Fns)> {
-    static LIB: std::sync::OnceLock<Result<(Library, Fns), String>> = std::sync::OnceLock::new();
+struct LoadedLibrary {
+    _library: Library,
+    #[cfg(target_os = "macos")]
+    _preloads: Vec<Library>,
+    fns: Fns,
+}
+
+fn lib() -> Result<&'static LoadedLibrary> {
+    static LIB: std::sync::OnceLock<Result<LoadedLibrary, String>> = std::sync::OnceLock::new();
     LIB.get_or_init(|| {
         #[cfg(windows)]
         unsafe {
@@ -219,41 +230,70 @@ fn lib() -> Result<&'static (Library, Fns)> {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|e| e.parent().map(|d| d.to_path_buf()));
-        // Linux fixes the whole order up front, plain names included.
-        #[cfg(target_os = "linux")]
-        let candidates = linux_candidates(exe_dir.as_deref());
-        #[cfg(not(target_os = "linux"))]
-        let mut candidates = Vec::new();
-        #[cfg(windows)]
-        if let Some(d) = &exe_dir {
-            candidates.extend(LIBRARY_NAMES.iter().map(|name| d.join(name)));
-        }
-        #[cfg(windows)]
-        candidates.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/mpv/libmpv-2.dll")));
         #[cfg(target_os = "macos")]
         {
-            if let Some(d) = &exe_dir {
-                for name in ["libmpv.2.dylib", "libmpv.dylib"] {
-                    let p = d.join("../Frameworks").join(name);
-                    if p.is_file() {
-                        candidates.push(p);
-                    }
-                }
-            }
-            candidates.push(PathBuf::from("/opt/homebrew/lib/libmpv.2.dylib"));
-            candidates.push(PathBuf::from("/opt/homebrew/lib/libmpv.dylib"));
-            candidates.push(PathBuf::from("/usr/local/lib/libmpv.2.dylib"));
-            candidates.push(PathBuf::from("/usr/local/lib/libmpv.dylib"));
+            let home = dirs::home_dir().filter(|home| home.is_absolute());
+            macos_loader::open_library_macos(macos_loader::candidates(
+                exe_dir.as_deref(),
+                home.as_deref(),
+            ))
         }
-        #[cfg(not(target_os = "linux"))]
-        candidates.extend(LIBRARY_NAMES.iter().map(PathBuf::from));
-        open_library(candidates)
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Linux fixes the whole order up front, plain names included.
+            #[cfg(target_os = "linux")]
+            let candidates = linux_candidates(exe_dir.as_deref());
+            #[cfg(not(target_os = "linux"))]
+            let mut candidates = Vec::new();
+            #[cfg(windows)]
+            if let Some(d) = &exe_dir {
+                candidates.extend(LIBRARY_NAMES.iter().map(|name| d.join(name)));
+            }
+            #[cfg(windows)]
+            candidates.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/mpv/libmpv-2.dll")));
+            #[cfg(not(target_os = "linux"))]
+            candidates.extend(LIBRARY_NAMES.iter().map(PathBuf::from));
+            open_library(candidates)
+        }
     })
     .as_ref()
     .map_err(|e| anyhow!("{e}"))
 }
 
-fn open_library(candidates: impl IntoIterator<Item = PathBuf>) -> Result<(Library, Fns), String> {
+unsafe fn symbol_fns(l: &Library) -> Result<Fns, String> {
+    unsafe {
+        macro_rules! sym {
+            ($n:literal) => {
+                *l.get(concat!($n, "\0").as_bytes())
+                    .map_err(|e| format!("missing required libmpv symbol {}: {e}", $n))?
+            };
+        }
+        Ok(Fns {
+            create: sym!("mpv_create"),
+            initialize: sym!("mpv_initialize"),
+            terminate_destroy: sym!("mpv_terminate_destroy"),
+            set_option_string: sym!("mpv_set_option_string"),
+            set_property_async: sym!("mpv_set_property_async"),
+            get_property: sym!("mpv_get_property"),
+            command: sym!("mpv_command"),
+            command_async: sym!("mpv_command_async"),
+            observe_property: sym!("mpv_observe_property"),
+            wait_event: sym!("mpv_wait_event"),
+            free: sym!("mpv_free"),
+            error_string: sym!("mpv_error_string"),
+            rc_create: sym!("mpv_render_context_create"),
+            rc_set_update_callback: sym!("mpv_render_context_set_update_callback"),
+            rc_update: sym!("mpv_render_context_update"),
+            rc_get_info: sym!("mpv_render_context_get_info"),
+            rc_render: sym!("mpv_render_context_render"),
+            rc_free: sym!("mpv_render_context_free"),
+            client_api_version: sym!("mpv_client_api_version"),
+        })
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_library(candidates: impl IntoIterator<Item = PathBuf>) -> Result<LoadedLibrary, String> {
     unsafe {
         let mut last_err = String::from("libmpv not found");
         // the error from a copy that is there but won't load says more than
@@ -262,37 +302,12 @@ fn open_library(candidates: impl IntoIterator<Item = PathBuf>) -> Result<(Librar
         for c in candidates {
             match Library::new(&c) {
                 Ok(l) => {
-                    macro_rules! sym {
-                        ($n:literal) => {
-                            *l.get(concat!($n, "\0").as_bytes()).map_err(|e| e.to_string())?
-                        };
-                    }
-                    let fns = Fns {
-                        create: sym!("mpv_create"),
-                        initialize: sym!("mpv_initialize"),
-                        terminate_destroy: sym!("mpv_terminate_destroy"),
-                        set_option_string: sym!("mpv_set_option_string"),
-                        set_property_async: sym!("mpv_set_property_async"),
-                        get_property: sym!("mpv_get_property"),
-                        command: sym!("mpv_command"),
-                        command_async: sym!("mpv_command_async"),
-                        observe_property: sym!("mpv_observe_property"),
-                        wait_event: sym!("mpv_wait_event"),
-                        free: sym!("mpv_free"),
-                        error_string: sym!("mpv_error_string"),
-                        rc_create: sym!("mpv_render_context_create"),
-                        rc_set_update_callback: sym!("mpv_render_context_set_update_callback"),
-                        rc_update: sym!("mpv_render_context_update"),
-                        rc_get_info: sym!("mpv_render_context_get_info"),
-                        rc_render: sym!("mpv_render_context_render"),
-                        rc_free: sym!("mpv_render_context_free"),
-                        client_api_version: sym!("mpv_client_api_version"),
-                    };
+                    let fns = symbol_fns(&l)?;
                     if crate::perf::on() {
                         let v = (fns.client_api_version)();
                         eprintln!("[mpv] loaded {} (client API {}.{})", c.display(), v >> 16, v & 0xffff);
                     }
-                    return Ok((l, fns));
+                    return Ok(LoadedLibrary { _library: l, fns });
                 }
                 Err(e) => {
                     last_err = match e.source() {
@@ -310,11 +325,7 @@ fn open_library(candidates: impl IntoIterator<Item = PathBuf>) -> Result<(Librar
             return Err(MISSING_WINDOWS_MPV.into());
         }
         let err = first_real_err.unwrap_or(last_err);
-        if cfg!(target_os = "macos") {
-            Err(format!("libmpv was not found ({err}). Please install it with 'brew install mpv' in Terminal and retry."))
-        } else {
-            Err(err)
-        }
+        Err(err)
     }
 }
 
@@ -753,7 +764,7 @@ impl Mpv {
         let RendererRequest { gpu_requested } = request;
         #[cfg(not(any(windows, target_os = "macos")))]
         let _ = request;
-        let (_, f) = lib()?;
+        let f = &lib()?.fns;
         let events = Arc::new(events);
         unsafe {
             let h = (f.create)();
@@ -899,7 +910,7 @@ impl Mpv {
             let ev_handle = handle.clone();
             let ev_cb = events.clone();
             let t1 = std::thread::Builder::new().name("mpv-events".into()).spawn(move || {
-                let (_, f) = lib().unwrap();
+                let f = &lib().unwrap().fns;
                 #[cfg(target_os = "macos")]
                 let gpu_for_events = gpu_rendering;
                 #[cfg(target_os = "macos")]
@@ -1010,7 +1021,7 @@ impl Mpv {
                 let rc_ptr = RenderCtx(rctx);
                 std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
                         let rc_ptr = rc_ptr;
-                        let (_, f) = lib().unwrap();
+                        let f = &lib().unwrap().fns;
                         let mut buf: Vec<Block> = Vec::new();
                         let mut last_size = (0u32, 0u32);
                         let mut last_render = std::time::Instant::now() - MIN_FRAME_INTERVAL;
@@ -1268,7 +1279,7 @@ impl Mpv {
     }
 
     pub fn command(&self, args: &[&str]) -> Result<()> {
-        let (_, f) = lib()?;
+        let f = &lib()?.fns;
         let cs: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap_or_default()).collect();
         let mut ptrs: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
@@ -1277,7 +1288,7 @@ impl Mpv {
     }
 
     pub fn command_sync(&self, args: &[&str]) -> Result<()> {
-        let (_, f) = lib()?;
+        let f = &lib()?.fns;
         let cs: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap_or_default()).collect();
         let mut ptrs: Vec<*const c_char> = cs.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
@@ -1288,7 +1299,8 @@ impl Mpv {
     // async, like `command`: setting properties from the UI never waits on mpv's
     // dispatch lock while the core thread is opening or tearing down a stream
     pub fn set(&self, name: &str, value: &str) {
-        if let Ok((_, f)) = lib() {
+        if let Ok(lib) = lib() {
+            let f = &lib.fns;
             let n = CString::new(name).unwrap_or_default();
             let v = CString::new(value).unwrap_or_default();
             let mut p: *const c_char = v.as_ptr();
@@ -1299,7 +1311,8 @@ impl Mpv {
     }
 
     pub fn set_f64(&self, name: &str, mut value: f64) {
-        if let Ok((_, f)) = lib() {
+        if let Ok(lib) = lib() {
+            let f = &lib.fns;
             let n = CString::new(name).unwrap_or_default();
             unsafe {
                 (f.set_property_async)(self.h.0, 0, n.as_ptr(), MPV_FORMAT_DOUBLE, &mut value as *mut f64 as *mut c_void);
@@ -1308,7 +1321,8 @@ impl Mpv {
     }
 
     pub fn set_flag(&self, name: &str, value: bool) {
-        if let Ok((_, f)) = lib() {
+        if let Ok(lib) = lib() {
+            let f = &lib.fns;
             let n = CString::new(name).unwrap_or_default();
             let mut v: c_int = value as c_int;
             unsafe {
@@ -1318,7 +1332,7 @@ impl Mpv {
     }
 
     pub fn get_f64(&self, name: &str) -> Option<f64> {
-        let (_, f) = lib().ok()?;
+        let f = &lib().ok()?.fns;
         let n = CString::new(name).ok()?;
         let mut v: f64 = 0.0;
         let t = std::time::Instant::now();
@@ -1330,7 +1344,7 @@ impl Mpv {
     }
 
     pub fn get_string(&self, name: &str) -> Option<String> {
-        let (_, f) = lib().ok()?;
+        let f = &lib().ok()?.fns;
         let n = CString::new(name).ok()?;
         let mut p: *mut c_char = std::ptr::null_mut();
         let t = std::time::Instant::now();
@@ -1368,9 +1382,9 @@ impl Drop for Mpv {
             let _ = t.join();
         }
         // 3) destroy once nobody is waiting on the handle
-        if let Ok((_, f)) = lib() {
+        if let Ok(lib) = lib() {
             unsafe {
-                (f.terminate_destroy)(self.h.0);
+                (lib.fns.terminate_destroy)(self.h.0);
             }
         }
     }
@@ -1379,7 +1393,7 @@ impl Drop for Mpv {
 fn err_str(rc: c_int) -> String {
     lib()
         .ok()
-        .map(|(_, f)| unsafe { CStr::from_ptr((f.error_string)(rc)).to_string_lossy().into_owned() })
+        .map(|lib| unsafe { CStr::from_ptr((lib.fns.error_string)(rc)).to_string_lossy().into_owned() })
         .unwrap_or_else(|| rc.to_string())
 }
 
