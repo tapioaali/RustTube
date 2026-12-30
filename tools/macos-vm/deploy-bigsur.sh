@@ -379,6 +379,8 @@ ssh_run() {
     -o GlobalKnownHostsFile=none \
     -o ConnectTimeout="$MAC_CONNECT_TIMEOUT" \
     -o ConnectionAttempts=1 \
+    -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=2 \
     "$MAC_HOST" "bash -s --$REMOTE_ARGS" < "$REMOTE_HELPER"
 }
 
@@ -393,6 +395,8 @@ scp_run() {
     -o GlobalKnownHostsFile=none \
     -o ConnectTimeout="$MAC_CONNECT_TIMEOUT" \
     -o ConnectionAttempts=1 \
+    -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=2 \
     "$@"
 }
 
@@ -414,6 +418,15 @@ classify_ssh_failure() {
   return 1
 }
 
+emit_skipped_unreachable() {
+  emit_status skipped-unreachable
+  if [ -n "$ARCHIVE" ]; then
+    printf 'ARTIFACT_PRESERVED=yes\n'
+    printf 'ARTIFACT=%s\n' "$ARCHIVE"
+  fi
+  exit 3
+}
+
 handle_ssh_transport_failure() {
   if ! SSH_STATUS=$(classify_ssh_failure "$TMP_ERR"); then
     if [ "$SSH_STATUS" = "skipped-unreachable" ]; then
@@ -421,12 +434,7 @@ handle_ssh_transport_failure() {
       if [ -f "$TMP_ERR" ]; then
         sed 's/^/SSH: /' "$TMP_ERR" >&2 || true
       fi
-      emit_status skipped-unreachable
-      if [ -n "$ARCHIVE" ]; then
-        printf 'ARTIFACT_PRESERVED=yes\n'
-        printf 'ARTIFACT=%s\n' "$ARCHIVE"
-      fi
-      exit 3
+      emit_skipped_unreachable
     fi
     printf 'ERROR: SSH authentication, host-key or configuration failure\n' >&2
     if [ -f "$TMP_ERR" ]; then
@@ -532,6 +540,20 @@ deploy_action() {
   SCP_RC=$?
   set -e
   if [ "$SCP_RC" -ne 0 ]; then
+    set +e
+    SCP_STATUS=$(classify_ssh_failure "$TMP_ERR")
+    SCP_CLASS_RC=$?
+    set -e
+    if [ "$SCP_CLASS_RC" -eq 3 ] && [ "$SCP_STATUS" = "skipped-unreachable" ]; then
+      printf 'ERROR: physical Mac became unreachable during artifact transfer; deployment skipped\n' >&2
+      if [ -f "$TMP_ERR" ]; then
+        sed 's/^/SCP: /' "$TMP_ERR" >&2 || true
+      fi
+      # The peer is unreachable, so skip remote cleanup rather than starting
+      # another SSH attempt that could only delay the skip.
+      STAGE_DIR=""
+      emit_skipped_unreachable
+    fi
     printf 'ERROR: artifact transfer failed with exit code %s\n' "$SCP_RC" >&2
     if [ -f "$TMP_ERR" ]; then
       sed 's/^/SCP: /' "$TMP_ERR" >&2 || true

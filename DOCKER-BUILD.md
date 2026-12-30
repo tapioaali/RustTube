@@ -407,12 +407,13 @@ from `MAC_HOST`, `MAC_KEY` and `MAC_KNOWN_HOSTS`. Git Bash and WSL do not
 reliably load the Windows OpenSSH config or known-hosts file, so the script
 explicitly passes `-i`, `BatchMode=yes`, `IdentitiesOnly=yes`,
 `PreferredAuthentications=publickey`, `StrictHostKeyChecking=yes`,
-`UserKnownHostsFile="$MAC_KNOWN_HOSTS"`, `GlobalKnownHostsFile=none` and a
+`UserKnownHostsFile="$MAC_KNOWN_HOSTS"`, `GlobalKnownHostsFile=none`, a
 bounded `ConnectTimeout` (8 seconds by default; `MAC_CONNECT_TIMEOUT` can lower
-it). It never embeds credentials, never disables host-key verification and never
-modifies the local SSH configuration. The dedicated pin file is the only trusted
-host-key source; never use `StrictHostKeyChecking=no` or accept a host key you
-have not verified.
+it) and bounded SSH keepalive (`ServerAliveInterval=15`,
+`ServerAliveCountMax=2`). It never embeds credentials, never disables host-key
+verification and never modifies the local SSH configuration. The dedicated pin
+file is the only trusted host-key source; never use
+`StrictHostKeyChecking=no` or accept a host key you have not verified.
 
 After the artifact is verified in section 4, deploy the exact built commit
 without rebuilding:
@@ -472,8 +473,8 @@ Status and exit semantics:
 | --- | --- | --- |
 | `0` | `DEPLOY_STATUS=deployed` or `rolled_back` | Deployment/rollback succeeded. |
 | `2` | `DEPLOY_STATUS=deferred-running` | Running dev app did not exit after bounded `SIGTERM`; no files changed. |
-| `3` | `DEPLOY_STATUS=skipped-unreachable` | Physical Mac asleep/offline/unreachable; artifact preserved and no deployment attempted. Build success is separate from deployment status. |
-| `1` | `DEPLOY_STATUS=error-*`, `deploy_failed*` or `*_failed` | Hard error: input/artifact/config, SSH auth or host-key, transfer, remote verification/replacement or explicit launch failure. Auth, host-key and configuration errors are hard errors and are never reported as skipped-unreachable. |
+| `3` | `DEPLOY_STATUS=skipped-unreachable` | Physical Mac asleep/offline/unreachable, including dropping out during prepare or artifact transfer; artifact preserved and no deployment applied. Build success is separate from deployment status. |
+| `1` | `DEPLOY_STATUS=error-*`, `deploy_failed*` or `*_failed` | Hard error: input/artifact/config, SSH auth or host-key, non-unreachable transfer, remote verification/replacement or explicit launch failure. Auth, host-key and configuration errors are hard errors and are never reported as skipped-unreachable. |
 
 Deploying an existing artifact later is the same command: keep the verified
 artifact directory (or archive plus `.sha256`) and run
