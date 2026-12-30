@@ -281,7 +281,13 @@ test -z "$working_tree_status" || { echo "working tree not clean" >&2; exit 1; }
 ```
 
 If a branch or PR head moved since the owner's request, do not silently build the
-new head; report the mismatch and get the commit confirmed.
+new head; report the mismatch and get the commit confirmed. If any sync step
+fails after acquiring the lock (fetch, ref mismatch, checkout, HEAD check or
+dirty tree), release it before reporting or retrying:
+
+```sh
+ssh rusttube-vm 'rmdir ~/.rusttube-build.lock'
+```
 
 ### 3. Build, package and validate inside the VM
 
