@@ -17,6 +17,21 @@ HOST = os.environ.get("GUEST_HOST", "172.30.0.2")
 PORT = int(os.environ.get("GUEST_PORT", "22"))
 
 
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            select.select([], [fd], [])
+            continue
+        if written == 0:
+            raise OSError(f"short write to file descriptor {fd}")
+        view = view[written:]
+
+
 def main():
     try:
         sock = socket.create_connection((HOST, PORT), timeout=10)
@@ -44,7 +59,7 @@ def main():
                 data = sock.recv(65536)
                 if not data:
                     break
-                os.write(1, data)
+                write_all(1, data)
     finally:
         sock.close()
     return 0

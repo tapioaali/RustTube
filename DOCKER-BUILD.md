@@ -152,15 +152,40 @@ Get-Content "$env:USERPROFILE\.ssh\id_ed25519_rusttube_vm.pub"
 Append the printed public key to `~/.ssh/authorized_keys` in the guest as user
 `build` (`chmod 700 ~/.ssh`, `chmod 600 ~/.ssh/authorized_keys`). Add the block
 from [tools/macos-vm/ssh_config.example](tools/macos-vm/ssh_config.example) to
-the Windows `~\.ssh\config`. On first use, verify and accept the guest host key
-once, then keep `StrictHostKeyChecking yes`. The proxy requires Docker Desktop
-and the running `macos` container; test it with:
+the Windows `~\.ssh\config`.
+
+Because the config uses `StrictHostKeyChecking yes` with a dedicated
+`UserKnownHostsFile`, an empty known-hosts file rejects the guest instead of
+prompting. First read the guest host-key fingerprint in the guest (web console
+Terminal):
+
+```sh
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Then make one interactive connection that prompts and writes the dedicated
+file, and compare the prompted fingerprint with the guest output before
+accepting:
+
+```powershell
+ssh -o StrictHostKeyChecking=ask -o UserKnownHostsFile="$env:USERPROFILE\.ssh\known_hosts_rusttube_vm" rusttube-vm 'echo ready'
+```
+
+After the verified fingerprint is saved, the proxy requires Docker Desktop and
+the running `macos` container; test it with:
 
 ```sh
 ssh -o BatchMode=yes rusttube-vm 'uname -m; sw_vers -productVersion'
 ```
 
 Expected: `x86_64` and `15.8.5` (or the restored guest version).
+
+On a fresh VM, create the persistent RustTube clone once (routine builds reuse
+this checkout and its `target` cache):
+
+```sh
+ssh rusttube-vm 'git clone https://github.com/tapioaali/RustTube.git ~/rusttube'
+```
 
 ### 5. Persistent storage, cache and recovery
 
@@ -226,14 +251,17 @@ checking it out:
 
 ```sh
 ssh rusttube-vm
+set -e
 cd ~/rusttube
+RESOLVED_REF=origin/main            # e.g. origin/main or origin/pr-N
+EXPECTED_SHA=0123456789abcdef0123456789abcdef01234567
 git fetch origin --prune
 # Optional for a pull request:
 # git fetch origin refs/pull/N/head:refs/remotes/origin/pr-N
-test "$(git rev-parse <resolved-ref>)" = "<expected-full-sha>"
-git checkout --detach "<expected-full-sha>"
-test "$(git rev-parse HEAD)" = "<expected-full-sha>"
-git status --short          # must be empty
+test "$(git rev-parse --verify "$RESOLVED_REF")" = "$EXPECTED_SHA" || exit 1
+git checkout --detach "$EXPECTED_SHA" || exit 1
+test "$(git rev-parse HEAD)" = "$EXPECTED_SHA" || exit 1
+test -z "$(git status --porcelain)" || exit 1
 ```
 
 If a branch or PR head moved since the owner's request, do not silently build the
@@ -298,6 +326,7 @@ Launch in the logged-in desktop session with the read-only IINA 1.3.5 stack
 
 ```sh
 cd ~/rt-prN-<shortsha>
+export IINA_STACK="$HOME/rt133.4yNdUv/stack"
 DYLD_LIBRARY_PATH="$IINA_STACK" STREAMTUBE_PERF=1 \
   ./RustTube.app/Contents/MacOS/rusttube
 ```
