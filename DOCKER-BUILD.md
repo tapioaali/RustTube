@@ -48,6 +48,13 @@ additional owner approval is required for these routine operations:
 - Deploying the artifact to a new scratch directory on the physical Big Sur Mac,
   launching it with the existing IINA stack, checking its logs/process, and
   stopping it after verification.
+- Routine deployment of a verified Intel artifact to the dedicated development
+  app at `~/Applications/RustTube Dev.app` on the physical Big Sur Mac with
+  [tools/macos-vm/deploy-bigsur.sh](tools/macos-vm/deploy-bigsur.sh) when the
+  Mac is reachable, and manual rollback to the one retained previous development
+  build. This authorization is limited to that development app path: never use
+  `sudo`, and never modify `/Applications/RustTube.app`, IINA, user data or user
+  settings.
 - Preserving and reusing the existing Cargo cache (`~/rusttube/target`,
   `~/.cargo`); do not perform unnecessary clean builds or reinstall the toolchain.
 
@@ -64,7 +71,9 @@ Stop and ask the owner before any of the following:
 - Reinstalling the Rust toolchain or Command Line Tools, running `cargo clean`,
   deleting the build cache, or registering any GitHub self-hosted runner.
 - Modifying RustTube production code, CI workflows, the IINA stack, or existing
-  Mac installations to make a build pass.
+  Mac installations to make a build pass. This includes overwriting the normal
+  `/Applications/RustTube.app`, changing IINA, or deleting/modifying user data,
+  settings or Gatekeeper/security settings.
 
 ## Reproducing the environment from scratch
 
@@ -378,29 +387,134 @@ ssh rusttube-vm 'rmdir ~/.rusttube-build.lock'
 Only after releasing the lock may the checkout be changed or another build
 started.
 
-### 5. Deploy and verify launch on the physical Big Sur Mac
+### 5. Deploy to the physical Big Sur Mac
 
 Use the existing strict SSH access documented locally in
 [tapioaali/random#131](https://github.com/tapioaali/random/issues/131) (keep the
-physical Mac's hostname, user and key path in the local SSH configuration; do
-not commit them). Set local variables for the existing host and key, create a
-new scratch directory for the build, and never overwrite existing installations
-or the IINA stack.
+physical Mac's hostname, user and key path in the local environment or local SSH
+configuration; do not commit them). Routine deployment is authorized only to
+the stable development app path `~/Applications/RustTube Dev.app` when the Mac
+is reachable. It uses no `sudo` and does not touch `/Applications/RustTube.app`,
+IINA, user data or user settings.
 
-Run the deployment block below in a POSIX shell such as Git Bash or WSL, not
-PowerShell: it relies on POSIX variable assignments, `||` error handling and
-scp's `HOST:path/` syntax. Git Bash and WSL do not reliably load the Windows
-OpenSSH config or known-hosts file, so every `ssh` and `scp` call below
-explicitly requires the pinned Big Sur host key and disables global known-hosts
-files with `GlobalKnownHostsFile=none`: the dedicated pin file in
-`MAC_KNOWN_HOSTS` is the only trusted source for host-key verification. Do not
-disable host-key verification. Set `MAC_KNOWN_HOSTS` to the same pinned
-known-hosts file used by the existing Big Sur SSH configuration, converted to a
-path the shell can read (for example `~/.ssh/known_hosts` in Git Bash, or
-`/mnt/c/Users/<user>/.ssh/known_hosts` in WSL). Set `ARTIFACT_DIR` to the POSIX
-path of the verified fresh directory from the transfer step (for example
-`ARTIFACT_DIR="$(cygpath -u '<verified Windows artifactDir>')"` in Git Bash, or
-the `/mnt/c/...` path in WSL):
+The deployment CLI is
+[tools/macos-vm/deploy-bigsur.sh](tools/macos-vm/deploy-bigsur.sh) (coordinator
+side, POSIX shell such as Git Bash or WSL) with the bash 3.2-compatible remote
+helper [tools/macos-vm/deploy-bigsur-remote.sh](tools/macos-vm/deploy-bigsur-remote.sh).
+Run it from Git Bash or WSL, not PowerShell. It takes the SSH host, private key
+and pinned known-hosts file from flags (`--host`, `--key`, `--known-hosts`) or
+from `MAC_HOST`, `MAC_KEY` and `MAC_KNOWN_HOSTS`. Git Bash and WSL do not
+reliably load the Windows OpenSSH config or known-hosts file, so the script
+explicitly passes `-i`, `BatchMode=yes`, `IdentitiesOnly=yes`,
+`PreferredAuthentications=publickey`, `StrictHostKeyChecking=yes`,
+`UserKnownHostsFile="$MAC_KNOWN_HOSTS"`, `GlobalKnownHostsFile=none` and a
+bounded `ConnectTimeout` (8 seconds by default; `MAC_CONNECT_TIMEOUT` can lower
+it). It never embeds credentials, never disables host-key verification and never
+modifies the local SSH configuration. The dedicated pin file is the only trusted
+host-key source; never use `StrictHostKeyChecking=no` or accept a host key you
+have not verified.
+
+After the artifact is verified in section 4, deploy the exact built commit
+without rebuilding:
+
+```sh
+MAC_HOST="<user>@<bigsur-host>"
+MAC_KEY="<path-to-existing-private-key>"
+MAC_KNOWN_HOSTS="<path-to-existing-pinned-known-hosts-file>"
+EXPECTED_SHA="<exact-40-hex-requested-commit>"
+ARTIFACT_DIR="<posix-path-to-verified-artifact-dir>"
+sh tools/macos-vm/deploy-bigsur.sh \
+  --commit "$EXPECTED_SHA" \
+  "$ARTIFACT_DIR"
+```
+
+`ARTIFACT_DIR` is an already-built artifact directory containing
+`RustTube-macos-x86_64.tar.gz`, `RustTube-macos-x86_64.tar.gz.sha256` and
+`SOURCE_SHA` (the exact source commit). The script also accepts an archive form
+directly, which is useful for deploying an existing artifact later without
+rebuilding:
+
+```sh
+sh tools/macos-vm/deploy-bigsur.sh \
+  --commit "$EXPECTED_SHA" \
+  "<path-to>/RustTube-macos-x86_64.tar.gz"
+```
+
+For archive form, the sibling `<archive>.sha256` is required and a sibling
+`SOURCE_SHA` is verified if present; `--commit` is always required and records
+the exact 40-hex source commit. Directory form requires `SOURCE_SHA` matching
+`--commit`. Missing/invalid commit or checksum, mismatched `SOURCE_SHA`, archive
+member paths outside `RustTube.app/`, absolute/`..` paths and link/special
+archive members fail hard before any network or deployment action. The script
+then transfers to a temporary location on the Mac, verifies the staged checksum
+and `SOURCE_SHA`, extracts there, checks the bundle layout, `Info.plist` identity
+(`CFBundleIdentifier io.github.rusttube.RustTube`, executable/package/icon
+values and `LSMinimumSystemVersion 11.0`), `x86_64`-only architecture, macOS
+11.0 `minos` and allowed `/usr/lib`/`/System/Library` dependencies. It stages
+the replacement on the same volume, transactionally replaces the stable app and
+retains one previous working deployment under
+`~/Library/Application Support/RustTube Deploy/`. If the development app is
+running, only processes whose exact executable path is
+`~/Applications/RustTube Dev.app/Contents/MacOS/rusttube` are sent `SIGTERM`
+with a bounded wait (10 seconds by default); if they do not exit, deployment is
+deferred with `DEPLOY_STATUS=deferred-running` (exit 2) and nothing is changed.
+Unrelated apps, the normal installation and IINA are never terminated. If
+replacement verification fails, the previous deployment is restored.
+
+The script does not launch the app after routine deployment. `--launch` is an
+explicit opt-in test/launch flag (used after deployment or rollback) that opens
+the stable dev app and reports `LAUNCHED_PID`; use it only for an explicit test
+request.
+
+Status and exit semantics:
+
+| Exit | Final line | Meaning |
+| --- | --- | --- |
+| `0` | `DEPLOY_STATUS=deployed` or `rolled_back` | Deployment/rollback succeeded. |
+| `2` | `DEPLOY_STATUS=deferred-running` | Running dev app did not exit after bounded `SIGTERM`; no files changed. |
+| `3` | `DEPLOY_STATUS=skipped-unreachable` | Physical Mac asleep/offline/unreachable; artifact preserved and no deployment attempted. Build success is separate from deployment status. |
+| `1` | `DEPLOY_STATUS=error-*`, `deploy_failed*` or `*_failed` | Hard error: input/artifact/config, SSH auth or host-key, transfer, remote verification/replacement or explicit launch failure. Auth, host-key and configuration errors are hard errors and are never reported as skipped-unreachable. |
+
+Deploying an existing artifact later is the same command: keep the verified
+artifact directory (or archive plus `.sha256`) and run
+`deploy-bigsur.sh --commit <exact-sha> <artifact>` without rebuilding. To check
+the current and retained previous commits read-only:
+
+```sh
+sh tools/macos-vm/deploy-bigsur.sh --status
+```
+
+To manually roll back to the retained previous deployment (no artifact or
+commit needed; `--launch` is optional and off by default):
+
+```sh
+sh tools/macos-vm/deploy-bigsur.sh --rollback
+```
+
+Rollback swaps the retained previous app into `~/Applications/RustTube Dev.app`
+and keeps the former current app as the new previous deployment. The stable app
+path is suitable for a persistent Finder/Dock shortcut; routine updates replace
+it in place without changing bundle identity or deleting user settings.
+
+Prerequisites and limits: playback from a normal Finder launch still depends on
+[tapioaali/random#143](https://github.com/tapioaali/random/issues/143) for
+runtime libmpv discovery; deployment does not inject `DYLD_LIBRARY_PATH`,
+modify IINA/libmpv, edit `Info.plist` identity or create a new app bundle ID.
+The existing IINA 1.3.5 stack and normal `/Applications/RustTube.app` remain
+untouched. Artifacts are unsigned; do not disable Gatekeeper or change
+system-wide security settings, and do not bypass any Gatekeeper warning. Keep
+the existing `.github/workflows/macos-intel.yml` CI unchanged as the fallback.
+
+#### Explicit test-only scratch launch (pre-#143 workaround)
+
+The earlier scratch-deployment flow below is an explicit test-only workaround
+for launching with the IINA stack and pre-#143 `DYLD_LIBRARY_PATH`; it is not
+the routine deployment workflow. Do not use it to replace the stable dev app,
+and never overwrite existing installations or the IINA stack. Set local
+variables for the existing host and key, create a new scratch directory for the
+build, and choose a shell-readable POSIX path for `MAC_KNOWN_HOSTS` and
+`ARTIFACT_DIR` (for example `~/.ssh/known_hosts` in Git Bash, or
+`/mnt/c/Users/<user>/.ssh/known_hosts` in WSL):
 
 ```sh
 MAC_HOST="<user>@<bigsur-host>"
