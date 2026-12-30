@@ -246,7 +246,19 @@ ssh -o BatchMode=yes -o ConnectTimeout=5 rusttube-vm 'echo ready'
 ### 2. Synchronize the requested branch or commit in the guest
 
 Use the persistent guest clone at `/Users/build/rusttube`; do not create a new
-clone or remove `target`. Resolve and verify the exact requested commit before
+clone or remove `target`. First acquire the shared guest lock so it covers
+checkout, build and artifact retrieval:
+
+```sh
+ssh rusttube-vm 'mkdir ~/.rusttube-build.lock'
+```
+
+If this fails because the lock directory already exists, stop: another session
+owns the guest for a checkout, build or artifact retrieval. Do not blindly
+delete a stale lock; first confirm no build or session is running and holding
+it, then remove it only if it is safe.
+
+With the lock held, resolve and verify the exact requested commit before
 checking it out:
 
 ```sh
@@ -279,18 +291,24 @@ If the checked-out commit does not yet contain the helper, copy it first:
 
 ```sh
 scp tools/macos-vm/build-intel.sh rusttube-vm:~/build-intel.sh
-ssh rusttube-vm 'cd ~/rusttube && bash ~/build-intel.sh'
+ssh rusttube-vm 'cd ~/rusttube && RUSTTUBE_LOCK_HELD=1 bash ~/build-intel.sh'
 ```
 
-If `build-intel.sh` exits non-zero, stop and do not transfer or deploy any
-artifact. The script clears `dist/` before building, so a failed build leaves no
-stale archive or checksum.
+`RUSTTUBE_LOCK_HELD=1` tells the helper that the caller already holds
+`~/.rusttube-build.lock` across checkout, build and retrieval: it verifies the
+lock directory exists, fails if it is missing, and leaves the lock in place on
+exit. Direct invocation without `RUSTTUBE_LOCK_HELD=1` still self-locks and
+releases on exit for build-only use, but the full workflow must hold the lock
+from checkout through verified artifact retrieval.
 
-Operate the shared guest serially for checkout, build and artifact retrieval: do
-not check out another commit or start another build while `build-intel.sh` runs.
-Wait for it to finish and transfer the verified artifact before changing the
-checkout or starting the next build. The helper takes an exclusive lock
-(`~/.rusttube-build.lock`) and fails if another build holds it, captures
+If `build-intel.sh` exits non-zero, stop and do not transfer or deploy any
+artifact. Release the lock before reporting or retrying
+(`ssh rusttube-vm 'rmdir ~/.rusttube-build.lock'`). The script clears `dist/`
+before building, so a failed build leaves no stale archive or checksum.
+
+The lock (`~/.rusttube-build.lock`) serializes checkout, build and artifact
+retrieval across sessions. While it is held, do not check out another commit,
+start another build or otherwise change the guest checkout. The helper captures
 `SOURCE_SHA` once from the clean checkout immediately before clearing `dist/`,
 and aborts if `HEAD` changes during build or packaging. Verify the transferred
 `SOURCE_SHA` matches the expected commit before deploying.
@@ -343,6 +361,17 @@ if ($sourceSha -ne $EXPECTED_SHA) {
 Write-Output "Verified artifact directory: $artifactDir"
 ```
 
+Keep the guest lock held through the transfer and this verification. If
+transfer or verification fails, release the lock before reporting or retrying.
+After the artifact is verified, release the lock:
+
+```sh
+ssh rusttube-vm 'rmdir ~/.rusttube-build.lock'
+```
+
+Only after releasing the lock may the checkout be changed or another build
+started.
+
 ### 5. Deploy and verify launch on the physical Big Sur Mac
 
 Use the existing strict SSH access documented locally in
@@ -356,10 +385,12 @@ Run the deployment block below in a POSIX shell such as Git Bash or WSL, not
 PowerShell: it relies on POSIX variable assignments, `||` error handling and
 scp's `HOST:path/` syntax. Git Bash and WSL do not reliably load the Windows
 OpenSSH config or known-hosts file, so every `ssh` and `scp` call below
-explicitly requires the pinned Big Sur host key; do not disable host-key
-verification. Set `MAC_KNOWN_HOSTS` to the same pinned known-hosts file used by
-the existing Big Sur SSH configuration, converted to a path the shell can read
-(for example `~/.ssh/known_hosts` in Git Bash, or
+explicitly requires the pinned Big Sur host key and disables global known-hosts
+files with `GlobalKnownHostsFile=none`: the dedicated pin file in
+`MAC_KNOWN_HOSTS` is the only trusted source for host-key verification. Do not
+disable host-key verification. Set `MAC_KNOWN_HOSTS` to the same pinned
+known-hosts file used by the existing Big Sur SSH configuration, converted to a
+path the shell can read (for example `~/.ssh/known_hosts` in Git Bash, or
 `/mnt/c/Users/<user>/.ssh/known_hosts` in WSL). Set `ARTIFACT_DIR` to the POSIX
 path of the verified fresh directory from the transfer step (for example
 `ARTIFACT_DIR="$(cygpath -u '<verified Windows artifactDir>')"` in Git Bash, or
@@ -375,18 +406,21 @@ TEST_DIR="rt-pr${PR_N}-${SHORT_SHA}"
 ARTIFACT_DIR="<posix-path-to-verified-artifact-dir>"
 test -f "$ARTIFACT_DIR/SOURCE_SHA" || { echo "verified artifact directory $ARTIFACT_DIR is missing or incomplete" >&2; exit 1; }
 ssh -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes \
-  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$MAC_KNOWN_HOSTS" "$MAC_HOST" \
+  -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=none \
+  -o UserKnownHostsFile="$MAC_KNOWN_HOSTS" "$MAC_HOST" \
   "mkdir '$TEST_DIR'" || {
   echo "scratch directory $TEST_DIR already exists or could not be created; refusing to overwrite" >&2
   exit 1
 }
 scp -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes \
-  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$MAC_KNOWN_HOSTS" \
+  -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=none \
+  -o UserKnownHostsFile="$MAC_KNOWN_HOSTS" \
   "$ARTIFACT_DIR/RustTube-macos-x86_64.tar.gz" \
   "$ARTIFACT_DIR/RustTube-macos-x86_64.tar.gz.sha256" \
   "$MAC_HOST:$TEST_DIR/" || exit 1
 ssh -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes \
-  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$MAC_KNOWN_HOSTS" "$MAC_HOST" \
+  -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=none \
+  -o UserKnownHostsFile="$MAC_KNOWN_HOSTS" "$MAC_HOST" \
   "cd ~/$TEST_DIR && shasum -a 256 -c RustTube-macos-x86_64.tar.gz.sha256 && tar -xzf RustTube-macos-x86_64.tar.gz" || exit 1
 ```
 

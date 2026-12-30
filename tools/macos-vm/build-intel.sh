@@ -11,11 +11,19 @@ fi
 
 # Serialize builds in the shared guest; fail instead of waiting on a stale lock.
 LOCK_DIR="$HOME/.rusttube-build.lock"
-if ! mkdir "$LOCK_DIR"; then
-  echo "error: build already running or stale lock at $LOCK_DIR" >&2
-  exit 1
+if [[ "${RUSTTUBE_LOCK_HELD:-}" == "1" ]]; then
+  # Lock already acquired by the caller and held across checkout and retrieval.
+  if [[ ! -d "$LOCK_DIR" ]]; then
+    echo "error: RUSTTUBE_LOCK_HELD=1 but lock directory $LOCK_DIR does not exist" >&2
+    exit 1
+  fi
+else
+  if ! mkdir "$LOCK_DIR"; then
+    echo "error: build already running or stale lock at $LOCK_DIR" >&2
+    exit 1
+  fi
+  trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
 fi
-trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
 
 cd "$(git rev-parse --show-toplevel)"
 if ! status=$(git status --porcelain); then
