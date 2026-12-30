@@ -9,6 +9,14 @@ if [[ "$(uname -m)" != "x86_64" ]]; then
   exit 1
 fi
 
+# Serialize builds in the shared guest; fail instead of waiting on a stale lock.
+LOCK_DIR="$HOME/.rusttube-build.lock"
+if ! mkdir "$LOCK_DIR"; then
+  echo "error: build already running or stale lock at $LOCK_DIR" >&2
+  exit 1
+fi
+trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+
 cd "$(git rev-parse --show-toplevel)"
 if ! status=$(git status --porcelain); then
   echo "error: git status failed" >&2
@@ -18,6 +26,23 @@ if [[ -n "$status" ]]; then
   echo "error: working tree is not clean; checkout the requested commit first" >&2
   exit 1
 fi
+
+SOURCE_SHA="$(git rev-parse HEAD)"
+if [[ -z "$SOURCE_SHA" ]]; then
+  echo "error: could not resolve HEAD" >&2
+  exit 1
+fi
+
+verify_source_sha() {
+  if ! current_sha=$(git rev-parse HEAD); then
+    echo "error: git rev-parse HEAD failed" >&2
+    exit 1
+  fi
+  if [[ "$current_sha" != "$SOURCE_SHA" ]]; then
+    echo "error: checkout changed during build (HEAD=$current_sha, expected $SOURCE_SHA)" >&2
+    exit 1
+  fi
+}
 
 # Clear stale artifacts before building so a failed build cannot leave an old archive.
 rm -rf dist
@@ -38,7 +63,7 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "HEAD=$(git rev-parse HEAD)"
+echo "HEAD=$SOURCE_SHA"
 echo "macOS $(sw_vers -productVersion) $(uname -m)"
 echo "SDK $(xcrun --show-sdk-version)"
 echo "clang: $(xcrun clang --version | awk 'NR == 1')"
@@ -91,13 +116,15 @@ awk '
   END { exit (NR < 2 || failed) }
 ' "$RUNNER_TEMP/rusttube-dependencies.txt"
 
+verify_source_sha
 cd dist
 archive=RustTube-macos-x86_64.tar.gz
 tar -czf "$archive" RustTube.app
 shasum -a 256 "$archive" > "$archive.sha256"
 shasum -a 256 -c "$archive.sha256"
-git rev-parse HEAD > SOURCE_SHA
-test "$(cat SOURCE_SHA)" = "$(git rev-parse HEAD)"
+verify_source_sha
+printf '%s\n' "$SOURCE_SHA" > SOURCE_SHA
+test "$(cat SOURCE_SHA)" = "$SOURCE_SHA"
 ls -lh "$archive" "$archive.sha256" SOURCE_SHA
 df -h .
 echo "ARTIFACT=$PWD/$archive"

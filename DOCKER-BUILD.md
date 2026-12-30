@@ -286,14 +286,23 @@ If `build-intel.sh` exits non-zero, stop and do not transfer or deploy any
 artifact. The script clears `dist/` before building, so a failed build leaves no
 stale archive or checksum.
 
+Operate the shared guest serially for checkout, build and artifact retrieval: do
+not check out another commit or start another build while `build-intel.sh` runs.
+Wait for it to finish and transfer the verified artifact before changing the
+checkout or starting the next build. The helper takes an exclusive lock
+(`~/.rusttube-build.lock`) and fails if another build holds it, captures
+`SOURCE_SHA` once from the clean checkout immediately before clearing `dist/`,
+and aborts if `HEAD` changes during build or packaging. Verify the transferred
+`SOURCE_SHA` matches the expected commit before deploying.
+
 The script uses `MACOSX_DEPLOYMENT_TARGET=11.0`, `RUST_TARGET=x86_64-apple-darwin`,
 `RUST_TOOLCHAIN=1.101.0`, `CARGO_TARGET_DIR=target`, verifies the
 `gpui-pre-apple` `runtime_shaders` feature, runs the cold/incremental
 `cargo +1.101.0 build --release --locked --target x86_64-apple-darwin`, assembles
 and verifies `dist/RustTube.app`, and writes `dist/RustTube-macos-x86_64.tar.gz`,
-its `.sha256` and `dist/SOURCE_SHA` (the built HEAD). It requires x86_64,
-CLT/SDK, the installed Rust toolchain and a clean working tree. It never runs
-`cargo clean` or reinstalls the toolchain.
+its `.sha256` and `dist/SOURCE_SHA` (the captured `SOURCE_SHA`). It requires
+x86_64, CLT/SDK, the installed Rust toolchain and a clean working tree. It never
+runs `cargo clean` or reinstalls the toolchain.
 
 ### 4. Transfer the artifact back to Windows
 
@@ -345,28 +354,39 @@ or the IINA stack.
 
 Run the deployment block below in a POSIX shell such as Git Bash or WSL, not
 PowerShell: it relies on POSIX variable assignments, `||` error handling and
-scp's `HOST:path/` syntax. Set `ARTIFACT_DIR` to the POSIX path of the verified
-fresh directory from the transfer step (for example
+scp's `HOST:path/` syntax. Git Bash and WSL do not reliably load the Windows
+OpenSSH config or known-hosts file, so every `ssh` and `scp` call below
+explicitly requires the pinned Big Sur host key; do not disable host-key
+verification. Set `MAC_KNOWN_HOSTS` to the same pinned known-hosts file used by
+the existing Big Sur SSH configuration, converted to a path the shell can read
+(for example `~/.ssh/known_hosts` in Git Bash, or
+`/mnt/c/Users/<user>/.ssh/known_hosts` in WSL). Set `ARTIFACT_DIR` to the POSIX
+path of the verified fresh directory from the transfer step (for example
 `ARTIFACT_DIR="$(cygpath -u '<verified Windows artifactDir>')"` in Git Bash, or
 the `/mnt/c/...` path in WSL):
 
 ```sh
 MAC_HOST="<user>@<bigsur-host>"
 MAC_KEY="<path-to-existing-private-key>"
+MAC_KNOWN_HOSTS="<path-to-existing-pinned-known-hosts-file>"
 PR_N=3
 SHORT_SHA="<shortsha>"
 TEST_DIR="rt-pr${PR_N}-${SHORT_SHA}"
 ARTIFACT_DIR="<posix-path-to-verified-artifact-dir>"
 test -f "$ARTIFACT_DIR/SOURCE_SHA" || { echo "verified artifact directory $ARTIFACT_DIR is missing or incomplete" >&2; exit 1; }
-ssh -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes "$MAC_HOST" \
+ssh -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes \
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$MAC_KNOWN_HOSTS" "$MAC_HOST" \
   "mkdir '$TEST_DIR'" || {
   echo "scratch directory $TEST_DIR already exists or could not be created; refusing to overwrite" >&2
   exit 1
 }
-scp -i "$MAC_KEY" "$ARTIFACT_DIR/RustTube-macos-x86_64.tar.gz" \
+scp -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes \
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$MAC_KNOWN_HOSTS" \
+  "$ARTIFACT_DIR/RustTube-macos-x86_64.tar.gz" \
   "$ARTIFACT_DIR/RustTube-macos-x86_64.tar.gz.sha256" \
   "$MAC_HOST:$TEST_DIR/" || exit 1
-ssh -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes "$MAC_HOST" \
+ssh -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes \
+  -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$MAC_KNOWN_HOSTS" "$MAC_HOST" \
   "cd ~/$TEST_DIR && shasum -a 256 -c RustTube-macos-x86_64.tar.gz.sha256 && tar -xzf RustTube-macos-x86_64.tar.gz" || exit 1
 ```
 
