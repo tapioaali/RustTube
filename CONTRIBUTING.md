@@ -51,9 +51,25 @@ Translators are credited next to their language in the picker (`app_language` in
 
 ## Pull request checks
 
-Every pull request is built on Windows and Linux, and the tests run on Windows. The
-Linux check also builds the `.deb`, `.rpm` and AppImage and checks that the `.deb`
-installs. A PR needs both checks to pass before it can be merged.
+In this fork, branch pushes and pull requests do not start platform builds.
+Dispatch the relevant workflow manually from the Actions tab and choose the
+branch to validate:
+
+- **Linux** (`linux.yml`) builds the release binary, the `.deb`, `.rpm` and
+  AppImage, and checks that the `.deb` installs.
+- **Windows** (`windows.yml`) builds and runs the tests. Set the `package`
+  input to also build the installer and zip.
+- **macOS** (`macos.yml`) builds, tests and packages the hosted arm64 app.
+- **macOS Intel (Big Sur)** (`macos-intel.yml`) is the manual fallback for the
+  Intel Big Sur build.
+
+Pushing a version tag (`v*`) still runs the Release workflow and its tag and
+version guards before it builds the release packages. The automatic Arch Linux
+package build is disabled in this fork: `arch-package.yml` stays available for
+manual dispatch, but it still needs repair before it gives useful validation.
+
+Upstream may trigger these checks differently; fork-specific trigger changes
+should be reviewed separately before upstreaming.
 
 ## Reporting bugs
 
