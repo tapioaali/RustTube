@@ -1,0 +1,12 @@
+# Append to the coordinator host's ~/.ssh/config.
+# Requires Docker Desktop running and the existing container named "macos".
+# Private keys and passwords are never stored in the repository.
+
+Host rusttube-vm
+    HostName rusttube-vm
+    User build
+    IdentityFile ~/.ssh/id_ed25519_rusttube_vm
+    IdentitiesOnly yes
+    ProxyCommand docker exec -i macos python3 /storage/stdio_proxy.py
+    UserKnownHostsFile ~/.ssh/known_hosts_rusttube_vm
+    StrictHostKeyChecking yes
