@@ -2,17 +2,6 @@ name: Arch Linux package
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'src/**'
-      - 'vendor/**'
-      - 'assets/**'
-      - 'packaging/linux/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'build.rs'
-      - '.github/workflows/arch-package.yml'
 
 permissions:
   contents: read
