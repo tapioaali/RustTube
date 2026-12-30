@@ -182,7 +182,7 @@ impl fmt::Debug for RenderImage {
         #[cfg(target_os = "macos")]
         let gpu_size = self.macos_gpu.as_ref().map(|image| image.size);
         #[cfg(not(any(windows, target_os = "macos")))]
-        let gpu_size = None;
+        let gpu_size: Option<Size<DevicePixels>> = None;
         f.debug_struct("ImageData")
             .field("id", &self.id)
             .field(

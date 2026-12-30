@@ -16,9 +16,13 @@ feature used by the Intel Big Sur workflow.
   command buffer completes. CoreVideo surfaces keep their existing path; both
   kinds can share one scene and preserve draw order.
 - The crate exposes `compositor_device_identity`, `probe_iosurface_import` and
-  `presentation_stats` to the playback engine. Command-buffer completion and
-  drawable `addPresentedHandler` callbacks are counted separately:
-  completion is GPU timing, while drawable presentation is reported by Metal
-  separately from scanout.
+  `presentation_stats` to the playback engine. The counters are process-wide
+  across all GPUI windows and must be qualified as such in player diagnostics.
+  Command-buffer completion and drawable `addPresentedHandler` callbacks are
+  counted separately: completion is GPU timing, while drawable presentation is
+  reported by Metal separately from scanout.
+- Render/import errors are recorded on the `MacOSImage` surfaces of the failing
+  window scene, so one window's failure cannot trigger fallback in an unrelated
+  player.
 - `objc2-metal` features add the IOSurface and Core Foundation bindings used
   by the import path; the dependency version matches Cargo.lock 0.3.2.

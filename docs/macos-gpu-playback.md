@@ -3,9 +3,10 @@
 On macOS RustTube keeps its established libmpv software render + copy-back
 path by default. The new **Settings → Playback → macOS GPU video composition**
 preference (stored as `macos_gpu_composition`, default `false`) switches new
-playback engines to an OpenGL → BGRA IOSurface → GPUI Metal path. It is applied
-when the mpv engine is created; changing it takes effect after restarting the
-engine or the app.
+playback engines to an OpenGL → BGRA IOSurface → GPUI Metal path. It is read
+when a player's mpv engine is created. Changing it does not reconfigure the
+current player's engine; restart RustTube (or open a video in a newly created
+player/window) to apply the new value.
 
 ## Pipeline
 
@@ -44,20 +45,29 @@ engine or the app.
      wrappers) until the Metal command buffer completes. Recycled IOSurfaces
      are never handed back to Metal while a command buffer still references
      them.
+   - render/import errors are attached to the `MacOSImage` pictures in the
+     failing window's scene, so a compositor error in another window cannot
+     trigger fallback in an unrelated player.
 4. **Direct VideoToolbox verification**:
    - the mpv event thread observes `hwdec-current` and
      `video-params/pixelformat`.
    - direct mode is accepted only when both report `videotoolbox`; if playback
      selects copy-back or software (for example `videotoolbox-copy`, `no`, or
      `yuv420p`), RustTube does not count it as a direct GL session.
+   - verification starts only after the file has loaded and playback has
+     restarted, is suspended across seeks and transient decoder-property
+     updates, and only fails after the non-direct state persists for a 750 ms
+     grace period. This avoids sticky fallback while the decoder, filters or
+     video parameters are still settling.
    - instead it switches to the established copy-back engine with a visible
      reason (toast plus **Video renderer** / **Renderer fallback** rows in
      Stats for nerds).
 
 ## Fallback and lifecycle
 
-Startup probe failure, unsupported decode, runtime GL/import failure, or a
-compositor device change raises a render failure. The player increments its
+Startup probe failure, persistent unsupported decode, runtime GL failure, a
+compositor error attributed to this player's pictures, or a compositor device
+change raises a render failure. The player increments its
 engine generation (invalidating old callbacks/frames), keeps the last picture
 while a software engine is built, rebuilds the mpv engine with copy-back, and
 restores the source/position, pause state, volume, mute, speed, selected audio
@@ -75,9 +85,13 @@ by retaining `gpui-pre-apple`'s existing `runtime_shaders` feature/build setup.
 With `STREAMTUBE_PERF=1`, RustTube logs:
 
 - `[perf]` mpv render cadence, render call time, `gl_finish ms/frame`, and
-  separate **Metal command-buffer completions** and **drawable presents**;
+  separate **Metal command-buffer completions** and **drawable presentation
+  callbacks**, both explicitly labeled process-wide across all GPUI windows;
 - `[renderer]` active renderer, hardware decoder, pixel format, and separate
-  decoder drops, mpv VO drops, mailbox overlays/drops, and pool skips.
+  per-player decoder drops, mpv VO drops, mailbox drops, and pool skips. The
+  Metal command-buffer completion and drawable presentation callback totals in
+  the `GPU pipeline` stats row are process-wide GPUI compositor counters, not
+  per-player counters.
 
 With `STREAMTUBE_BENCH=1`, `[bench]` lines record the measured video rectangle
 (logical, backing pixels and scale). **Metal command-buffer completion is a GPU
@@ -96,9 +110,9 @@ workflow) or on a separate Mac; the target itself has no Rust toolchain.
 
 Manual checks after launch with `DYLD_LIBRARY_PATH=$HOME/rt133.4yNdUv/stack`:
 
-1. Enable the preference, restart, play an H.264 fixture; confirm
-   `hwdec-current=videotoolbox`, `video-params/pixelformat=videotoolbox`, and
-   Stats **Video renderer: Metal GPU (OpenGL IOSurface)**.
+1. Enable the preference and restart RustTube, then play an H.264 fixture;
+   confirm `hwdec-current=videotoolbox`, `video-params/pixelformat=videotoolbox`,
+   and Stats **Video renderer: Metal GPU (OpenGL IOSurface)**.
 2. Check orientation, channels, alpha, rounded corners/masks, overlays and
    captions; pause/seek, resize/backing scale, fullscreen enter/exit,
    minimize/restore, PiP, source changes, A/V sync and bounded memory.
@@ -128,10 +142,15 @@ REPEATS=3 tools/macos-gpu-benchmark/benchmark.sh
 ```
 
 The script records `environment-start/end.txt` (power/thermal/display awake
-state), per-run `app.log`, `mpv.log`, `process.txt` (CPU/RSS), IINA
-`ipc.txt`, and `[bench]` backing geometry; `summarize.py` writes the table and
-exits non-zero if GPU/default/IINA backing rectangles differ. Report startup
-and fullscreen drop counters separately from steady-state; fullscreen
-transitions and audible/visible confirmation must be coordinated with the owner.
-Coverage limits for GPU completion vs presentation, GPU/power/thermal sensors,
-and any host toolchain/CI publication limits must be stated with the results.
+state), `provenance.txt` (IINA bundle version/signature, IINA executable and
+libmpv/FFmpeg stack SHA-256 hashes, and bundled-vs-stack library hashes), per-run
+`app.log`, `mpv.log`, `process.txt` (CPU/RSS), IINA `ipc.txt`, and `[bench]`
+backing geometry; `summarize.py` writes the table and exits non-zero if
+GPU/default/IINA backing rectangles differ. Before treating results as a
+matched IINA 1.3.5 comparison, check `provenance.txt` and confirm the stack's
+libmpv/FFmpeg libraries and IINA bundle provenance are the expected read-only
+IINA 1.3.5 stack (record any difference). Report startup and fullscreen drop
+counters separately from steady-state; fullscreen transitions and
+audible/visible confirmation must be coordinated with the owner. Coverage
+limits for GPU completion vs presentation, GPU/power/thermal sensors, and any
+host toolchain/CI publication limits must be stated with the results.

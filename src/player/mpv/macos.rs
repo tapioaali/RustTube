@@ -324,7 +324,6 @@ impl Renderer {
                 "CGL IOSurface FBO incomplete: 0x{status:x}"
             );
             gpui_apple::metal_renderer::probe_iosurface_import(&probe)?;
-            let _ = gpui_apple::metal_renderer::take_render_error();
             Ok(())
         })();
         unsafe {

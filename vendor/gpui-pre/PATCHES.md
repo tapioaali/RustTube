@@ -50,4 +50,6 @@ BGRA IOSurface. `RenderImage::from_macos` carries it through the same
 `PaintSurface` keeps optional CoreVideo buffers for the existing surface path
 and, on macOS, a retained IOSurface image plus its polychrome sprite. The Apple
 Metal compositor imports it on the actual device and samples it in scene order.
-See `vendor/gpui-pre-apple/PATCHES.md` and `docs/macos-gpu-playback.md`.
+Compositor errors are attributed to the `MacOSImage` pictures in the failing
+window's scene, not to a process-wide latch. See
+`vendor/gpui-pre-apple/PATCHES.md` and `docs/macos-gpu-playback.md`.

@@ -711,16 +711,17 @@ impl Player {
             opts_owned.push(("log-file".into(), f));
         }
         let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
-        let mut force_software = self.force_software_renderer;
         #[cfg(target_os = "macos")]
-        {
-            if !s.macos_gpu_composition {
-                force_software = true;
-            } else if s.hwdec == "no" && !self.force_software_renderer {
-                self.renderer_fallback = Some("hardware decoding is disabled".into());
-                force_software = true;
-            }
-        }
+        let force_software = if !s.macos_gpu_composition {
+            true
+        } else if s.hwdec == "no" && !self.force_software_renderer {
+            self.renderer_fallback = Some("hardware decoding is disabled".into());
+            true
+        } else {
+            self.force_software_renderer
+        };
+        #[cfg(not(target_os = "macos"))]
+        let force_software = self.force_software_renderer;
         let t_init = std::time::Instant::now();
         let created = Mpv::new_for_app(&refs, cx, force_software, move |ev| {
             let _ = tx.unbounded_send(ev);
@@ -835,7 +836,17 @@ impl Player {
                 }
                 #[cfg(target_os = "macos")]
                 if self.mpv.as_ref().is_some_and(|m| m.gpu_active()) {
-                    if let Some(error) = gpui_apple::metal_renderer::take_render_error() {
+                    let error = self
+                        .frame
+                        .as_ref()
+                        .and_then(|frame| frame.macos_image())
+                        .and_then(|image| image.take_render_error())
+                        .or_else(|| {
+                            self.old_frames.iter().find_map(|frame| {
+                                frame.macos_image().and_then(|image| image.take_render_error())
+                            })
+                        });
+                    if let Some(error) = error {
                         self.recover_renderer(&format!("Metal composition failed: {error}"), cx);
                         return;
                     }

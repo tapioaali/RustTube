@@ -23,7 +23,7 @@ def parse_rusttube(path):
     renders = [float(x[1]) for x in perf]
     glfinish = [float(x[2]) for x in perf]
     metal = re.findall(
-        r"\[perf\] metal command-buffer completions ([0-9.]+)/s \| drawable presents ([0-9.]+)/s",
+        r"\[perf\] .*Metal command-buffer completions ([0-9.]+)/s \| drawable presentation callbacks ([0-9.]+)/s",
         text,
     )
     hw = re.search(r"decoder=(\S+)", renderer)

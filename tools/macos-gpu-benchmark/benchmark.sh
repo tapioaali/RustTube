@@ -31,6 +31,52 @@ PYTHON="${PYTHON:-/usr/bin/python3}"
 mkdir -p "$OUT/fixtures" "$OUT/runs"
 chmod +x "$HERE/loopback.py" "$HERE/inventory.py" "$HERE/query_mpv.py" "$HERE/benchmark.sh"
 
+# Record and check the IINA comparator provenance before any measurement.
+IINA_APP="${IINA_APP:-$(cd "$(dirname "$IINA_BIN")/../.." 2>/dev/null && pwd || true)}"
+IINA_EXPECTED_VERSION="${IINA_EXPECTED_VERSION:-1.3.5}"
+snapshot_provenance() {
+  local file="$1"
+  {
+    echo "time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "iina_bin=$IINA_BIN"
+    echo "iina_app=$IINA_APP"
+    echo "iina_expected_version=$IINA_EXPECTED_VERSION"
+    echo "stack=$STACK"
+    if [[ -n "$IINA_APP" && -f "$IINA_APP/Contents/Info.plist" ]]; then
+      /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$IINA_APP/Contents/Info.plist" 2>/dev/null | sed 's/^/iina_version=/' || true
+      /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$IINA_APP/Contents/Info.plist" 2>/dev/null | sed 's/^/iina_build=/' || true
+      codesign -dv --verbose=4 "$IINA_APP" 2>&1 | sed 's/^/codesign=/' || true
+      find "$IINA_APP" \( -name 'libmpv*.dylib' -o -name 'libavcodec*.dylib' -o -name 'libavformat*.dylib' -o -name 'libavutil*.dylib' \) -type f -exec shasum -a 256 {} \; 2>/dev/null | sed 's/^/bundle_sha256=/' || true
+    fi
+    codesign -dv --verbose=4 "$STACK/libmpv.2.dylib" 2>&1 | sed 's/^/stack_codesign=/' || true
+    shasum -a 256 "$STACK"/*.dylib 2>/dev/null | sed 's/^/stack_sha256=/' || true
+    otool -L "$STACK/libmpv.2.dylib" 2>/dev/null | sed 's/^/libmpv_link=/' || true
+  } > "$file"
+  local actual
+  actual="$(sed -n 's/^iina_version=//p' "$file" | head -n 1)"
+  if [[ -n "$IINA_EXPECTED_VERSION" && -n "$actual" && "$actual" != "$IINA_EXPECTED_VERSION" ]]; then
+    echo "IINA version $actual does not match expected $IINA_EXPECTED_VERSION; set IINA_EXPECTED_VERSION to override" >&2
+    exit 2
+  fi
+  local bundle_libmpv bundle_hash stack_hash
+  bundle_libmpv="$(find "$IINA_APP" -name 'libmpv*.dylib' -type f -print -quit 2>/dev/null || true)"
+  if [[ -n "$bundle_libmpv" && -f "$STACK/libmpv.2.dylib" ]]; then
+    bundle_hash="$(shasum -a 256 "$bundle_libmpv" | awk '{print $1}')"
+    stack_hash="$(shasum -a 256 "$STACK/libmpv.2.dylib" | awk '{print $1}')"
+    {
+      echo "bundle_libmpv=$bundle_libmpv"
+      echo "bundle_libmpv_sha256=$bundle_hash"
+      echo "stack_libmpv_sha256=$stack_hash"
+    } >> "$file"
+    if [[ "$bundle_hash" != "$stack_hash" && "${ALLOW_STACK_MISMATCH:-0}" != 1 ]]; then
+      echo "IINA libmpv provenance mismatch between bundle and stack; set ALLOW_STACK_MISMATCH=1 to proceed after recording it" >&2
+      exit 2
+    fi
+  fi
+}
+snapshot_provenance "$OUT/provenance.txt"
+echo "Recorded IINA/library provenance in $OUT/provenance.txt"
+
 # Generate four local H.264 fixtures with a 440 Hz generated tone burst every
 # second, matching the duration and cadence matrix reviewed in #137.
 for dim in 1280x720 1920x1080; do

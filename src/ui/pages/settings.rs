@@ -968,7 +968,7 @@ impl SettingsPage {
             .when(cfg!(target_os = "macos"), |d| {
                 d.child(row(
                     "macOS GPU video composition",
-                    "Takes effect after restart. Render with OpenGL into IOSurfaces and composite with Metal using direct VideoToolbox; falls back to copy-back with the reason in Stats for nerds when unavailable.",
+                    "Read when a player starts; changing this does not affect the current player. Restart RustTube to apply it. Renders with OpenGL into IOSurfaces and composites with Metal using direct VideoToolbox; falls back to copy-back with the reason in Stats for nerds when unavailable.",
                     switch("macos-gpu", s.macos_gpu_composition, |s, v| s.macos_gpu_composition = v, cx),
                     cx,
                 ))

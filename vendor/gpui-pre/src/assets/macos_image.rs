@@ -12,6 +12,8 @@ pub struct MacOSImage {
     /// Dimensions in device pixels.
     pub size: Size<DevicePixels>,
     surface: CFRetained<IOSurfaceRef>,
+    /// A compositor error attributed to this picture, never to another window.
+    render_error: std::sync::Mutex<Option<String>>,
 }
 
 // IOSurface objects are reference counted and safe to use from both the
@@ -40,10 +42,11 @@ impl MacOSImage {
         let pixel_format = CFNumber::new_i32(i32::from_be_bytes(*b"BGRA"));
         let dictionary = CFDictionary::<CFType, CFType>::from_slices(
             &[
-                kIOSurfaceWidth.as_ref(),
-                kIOSurfaceHeight.as_ref(),
-                kIOSurfaceBytesPerElement.as_ref(),
-                kIOSurfacePixelFormat.as_ref(),
+                // SAFETY: These are CoreFoundation string constants from IOSurface.
+                unsafe { kIOSurfaceWidth.as_ref() },
+                unsafe { kIOSurfaceHeight.as_ref() },
+                unsafe { kIOSurfaceBytesPerElement.as_ref() },
+                unsafe { kIOSurfacePixelFormat.as_ref() },
             ],
             &[
                 width_value.as_ref(),
@@ -60,7 +63,22 @@ impl MacOSImage {
         Ok(Self {
             size: size(DevicePixels(width as i32), DevicePixels(height as i32)),
             surface,
+            render_error: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Record a compositor error that prevented this picture from being drawn.
+    pub fn set_render_error(&self, error: String) {
+        if let Ok(mut slot) = self.render_error.lock() {
+            if slot.is_none() {
+                *slot = Some(error);
+            }
+        }
+    }
+
+    /// Take a compositor error attributed to this picture, if any.
+    pub fn take_render_error(&self) -> Option<String> {
+        self.render_error.lock().ok()?.take()
     }
 
     /// The CoreVideo-compatible IOSurface backing this picture.

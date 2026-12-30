@@ -249,6 +249,7 @@ version = "0.3.2"
 features = [
     "std",
     "IOSurfaceRef",
+    "IOSurfaceTypes",
     "objc2-core-foundation",
 ]
 default-features = false

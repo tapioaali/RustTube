@@ -67,15 +67,10 @@ static GPU_COMPLETED: AtomicU64 = AtomicU64::new(0);
 static GPU_END_TIME_NS: AtomicU64 = AtomicU64::new(0);
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static PRESENTED_TIME_NS: AtomicU64 = AtomicU64::new(0);
-static RENDER_ERROR: OnceLock<StdMutex<Option<String>>> = OnceLock::new();
 
-/// Take the most recent GPUI Metal render/import error, if any.
-pub fn take_render_error() -> Option<String> {
-    RENDER_ERROR.get()?.lock().ok()?.take()
-}
-
-/// Separate GPU completion and drawable presentation counters. Command-buffer
-/// completion measures GPU work; it is not scanout/presentation evidence.
+/// Separate process-wide GPU completion and drawable presentation counters.
+/// Command-buffer completion measures GPU work; it is not scanout/presentation
+/// evidence, and these totals include every GPUI window in the process.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PresentationStats {
     pub gpu_completed: u64,
@@ -84,7 +79,8 @@ pub struct PresentationStats {
     pub presented_time_ns: u64,
 }
 
-/// Returns the reported GPU completion and drawable presentation counters.
+/// Returns the reported process-wide GPU completion and drawable presentation
+/// counters for all GPUI windows in the process.
 pub fn presentation_stats() -> PresentationStats {
     PresentationStats {
         gpu_completed: GPU_COMPLETED.load(Ordering::Relaxed),
@@ -145,6 +141,16 @@ fn import_iosurface(
         "Metal IOSurface texture dimensions mismatch"
     );
     Ok(texture)
+}
+
+#[cfg(target_os = "macos")]
+fn record_scene_image_error(scene: &Scene, error: &anyhow::Error) {
+    let message = format!("{error:#}");
+    for surface in &scene.surfaces {
+        if let Some(image) = &surface.image_surface {
+            image.set_render_error(message.clone());
+        }
+    }
 }
 
 // Exported to metal
@@ -795,9 +801,8 @@ impl MetalRenderer {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
-                if let Ok(mut slot) = RENDER_ERROR.get_or_init(|| StdMutex::new(None)).lock() {
-                    *slot = Some(format!("{error:#}"));
-                }
+                #[cfg(target_os = "macos")]
+                record_scene_image_error(scene, &error);
                 return;
             }
         };

@@ -116,6 +116,7 @@ impl Node {
 const EV_SHUTDOWN: c_int = 1;
 const EV_END_FILE: c_int = 7;
 const EV_FILE_LOADED: c_int = 8;
+const EV_SEEK: c_int = 20;
 const EV_PROPERTY_CHANGE: c_int = 22;
 const EV_PLAYBACK_RESTART: c_int = 21;
 
@@ -486,6 +487,145 @@ fn set_playback_awake(playing: bool) {
     unsafe { SetThreadExecutionState(flags) };
 }
 
+/// Tracks direct VideoToolbox selection without treating transient decoder
+/// property updates during load, seek or reconfigure as a permanent failure.
+#[cfg(target_os = "macos")]
+struct DirectVerify {
+    hwdec: Option<String>,
+    pixel_format: Option<String>,
+    file_active: bool,
+    playback_started: bool,
+    seeking: bool,
+    failed: bool,
+    deadline: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "macos")]
+impl DirectVerify {
+    const GRACE: std::time::Duration = std::time::Duration::from_millis(750);
+
+    fn new() -> Self {
+        Self {
+            hwdec: None,
+            pixel_format: None,
+            file_active: false,
+            playback_started: false,
+            seeking: false,
+            failed: false,
+            deadline: None,
+        }
+    }
+
+    fn reset_file(&mut self) {
+        self.hwdec = None;
+        self.pixel_format = None;
+        self.file_active = false;
+        self.playback_started = false;
+        self.seeking = false;
+        self.failed = false;
+        self.deadline = None;
+    }
+
+    fn on_file_loaded(&mut self) {
+        self.file_active = true;
+        self.playback_started = false;
+        self.seeking = false;
+        self.deadline = None;
+    }
+
+    fn on_seek(&mut self) {
+        self.seeking = true;
+        self.deadline = None;
+    }
+
+    fn on_playback_restart(&mut self) {
+        if self.file_active {
+            self.playback_started = true;
+            self.seeking = false;
+        }
+        self.update();
+    }
+
+    fn set_property(&mut self, name: &str, value: &str) {
+        match name {
+            "hwdec-current" => self.hwdec = Some(value.to_string()),
+            "video-params/pixelformat" => self.pixel_format = Some(value.to_string()),
+            _ => {}
+        }
+        self.update();
+    }
+
+    fn clear_property(&mut self, name: &str) {
+        match name {
+            "hwdec-current" => self.hwdec = None,
+            "video-params/pixelformat" => self.pixel_format = None,
+            _ => {}
+        }
+        self.update();
+    }
+
+    fn update(&mut self) {
+        if self.failed {
+            self.deadline = None;
+            return;
+        }
+        let ready = self.file_active && self.playback_started && !self.seeking;
+        let non_direct = match (self.hwdec.as_deref(), self.pixel_format.as_deref()) {
+            (Some(hw), Some(pf)) if !hw.is_empty() && !pf.is_empty() => {
+                hw != "videotoolbox" || pf != "videotoolbox"
+            }
+            _ => false,
+        };
+        if ready && non_direct {
+            if self.deadline.is_none() {
+                self.deadline = Some(std::time::Instant::now() + Self::GRACE);
+            }
+        } else {
+            self.deadline = None;
+        }
+    }
+
+    fn wait_timeout(&self) -> f64 {
+        if self.failed {
+            return -1.0;
+        }
+        match self.deadline {
+            Some(deadline) => deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs_f64(),
+            None => -1.0,
+        }
+    }
+
+    fn take_failure(&mut self) -> Option<String> {
+        if self.failed {
+            return None;
+        }
+        let deadline = self.deadline?;
+        if std::time::Instant::now() < deadline {
+            return None;
+        }
+        let ready = self.file_active && self.playback_started && !self.seeking;
+        let (hw, pf) = match (self.hwdec.as_deref(), self.pixel_format.as_deref()) {
+            (Some(hw), Some(pf)) if !hw.is_empty() && !pf.is_empty() => (hw, pf),
+            _ => {
+                self.deadline = None;
+                return None;
+            }
+        };
+        if !ready || (hw == "videotoolbox" && pf == "videotoolbox") {
+            self.deadline = None;
+            return None;
+        }
+        let reason = format!(
+            "direct VideoToolbox unavailable (hwdec-current={hw}, pixelformat={pf})"
+        );
+        self.failed = true;
+        self.deadline = None;
+        Some(reason)
+    }
+}
+
 struct Handle(*mut mpv_handle);
 unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
@@ -536,6 +676,22 @@ struct RenderShared {
     pool_skips: AtomicU64,
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct RendererRequest {
+    compositor: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct RendererRequest {
+    gpu_requested: bool,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[derive(Default)]
+struct RendererRequest {}
+
 pub struct Mpv {
     h: Arc<Handle>,
     render: Arc<RenderShared>,
@@ -566,12 +722,7 @@ impl Mpv {
     /// Creates a player. `events` receives property changes and frame notifications.
     #[cfg(test)]
     pub fn new(options: &[(&str, &str)], events: impl Fn(MpvEvent) + Send + Sync + 'static) -> Result<Arc<Self>> {
-        Self::new_inner(
-            options,
-            #[cfg(windows)] None,
-            #[cfg(target_os = "macos")] false,
-            events,
-        )
+        Self::new_inner(options, RendererRequest::default(), events)
     }
 
     pub fn new_for_app(
@@ -582,22 +733,26 @@ impl Mpv {
         let _ = (cx, force_software);
         #[cfg(target_os = "macos")]
         let _ = cx;
-        Self::new_inner(
-            options,
+        let request = RendererRequest {
             #[cfg(windows)]
-            if force_software { None } else { cx.d3d11_device() },
+            compositor: if force_software { None } else { cx.d3d11_device() },
             #[cfg(target_os = "macos")]
-            !force_software && options.iter().any(|&(k, v)| k == "hwdec" && v != "no"),
-            events,
-        )
+            gpu_requested: !force_software && options.iter().any(|&(k, v)| k == "hwdec" && v != "no"),
+        };
+        Self::new_inner(options, request, events)
     }
 
     fn new_inner(
         options: &[(&str, &str)],
-        #[cfg(windows)] compositor: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
-        #[cfg(target_os = "macos")] gpu_requested: bool,
+        request: RendererRequest,
         events: impl Fn(MpvEvent) + Send + Sync + 'static,
     ) -> Result<Arc<Self>> {
+        #[cfg(windows)]
+        let RendererRequest { compositor } = request;
+        #[cfg(target_os = "macos")]
+        let RendererRequest { gpu_requested } = request;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = request;
         let (_, f) = lib()?;
         let events = Arc::new(events);
         unsafe {
@@ -748,100 +903,98 @@ impl Mpv {
                 #[cfg(target_os = "macos")]
                 let gpu_for_events = gpu_rendering;
                 #[cfg(target_os = "macos")]
-                let mut hwdec_current: Option<String> = None;
-                #[cfg(target_os = "macos")]
-                let mut pixel_format: Option<String> = None;
-                #[cfg(target_os = "macos")]
-                let mut direct_failed = false;
-                #[cfg(target_os = "macos")]
-                let verify_direct = |hw: &Option<String>, pf: &Option<String>, failed: &mut bool, cb: &dyn Fn(MpvEvent)| {
-                    if *failed {
-                        return;
-                    }
-                    if let (Some(hw), Some(pf)) = (hw, pf) {
-                        if !hw.is_empty() && !pf.is_empty() && (hw != "videotoolbox" || pf != "videotoolbox") {
-                            *failed = true;
-                            cb(MpvEvent::RenderFailed(format!(
-                                "direct VideoToolbox unavailable (hwdec-current={hw}, pixelformat={pf})"
-                            )));
-                        }
-                    }
-                };
+                let mut direct_verify = DirectVerify::new();
                 loop {
-                    let e = (f.wait_event)(ev_handle.0, -1.0);
-                    if e.is_null() {
-                        continue;
-                    }
-                    let e = &*e;
-                    match e.event_id {
-                        0 => {}
-                        EV_SHUTDOWN => {
-                            ev_cb(MpvEvent::Shutdown);
-                            break;
-                        }
-                        EV_FILE_LOADED => ev_cb(MpvEvent::FileLoaded),
-                        EV_PLAYBACK_RESTART => {
-                            #[cfg(target_os = "macos")]
-                            if gpu_for_events {
-                                verify_direct(&hwdec_current, &pixel_format, &mut direct_failed, ev_cb.as_ref());
+                    #[cfg(target_os = "macos")]
+                    let timeout = if gpu_for_events { direct_verify.wait_timeout() } else { -1.0 };
+                    #[cfg(not(target_os = "macos"))]
+                    let timeout = -1.0;
+                    let e = (f.wait_event)(ev_handle.0, timeout);
+                    if !e.is_null() {
+                        let e = &*e;
+                        match e.event_id {
+                            0 => {}
+                            EV_SHUTDOWN => {
+                                ev_cb(MpvEvent::Shutdown);
+                                break;
                             }
-                            ev_cb(MpvEvent::PlaybackRestart);
-                        }
-                        EV_END_FILE => {
-                            let d = &*(e.data as *const mpv_event_end_file);
-                            #[cfg(target_os = "macos")]
-                            {
-                                hwdec_current = None;
-                                pixel_format = None;
-                                direct_failed = false;
-                            }
-                            // reason: 0 eof, 2 stop, 3 quit, 4 error, 5 redirect
-                            ev_cb(MpvEvent::EndFile {
-                                eof: d.reason == 0,
-                                error: (d.reason == 4).then(|| err_str(d.error)),
-                            });
-                        }
-                        EV_PROPERTY_CHANGE => {
-                            let p = &*(e.data as *const mpv_event_property);
-                            let idx = e.reply_userdata as usize;
-                            if idx < OBSERVED.len() {
-                                let name = OBSERVED[idx].0;
-                                let val = if p.data.is_null() {
-                                    None
-                                } else {
-                                    match p.format {
-                                        MPV_FORMAT_DOUBLE => Some(PropValue::Double(*(p.data as *const f64))),
-                                        MPV_FORMAT_FLAG => Some(PropValue::Flag(*(p.data as *const c_int) != 0)),
-                                        MPV_FORMAT_NODE => (&*p.data.cast::<Node>()).cache_state(),
-                                        MPV_FORMAT_STRING => {
-                                            let s = *(p.data as *const *const c_char);
-                                            (!s.is_null()).then(|| PropValue::Str(CStr::from_ptr(s).to_string_lossy().into_owned()))
-                                        }
-                                        _ => None,
-                                    }
-                                };
-                                #[cfg(windows)]
-                                if name == "core-idle" {
-                                    set_playback_awake(matches!(val.as_ref(), Some(PropValue::Flag(false))));
+                            EV_FILE_LOADED => {
+                                #[cfg(target_os = "macos")]
+                                if gpu_for_events {
+                                    direct_verify.on_file_loaded();
                                 }
-                                if let Some(v) = val {
+                                ev_cb(MpvEvent::FileLoaded);
+                            }
+                            EV_SEEK => {
+                                #[cfg(target_os = "macos")]
+                                if gpu_for_events {
+                                    direct_verify.on_seek();
+                                }
+                            }
+                            EV_PLAYBACK_RESTART => {
+                                #[cfg(target_os = "macos")]
+                                if gpu_for_events {
+                                    direct_verify.on_playback_restart();
+                                }
+                                ev_cb(MpvEvent::PlaybackRestart);
+                            }
+                            EV_END_FILE => {
+                                let d = &*(e.data as *const mpv_event_end_file);
+                                #[cfg(target_os = "macos")]
+                                if gpu_for_events {
+                                    direct_verify.reset_file();
+                                }
+                                // reason: 0 eof, 2 stop, 3 quit, 4 error, 5 redirect
+                                ev_cb(MpvEvent::EndFile {
+                                    eof: d.reason == 0,
+                                    error: (d.reason == 4).then(|| err_str(d.error)),
+                                });
+                            }
+                            EV_PROPERTY_CHANGE => {
+                                let p = &*(e.data as *const mpv_event_property);
+                                let idx = e.reply_userdata as usize;
+                                if idx < OBSERVED.len() {
+                                    let name = OBSERVED[idx].0;
+                                    let val = if p.data.is_null() {
+                                        None
+                                    } else {
+                                        match p.format {
+                                            MPV_FORMAT_DOUBLE => Some(PropValue::Double(*(p.data as *const f64))),
+                                            MPV_FORMAT_FLAG => Some(PropValue::Flag(*(p.data as *const c_int) != 0)),
+                                            MPV_FORMAT_NODE => (&*p.data.cast::<Node>()).cache_state(),
+                                            MPV_FORMAT_STRING => {
+                                                let s = *(p.data as *const *const c_char);
+                                                (!s.is_null()).then(|| PropValue::Str(CStr::from_ptr(s).to_string_lossy().into_owned()))
+                                            }
+                                            _ => None,
+                                        }
+                                    };
+                                    #[cfg(windows)]
+                                    if name == "core-idle" {
+                                        set_playback_awake(matches!(val.as_ref(), Some(PropValue::Flag(false))));
+                                    }
                                     #[cfg(target_os = "macos")]
                                     if gpu_for_events {
-                                        match (name, &v) {
-                                            ("hwdec-current", PropValue::Str(s)) => hwdec_current = Some(s.clone()),
-                                            ("video-params/pixelformat", PropValue::Str(s)) => pixel_format = Some(s.clone()),
+                                        match (name, &val) {
+                                            ("hwdec-current", Some(PropValue::Str(s))) => direct_verify.set_property(name, s),
+                                            ("video-params/pixelformat", Some(PropValue::Str(s))) => direct_verify.set_property(name, s),
+                                            ("hwdec-current" | "video-params/pixelformat", _) => direct_verify.clear_property(name),
                                             _ => {}
                                         }
                                     }
-                                    ev_cb(MpvEvent::Prop(name, v));
-                                    #[cfg(target_os = "macos")]
-                                    if gpu_for_events {
-                                        verify_direct(&hwdec_current, &pixel_format, &mut direct_failed, ev_cb.as_ref());
+                                    if let Some(v) = val {
+                                        ev_cb(MpvEvent::Prop(name, v));
                                     }
                                 }
                             }
+                            _ => {}
                         }
-                        _ => {}
+                    }
+                    #[cfg(target_os = "macos")]
+                    if gpu_for_events {
+                        if let Some(reason) = direct_verify.take_failure() {
+                            ev_cb(MpvEvent::RenderFailed(reason));
+                        }
                     }
                 }
                 #[cfg(windows)]
@@ -1047,7 +1200,7 @@ impl Mpv {
         self.render.pool_skips.load(Ordering::Relaxed)
     }
 
-    /// GPU completion/presentation counters, separate from decoder/VO drops.
+    /// Per-player drops plus separate process-wide GPUI compositor counters.
     pub fn renderer_diagnostics(&self) -> Option<String> {
         if !self.gpu_rendering && self.mailbox_drops() == 0 && self.pool_skips() == 0 {
             return None;
@@ -1056,7 +1209,7 @@ impl Mpv {
         if self.gpu_rendering {
             let stats = gpui_apple::metal_renderer::presentation_stats();
             return Some(format!(
-                "mailbox drops {}, pool skips {}, Metal command buffers {}, drawable presents {} (presentation callback, not scanout)",
+                "mailbox drops {}, pool skips {}; GPUI compositor process-wide (all windows): Metal command-buffer completions {}, drawable presentation callbacks {} (not scanout)",
                 self.mailbox_drops(),
                 self.pool_skips(),
                 stats.gpu_completed,

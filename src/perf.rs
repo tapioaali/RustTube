@@ -60,7 +60,7 @@ pub fn init() {
                 {
                     let now = gpui_apple::metal_renderer::presentation_stats();
                     eprintln!(
-                        "[perf] metal command-buffer completions {:.1}/s | drawable presents {:.1}/s (GPU completion is not scanout)",
+                        "[perf] GPUI compositor process-wide (all windows): Metal command-buffer completions {:.1}/s | drawable presentation callbacks {:.1}/s (GPU completion is not scanout)",
                         now.gpu_completed.saturating_sub(last_metal.gpu_completed) as f64 / 2.0,
                         now.presented.saturating_sub(last_metal.presented) as f64 / 2.0,
                     );
