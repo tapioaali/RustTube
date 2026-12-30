@@ -44,6 +44,11 @@ pub struct RenderImageParams {
 mod d3d11_image;
 #[cfg(windows)]
 pub use d3d11_image::*;
+// Stream Tube patch: GPU-resident macOS video images.
+#[cfg(target_os = "macos")]
+mod macos_image;
+#[cfg(target_os = "macos")]
+pub use macos_image::*;
 
 static NEXT_IMAGE_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -56,6 +61,8 @@ pub struct RenderImage {
     data: SmallVec<[Frame; 1]>,
     #[cfg(windows)]
     gpu: Option<std::sync::Arc<D3D11Image>>,
+    #[cfg(target_os = "macos")]
+    macos_gpu: Option<std::sync::Arc<MacOSImage>>,
 }
 
 impl PartialEq for RenderImage {
@@ -75,6 +82,8 @@ impl RenderImage {
             data: data.into(),
             #[cfg(windows)]
             gpu: None,
+            #[cfg(target_os = "macos")]
+            macos_gpu: None,
         }
     }
 
@@ -95,6 +104,23 @@ impl RenderImage {
         self.gpu.as_ref()
     }
 
+    /// Create an image backed by an IOSurface, without a CPU pixel buffer.
+    #[cfg(target_os = "macos")]
+    pub fn from_macos(image: std::sync::Arc<MacOSImage>) -> Self {
+        Self {
+            id: ImageId(NEXT_IMAGE_ID.fetch_add(1, SeqCst)),
+            scale_factor: 1.0,
+            data: SmallVec::new(),
+            macos_gpu: Some(image),
+        }
+    }
+
+    /// The IOSurface backing this image, if it is GPU-resident.
+    #[cfg(target_os = "macos")]
+    pub fn macos_image(&self) -> Option<&std::sync::Arc<MacOSImage>> {
+        self.macos_gpu.as_ref()
+    }
+
     /// Convert this image into a byte slice.
     pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
         self.data
@@ -106,6 +132,10 @@ impl RenderImage {
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
         #[cfg(windows)]
         if let Some(image) = &self.gpu {
+            return if frame_index == 0 { image.size } else { Size::default() };
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(image) = &self.macos_gpu {
             return if frame_index == 0 { image.size } else { Size::default() };
         }
         self.data
@@ -137,15 +167,33 @@ impl RenderImage {
         if self.gpu.is_some() {
             return 1;
         }
+        #[cfg(target_os = "macos")]
+        if self.macos_gpu.is_some() {
+            return 1;
+        }
         self.data.len()
     }
 }
 
 impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(windows)]
+        let gpu_size = self.gpu.as_ref().map(|image| image.size);
+        #[cfg(target_os = "macos")]
+        let gpu_size = self.macos_gpu.as_ref().map(|image| image.size);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let gpu_size: Option<Size<DevicePixels>> = None;
         f.debug_struct("ImageData")
             .field("id", &self.id)
-            .field("size", &self.data.first().map(|f| f.buffer().dimensions()))
+            .field(
+                "size",
+                &self
+                    .data
+                    .first()
+                    .map(|f| f.buffer().dimensions())
+                    .map(|(width, height)| size(width.into(), height.into()))
+                    .or(gpu_size),
+            )
             .finish()
     }
 }

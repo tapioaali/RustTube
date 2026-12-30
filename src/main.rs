@@ -34,6 +34,20 @@ use gpui_kit::*;
 /// Window placement from the last session (bounds, display, maximized), or a
 /// centered default sized to the screen.
 fn saved_window_placement(cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    if let Ok(spec) = std::env::var("STREAMTUBE_WINDOW_SIZE") {
+        let parts: Vec<_> = spec.split(['x', 'X']).collect();
+        if let (Some(w), Some(h)) = (
+            parts.first().and_then(|s| s.parse::<f32>().ok()),
+            parts.get(1).and_then(|s| s.parse::<f32>().ok()),
+        ) {
+            if w >= 640.0 && h >= 400.0 {
+                return (
+                    WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx)),
+                    None,
+                );
+            }
+        }
+    }
     if let Some(v) =
         store::kv_get("window").and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
     {

@@ -580,7 +580,10 @@ mod tests {
                     ("ytdl", "no"),
                     ("aid", "no"),
                 ],
-                Some(device),
+                RendererRequest {
+                    compositor: Some(device),
+                    ..Default::default()
+                },
                 move |event| {
                     let _ = tx.send(event);
                 },

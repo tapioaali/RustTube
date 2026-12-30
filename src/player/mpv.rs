@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(windows)]
 mod d3d11;
+#[cfg(target_os = "macos")]
+mod macos;
 
 type mpv_handle = c_void;
 type mpv_render_context = c_void;
@@ -114,6 +116,7 @@ impl Node {
 const EV_SHUTDOWN: c_int = 1;
 const EV_END_FILE: c_int = 7;
 const EV_FILE_LOADED: c_int = 8;
+const EV_SEEK: c_int = 20;
 const EV_PROPERTY_CHANGE: c_int = 22;
 const EV_PLAYBACK_RESTART: c_int = 21;
 
@@ -436,7 +439,7 @@ pub enum MpvEvent {
     EndFile { eof: bool, error: Option<String> },
     Prop(&'static str, PropValue),
     Frame,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     RenderFailed(String),
     Shutdown,
 }
@@ -466,6 +469,8 @@ const OBSERVED: &[(&str, c_int)] = &[
     ("container-fps", MPV_FORMAT_DOUBLE),
     ("core-idle", MPV_FORMAT_FLAG),
     ("audio-device-list", MPV_FORMAT_STRING),
+    ("hwdec-current", MPV_FORMAT_STRING),
+    ("video-params/pixelformat", MPV_FORMAT_STRING),
 ];
 
 #[cfg(windows)]
@@ -482,6 +487,145 @@ fn set_playback_awake(playing: bool) {
     unsafe { SetThreadExecutionState(flags) };
 }
 
+/// Tracks direct VideoToolbox selection without treating transient decoder
+/// property updates during load, seek or reconfigure as a permanent failure.
+#[cfg(target_os = "macos")]
+struct DirectVerify {
+    hwdec: Option<String>,
+    pixel_format: Option<String>,
+    file_active: bool,
+    playback_started: bool,
+    seeking: bool,
+    failed: bool,
+    deadline: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "macos")]
+impl DirectVerify {
+    const GRACE: std::time::Duration = std::time::Duration::from_millis(750);
+
+    fn new() -> Self {
+        Self {
+            hwdec: None,
+            pixel_format: None,
+            file_active: false,
+            playback_started: false,
+            seeking: false,
+            failed: false,
+            deadline: None,
+        }
+    }
+
+    fn reset_file(&mut self) {
+        self.hwdec = None;
+        self.pixel_format = None;
+        self.file_active = false;
+        self.playback_started = false;
+        self.seeking = false;
+        self.failed = false;
+        self.deadline = None;
+    }
+
+    fn on_file_loaded(&mut self) {
+        self.file_active = true;
+        self.playback_started = false;
+        self.seeking = false;
+        self.deadline = None;
+    }
+
+    fn on_seek(&mut self) {
+        self.seeking = true;
+        self.deadline = None;
+    }
+
+    fn on_playback_restart(&mut self) {
+        if self.file_active {
+            self.playback_started = true;
+            self.seeking = false;
+        }
+        self.update();
+    }
+
+    fn set_property(&mut self, name: &str, value: &str) {
+        match name {
+            "hwdec-current" => self.hwdec = Some(value.to_string()),
+            "video-params/pixelformat" => self.pixel_format = Some(value.to_string()),
+            _ => {}
+        }
+        self.update();
+    }
+
+    fn clear_property(&mut self, name: &str) {
+        match name {
+            "hwdec-current" => self.hwdec = None,
+            "video-params/pixelformat" => self.pixel_format = None,
+            _ => {}
+        }
+        self.update();
+    }
+
+    fn update(&mut self) {
+        if self.failed {
+            self.deadline = None;
+            return;
+        }
+        let ready = self.file_active && self.playback_started && !self.seeking;
+        let non_direct = match (self.hwdec.as_deref(), self.pixel_format.as_deref()) {
+            (Some(hw), Some(pf)) if !hw.is_empty() && !pf.is_empty() => {
+                hw != "videotoolbox" || pf != "videotoolbox"
+            }
+            _ => false,
+        };
+        if ready && non_direct {
+            if self.deadline.is_none() {
+                self.deadline = Some(std::time::Instant::now() + Self::GRACE);
+            }
+        } else {
+            self.deadline = None;
+        }
+    }
+
+    fn wait_timeout(&self) -> f64 {
+        if self.failed {
+            return -1.0;
+        }
+        match self.deadline {
+            Some(deadline) => deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs_f64(),
+            None => -1.0,
+        }
+    }
+
+    fn take_failure(&mut self) -> Option<String> {
+        if self.failed {
+            return None;
+        }
+        let deadline = self.deadline?;
+        if std::time::Instant::now() < deadline {
+            return None;
+        }
+        let ready = self.file_active && self.playback_started && !self.seeking;
+        let (hw, pf) = match (self.hwdec.as_deref(), self.pixel_format.as_deref()) {
+            (Some(hw), Some(pf)) if !hw.is_empty() && !pf.is_empty() => (hw, pf),
+            _ => {
+                self.deadline = None;
+                return None;
+            }
+        };
+        if !ready || (hw == "videotoolbox" && pf == "videotoolbox") {
+            self.deadline = None;
+            return None;
+        }
+        let reason = format!(
+            "direct VideoToolbox unavailable (hwdec-current={hw}, pixelformat={pf})"
+        );
+        self.failed = true;
+        self.deadline = None;
+        Some(reason)
+    }
+}
+
 struct Handle(*mut mpv_handle);
 unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
@@ -496,14 +640,14 @@ pub struct VideoFrame {
     pub height: u32,
     pub data: Vec<u8>,
     pub sample_size: (u32, u32),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     image: Option<Arc<gpui_kit::RenderImage>>,
     pub picture_serial: u64,
 }
 
 impl VideoFrame {
     pub fn into_image(self) -> Option<Arc<gpui_kit::RenderImage>> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(image) = self.image {
             return Some(image);
         }
@@ -512,9 +656,9 @@ impl VideoFrame {
     }
 
     pub fn has_gpu_image(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         { self.image.is_some() }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         { false }
     }
 }
@@ -528,15 +672,36 @@ struct RenderShared {
     stop: AtomicBool,
     force: AtomicBool,
     analysis_interval_ms: AtomicU64,
+    mailbox_drops: AtomicU64,
+    pool_skips: AtomicU64,
 }
+
+#[cfg(windows)]
+#[derive(Default)]
+struct RendererRequest {
+    compositor: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct RendererRequest {
+    gpu_requested: bool,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[derive(Default)]
+struct RendererRequest {}
 
 pub struct Mpv {
     h: Arc<Handle>,
     render: Arc<RenderShared>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     gpu_rendering: bool,
+    fallback_reason: Option<String>,
     #[cfg(windows)]
     compositor: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+    #[cfg(target_os = "macos")]
+    compositor: Option<usize>,
 }
 
 /// The shortest time between two rendered pictures (60 a second).
@@ -557,28 +722,37 @@ impl Mpv {
     /// Creates a player. `events` receives property changes and frame notifications.
     #[cfg(test)]
     pub fn new(options: &[(&str, &str)], events: impl Fn(MpvEvent) + Send + Sync + 'static) -> Result<Arc<Self>> {
-        Self::new_inner(options, #[cfg(windows)] None, events)
+        Self::new_inner(options, RendererRequest::default(), events)
     }
 
     pub fn new_for_app(
         options: &[(&str, &str)], cx: &gpui_kit::App, force_software: bool,
         events: impl Fn(MpvEvent) + Send + Sync + 'static,
     ) -> Result<Arc<Self>> {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = (cx, force_software);
-        Self::new_inner(
-            options,
+        #[cfg(target_os = "macos")]
+        let _ = cx;
+        let request = RendererRequest {
             #[cfg(windows)]
-            if force_software { None } else { cx.d3d11_device() },
-            events,
-        )
+            compositor: if force_software { None } else { cx.d3d11_device() },
+            #[cfg(target_os = "macos")]
+            gpu_requested: !force_software && options.iter().any(|&(k, v)| k == "hwdec" && v != "no"),
+        };
+        Self::new_inner(options, request, events)
     }
 
     fn new_inner(
         options: &[(&str, &str)],
-        #[cfg(windows)] compositor: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+        request: RendererRequest,
         events: impl Fn(MpvEvent) + Send + Sync + 'static,
     ) -> Result<Arc<Self>> {
+        #[cfg(windows)]
+        let RendererRequest { compositor } = request;
+        #[cfg(target_os = "macos")]
+        let RendererRequest { gpu_requested } = request;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = request;
         let (_, f) = lib()?;
         let events = Arc::new(events);
         unsafe {
@@ -608,7 +782,10 @@ impl Mpv {
                 stop: AtomicBool::new(false),
                 force: AtomicBool::new(false),
                 analysis_interval_ms: AtomicU64::new(0),
+                mailbox_drops: AtomicU64::new(0),
+                pool_skips: AtomicU64::new(0),
             });
+            let handle = Arc::new(Handle(h));
             #[cfg(windows)]
             let mut gpu = compositor.clone()
                 .filter(|_| (f.client_api_version)() >= ((2 << 16) | 6))
@@ -630,6 +807,56 @@ impl Mpv {
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            let mut mac_gpu_rendering = false;
+            #[cfg(target_os = "macos")]
+            let mut mac_fallback_reason = None;
+            #[cfg(target_os = "macos")]
+            let mut mac_render_thread = None;
+            #[cfg(target_os = "macos")]
+            if gpu_requested {
+                let thread_render = render.clone();
+                let thread_events = events.clone();
+                let thread_handle = handle.clone();
+                let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<std::result::Result<(), String>>(0);
+                match std::thread::Builder::new()
+                    .name("mpv-render".into())
+                    .spawn(move || match macos::Renderer::create_context(f, thread_handle.clone(), &thread_render) {
+                        Ok((mut renderer, rctx)) => {
+                            let _ = ready_tx.send(Ok(()));
+                            macos::render_loop(f, &mut renderer, rctx, &thread_render, &thread_events);
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e.to_string()));
+                        }
+                    }) {
+                    Ok(thread) => match ready_rx.recv() {
+                        Ok(Ok(())) => {
+                            mac_gpu_rendering = true;
+                            mac_render_thread = Some(thread);
+                        }
+                        Ok(Err(reason)) => {
+                            let _ = thread.join();
+                            eprintln!("[mpv] macOS GPU renderer unavailable, using software copy-back: {reason}");
+                            mac_fallback_reason = Some(reason);
+                        }
+                        Err(_) => {
+                            let _ = thread.join();
+                            let reason = "macOS GPU render startup failed".to_string();
+                            eprintln!("[mpv] {reason}, using software copy-back");
+                            mac_fallback_reason = Some(reason);
+                        }
+                    },
+                    Err(e) => {
+                        let reason = format!("could not start macOS GPU render thread: {e}");
+                        eprintln!("[mpv] {reason}, using software copy-back");
+                        mac_fallback_reason = Some(reason);
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            let gpu_rendering = mac_gpu_rendering;
+            #[cfg(not(target_os = "macos"))]
             let gpu_rendering = !rctx.is_null();
             if !gpu_rendering {
                 let mut params = [
@@ -642,16 +869,30 @@ impl Mpv {
                     return Err(anyhow!("render context: {}", err_str(rc)));
                 }
             }
+            #[cfg(not(target_os = "macos"))]
             (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&render) as *mut c_void);
+            #[cfg(target_os = "macos")]
+            if !gpu_rendering {
+                (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&render) as *mut c_void);
+            }
 
-            let handle = Arc::new(Handle(h));
+            #[cfg(target_os = "macos")]
+            let fallback_reason = mac_fallback_reason;
+            #[cfg(not(target_os = "macos"))]
+            let fallback_reason = None;
             let mpv = Arc::new(Mpv {
                 h: handle.clone(), render: render.clone(), threads: Mutex::new(Vec::new()), gpu_rendering,
+                fallback_reason,
                 #[cfg(windows)]
                 compositor: if gpu_rendering { compositor } else { None },
+                #[cfg(target_os = "macos")]
+                compositor: if gpu_rendering { gpui_apple::metal_renderer::compositor_device_identity() } else { None },
             });
             if gpu_rendering && options.iter().any(|&(k, v)| k == "hwdec" && v != "no") {
+                #[cfg(windows)]
                 mpv.set("hwdec", "d3d11va");
+                #[cfg(target_os = "macos")]
+                mpv.set("hwdec", "videotoolbox");
             }
 
             // event thread
@@ -659,57 +900,101 @@ impl Mpv {
             let ev_cb = events.clone();
             let t1 = std::thread::Builder::new().name("mpv-events".into()).spawn(move || {
                 let (_, f) = lib().unwrap();
+                #[cfg(target_os = "macos")]
+                let gpu_for_events = gpu_rendering;
+                #[cfg(target_os = "macos")]
+                let mut direct_verify = DirectVerify::new();
                 loop {
-                    let e = (f.wait_event)(ev_handle.0, -1.0);
-                    if e.is_null() {
-                        continue;
-                    }
-                    let e = &*e;
-                    match e.event_id {
-                        0 => {}
-                        EV_SHUTDOWN => {
-                            ev_cb(MpvEvent::Shutdown);
-                            break;
-                        }
-                        EV_FILE_LOADED => ev_cb(MpvEvent::FileLoaded),
-                        EV_PLAYBACK_RESTART => ev_cb(MpvEvent::PlaybackRestart),
-                        EV_END_FILE => {
-                            let d = &*(e.data as *const mpv_event_end_file);
-                            // reason: 0 eof, 2 stop, 3 quit, 4 error, 5 redirect
-                            ev_cb(MpvEvent::EndFile {
-                                eof: d.reason == 0,
-                                error: (d.reason == 4).then(|| err_str(d.error)),
-                            });
-                        }
-                        EV_PROPERTY_CHANGE => {
-                            let p = &*(e.data as *const mpv_event_property);
-                            let idx = e.reply_userdata as usize;
-                            if idx < OBSERVED.len() {
-                                let name = OBSERVED[idx].0;
-                                let val = if p.data.is_null() {
-                                    None
-                                } else {
-                                    match p.format {
-                                        MPV_FORMAT_DOUBLE => Some(PropValue::Double(*(p.data as *const f64))),
-                                        MPV_FORMAT_FLAG => Some(PropValue::Flag(*(p.data as *const c_int) != 0)),
-                                        MPV_FORMAT_NODE => (&*p.data.cast::<Node>()).cache_state(),
-                                        MPV_FORMAT_STRING => {
-                                            let s = *(p.data as *const *const c_char);
-                                            (!s.is_null()).then(|| PropValue::Str(CStr::from_ptr(s).to_string_lossy().into_owned()))
-                                        }
-                                        _ => None,
-                                    }
-                                };
-                                #[cfg(windows)]
-                                if name == "core-idle" {
-                                    set_playback_awake(matches!(val.as_ref(), Some(PropValue::Flag(false))));
+                    #[cfg(target_os = "macos")]
+                    let timeout = if gpu_for_events { direct_verify.wait_timeout() } else { -1.0 };
+                    #[cfg(not(target_os = "macos"))]
+                    let timeout = -1.0;
+                    let e = (f.wait_event)(ev_handle.0, timeout);
+                    if !e.is_null() {
+                        let e = &*e;
+                        match e.event_id {
+                            0 => {}
+                            EV_SHUTDOWN => {
+                                ev_cb(MpvEvent::Shutdown);
+                                break;
+                            }
+                            EV_FILE_LOADED => {
+                                #[cfg(target_os = "macos")]
+                                if gpu_for_events {
+                                    direct_verify.on_file_loaded();
                                 }
-                                if let Some(v) = val {
-                                    ev_cb(MpvEvent::Prop(name, v));
+                                ev_cb(MpvEvent::FileLoaded);
+                            }
+                            EV_SEEK => {
+                                #[cfg(target_os = "macos")]
+                                if gpu_for_events {
+                                    direct_verify.on_seek();
                                 }
                             }
+                            EV_PLAYBACK_RESTART => {
+                                #[cfg(target_os = "macos")]
+                                if gpu_for_events {
+                                    direct_verify.on_playback_restart();
+                                }
+                                ev_cb(MpvEvent::PlaybackRestart);
+                            }
+                            EV_END_FILE => {
+                                let d = &*(e.data as *const mpv_event_end_file);
+                                #[cfg(target_os = "macos")]
+                                if gpu_for_events {
+                                    direct_verify.reset_file();
+                                }
+                                // reason: 0 eof, 2 stop, 3 quit, 4 error, 5 redirect
+                                ev_cb(MpvEvent::EndFile {
+                                    eof: d.reason == 0,
+                                    error: (d.reason == 4).then(|| err_str(d.error)),
+                                });
+                            }
+                            EV_PROPERTY_CHANGE => {
+                                let p = &*(e.data as *const mpv_event_property);
+                                let idx = e.reply_userdata as usize;
+                                if idx < OBSERVED.len() {
+                                    let name = OBSERVED[idx].0;
+                                    let val = if p.data.is_null() {
+                                        None
+                                    } else {
+                                        match p.format {
+                                            MPV_FORMAT_DOUBLE => Some(PropValue::Double(*(p.data as *const f64))),
+                                            MPV_FORMAT_FLAG => Some(PropValue::Flag(*(p.data as *const c_int) != 0)),
+                                            MPV_FORMAT_NODE => (&*p.data.cast::<Node>()).cache_state(),
+                                            MPV_FORMAT_STRING => {
+                                                let s = *(p.data as *const *const c_char);
+                                                (!s.is_null()).then(|| PropValue::Str(CStr::from_ptr(s).to_string_lossy().into_owned()))
+                                            }
+                                            _ => None,
+                                        }
+                                    };
+                                    #[cfg(windows)]
+                                    if name == "core-idle" {
+                                        set_playback_awake(matches!(val.as_ref(), Some(PropValue::Flag(false))));
+                                    }
+                                    #[cfg(target_os = "macos")]
+                                    if gpu_for_events {
+                                        match (name, &val) {
+                                            ("hwdec-current", Some(PropValue::Str(s))) => direct_verify.set_property(name, s),
+                                            ("video-params/pixelformat", Some(PropValue::Str(s))) => direct_verify.set_property(name, s),
+                                            ("hwdec-current" | "video-params/pixelformat", _) => direct_verify.clear_property(name),
+                                            _ => {}
+                                        }
+                                    }
+                                    if let Some(v) = val {
+                                        ev_cb(MpvEvent::Prop(name, v));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
+                    }
+                    #[cfg(target_os = "macos")]
+                    if gpu_for_events {
+                        if let Some(reason) = direct_verify.take_failure() {
+                            ev_cb(MpvEvent::RenderFailed(reason));
+                        }
                     }
                 }
                 #[cfg(windows)]
@@ -717,137 +1002,153 @@ impl Mpv {
             })?;
 
             // render thread
-            let r = render.clone();
-            let frame_cb = events.clone();
-            let rc_ptr = RenderCtx(rctx);
-            let t2 = std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
-                let rc_ptr = rc_ptr;
-                let (_, f) = lib().unwrap();
-                let mut buf: Vec<Block> = Vec::new();
-                let mut last_size = (0u32, 0u32);
-                let mut last_render = std::time::Instant::now() - MIN_FRAME_INTERVAL;
-                let fmt = CString::new("bgr0").unwrap();
-                loop {
-                    {
-                        let mut w = r.wake.lock();
-                        while !*w && !r.stop.load(Ordering::Relaxed) {
-                            r.cv.wait(&mut w);
-                        }
-                        *w = false;
-                    }
-                    if r.stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let flags = (f.rc_update)(rc_ptr.0);
-                    let forced = r.force.swap(false, Ordering::Relaxed);
-                    if flags & RENDER_UPDATE_FRAME == 0 && !forced {
-                        continue;
-                    }
-                    // At most 60 pictures a second: a 60 fps video at 2x would otherwise
-                    // render, copy and upload 120 full frames a second and fall behind
-                    // (stutter, then freezes). mpv drops the frames that arrive meanwhile
-                    // and the next render shows the newest one.
-                    if !forced {
-                        let since = last_render.elapsed();
-                        if since < MIN_FRAME_INTERVAL {
-                            std::thread::sleep(MIN_FRAME_INTERVAL - since);
-                        }
-                    }
-                    last_render = std::time::Instant::now();
-                    let (tw, th) = *r.target.lock();
-                    let w = ((tw.max(16) + 15) / 16) * 16;
-                    let h = th.max(16);
-                    let mut info = RenderFrameInfo::default();
-                    let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
-                    let info_result = (f.rc_get_info)(rc_ptr.0, param);
-                    let new_picture = if info_result >= 0 {
-                        info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
-                    } else {
-                        flags & RENDER_UPDATE_FRAME != 0
-                    };
-                    #[cfg(windows)]
-                    if let Some(renderer) = &mut gpu {
-                        let t0 = std::time::Instant::now();
-                        let result = renderer.render(f, rc_ptr.0, w, h, r.analysis_interval_ms.load(Ordering::Relaxed));
-                        crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
-                        match result {
-                            Ok(Some(mut frame)) => {
-                                crate::perf::add(&crate::perf::MPV_FRAMES, 1);
-                                frame.picture_serial = if new_picture {
-                                    r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
-                                } else {
-                                    r.presented_frames.load(Ordering::Relaxed)
-                                };
-                                *r.frame.lock() = Some(frame);
-                                frame_cb(MpvEvent::Frame);
+            let spawn_software_render = move || -> std::io::Result<std::thread::JoinHandle<()>> {
+                #[cfg(windows)]
+                let mut gpu = gpu;
+                let r = render.clone();
+                let frame_cb = events.clone();
+                let rc_ptr = RenderCtx(rctx);
+                std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
+                        let rc_ptr = rc_ptr;
+                        let (_, f) = lib().unwrap();
+                        let mut buf: Vec<Block> = Vec::new();
+                        let mut last_size = (0u32, 0u32);
+                        let mut last_render = std::time::Instant::now() - MIN_FRAME_INTERVAL;
+                        let fmt = CString::new("bgr0").unwrap();
+                        loop {
+                            {
+                                let mut w = r.wake.lock();
+                                while !*w && !r.stop.load(Ordering::Relaxed) {
+                                    r.cv.wait(&mut w);
+                                }
+                                *w = false;
                             }
-                            Ok(None) => {}
-                            Err(e) => {
-                                frame_cb(MpvEvent::RenderFailed(e.to_string()));
+                            if r.stop.load(Ordering::Relaxed) {
                                 break;
                             }
+                            let flags = (f.rc_update)(rc_ptr.0);
+                            let forced = r.force.swap(false, Ordering::Relaxed);
+                            if flags & RENDER_UPDATE_FRAME == 0 && !forced {
+                                continue;
+                            }
+                            // At most 60 pictures a second: a 60 fps video at 2x would otherwise
+                            // render, copy and upload 120 full frames a second and fall behind
+                            // (stutter, then freezes). mpv drops the frames that arrive meanwhile
+                            // and the next render shows the newest one.
+                            if !forced {
+                                let since = last_render.elapsed();
+                                if since < MIN_FRAME_INTERVAL {
+                                    std::thread::sleep(MIN_FRAME_INTERVAL - since);
+                                }
+                            }
+                            last_render = std::time::Instant::now();
+                            let (tw, th) = *r.target.lock();
+                            let w = ((tw.max(16) + 15) / 16) * 16;
+                            let h = th.max(16);
+                            let mut info = RenderFrameInfo::default();
+                            let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
+                            let info_result = (f.rc_get_info)(rc_ptr.0, param);
+                            let new_picture = if info_result >= 0 {
+                                info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
+                            } else {
+                                flags & RENDER_UPDATE_FRAME != 0
+                            };
+                            #[cfg(windows)]
+                            if let Some(renderer) = &mut gpu {
+                                let t0 = std::time::Instant::now();
+                                let result = renderer.render(f, rc_ptr.0, w, h, r.analysis_interval_ms.load(Ordering::Relaxed));
+                                crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
+                                match result {
+                                    Ok(Some(mut frame)) => {
+                                        crate::perf::add(&crate::perf::MPV_FRAMES, 1);
+                                        frame.picture_serial = if new_picture {
+                                            r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
+                                        } else {
+                                            r.presented_frames.load(Ordering::Relaxed)
+                                        };
+                                        *r.frame.lock() = Some(frame);
+                                        frame_cb(MpvEvent::Frame);
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        frame_cb(MpvEvent::RenderFailed(e.to_string()));
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                            let stride = w as usize * 4;
+                            let bytes = stride * h as usize;
+                            let blocks = bytes.div_ceil(64);
+                            if (w, h) != last_size {
+                                // a new size reinterprets the old pixels at a different stride, which
+                                // shows up as streaks until mpv has a frame to draw: start from black
+                                last_size = (w, h);
+                                buf.clear();
+                                buf.resize(blocks, Block([0; 64]));
+                            }
+                            let mut size = [w as c_int, h as c_int];
+                            let mut stride_v: usize = stride;
+                            let mut no_block: c_int = 0;
+                            let mut params = [
+                                mpv_render_param { kind: RP_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
+                                mpv_render_param { kind: RP_SW_FORMAT, data: fmt.as_ptr() as *mut c_void },
+                                mpv_render_param { kind: RP_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
+                                mpv_render_param { kind: RP_SW_POINTER, data: buf.as_mut_ptr() as *mut c_void },
+                                mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
+                                mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+                            ];
+                            let t0 = std::time::Instant::now();
+                            let rc = (f.rc_render)(rc_ptr.0, params.as_mut_ptr());
+                            crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
+                            crate::perf::add(&crate::perf::MPV_FRAMES, 1);
+                            if rc < 0 {
+                                continue;
+                            }
+                            // one pass: copy each pixel out with its padding byte set to opaque
+                            // (the buffer is 64-byte aligned, so reading it as u32 is fine)
+                            let src = std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4);
+                            let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
+                            // a frame the UI never picked up gives its buffer back; otherwise a
+                            // fresh one, written once (not zeroed first: ~8 MB a frame at 1080p)
+                            let previous = r.frame.lock().take();
+                            if previous.is_some() {
+                                r.mailbox_drops.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let mut data = previous.map(|f| f.data).filter(|d| d.capacity() >= bytes).unwrap_or_default();
+                            data.clear();
+                            data.reserve_exact(bytes);
+                            for (d, s) in data.spare_capacity_mut()[..bytes].chunks_exact_mut(4).zip(src) {
+                                for (o, b) in d.iter_mut().zip((s | opaque).to_ne_bytes()) {
+                                    o.write(b);
+                                }
+                            }
+                            // SAFETY: the loop above wrote all `bytes` bytes (bytes is w*h*4, src has w*h pixels)
+                            data.set_len(bytes);
+                            let picture_serial = if new_picture {
+                                r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
+                            } else {
+                                r.presented_frames.load(Ordering::Relaxed)
+                            };
+                            *r.frame.lock() = Some(VideoFrame {
+                                width: w, height: h, data, sample_size: (w, h),
+                                #[cfg(any(windows, target_os = "macos"))]
+                                image: None,
+                                picture_serial,
+                            });
+                            frame_cb(MpvEvent::Frame);
                         }
-                        continue;
-                    }
-                    let stride = w as usize * 4;
-                    let bytes = stride * h as usize;
-                    let blocks = bytes.div_ceil(64);
-                    if (w, h) != last_size {
-                        // a new size reinterprets the old pixels at a different stride, which
-                        // shows up as streaks until mpv has a frame to draw: start from black
-                        last_size = (w, h);
-                        buf.clear();
-                        buf.resize(blocks, Block([0; 64]));
-                    }
-                    let mut size = [w as c_int, h as c_int];
-                    let mut stride_v: usize = stride;
-                    let mut no_block: c_int = 0;
-                    let mut params = [
-                        mpv_render_param { kind: RP_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
-                        mpv_render_param { kind: RP_SW_FORMAT, data: fmt.as_ptr() as *mut c_void },
-                        mpv_render_param { kind: RP_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
-                        mpv_render_param { kind: RP_SW_POINTER, data: buf.as_mut_ptr() as *mut c_void },
-                        mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
-                        mpv_render_param { kind: 0, data: std::ptr::null_mut() },
-                    ];
-                    let t0 = std::time::Instant::now();
-                    let rc = (f.rc_render)(rc_ptr.0, params.as_mut_ptr());
-                    crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
-                    crate::perf::add(&crate::perf::MPV_FRAMES, 1);
-                    if rc < 0 {
-                        continue;
-                    }
-                    // one pass: copy each pixel out with its padding byte set to opaque
-                    // (the buffer is 64-byte aligned, so reading it as u32 is fine)
-                    let src = std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4);
-                    let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
-                    // a frame the UI never picked up gives its buffer back; otherwise a
-                    // fresh one, written once (not zeroed first: ~8 MB a frame at 1080p)
-                    let mut data = r.frame.lock().take().map(|f| f.data).filter(|d| d.capacity() >= bytes).unwrap_or_default();
-                    data.clear();
-                    data.reserve_exact(bytes);
-                    for (d, s) in data.spare_capacity_mut()[..bytes].chunks_exact_mut(4).zip(src) {
-                        for (o, b) in d.iter_mut().zip((s | opaque).to_ne_bytes()) {
-                            o.write(b);
-                        }
-                    }
-                    // SAFETY: the loop above wrote all `bytes` bytes (bytes is w*h*4, src has w*h pixels)
-                    data.set_len(bytes);
-                    let picture_serial = if new_picture {
-                        r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
-                    } else {
-                        r.presented_frames.load(Ordering::Relaxed)
-                    };
-                    *r.frame.lock() = Some(VideoFrame {
-                        width: w, height: h, data, sample_size: (w, h),
-                        #[cfg(windows)]
-                        image: None,
-                        picture_serial,
-                    });
-                    frame_cb(MpvEvent::Frame);
-                }
-                (f.rc_free)(rc_ptr.0);
-            })?;
+                        (f.rc_free)(rc_ptr.0);
+                })
+            };
+            #[cfg(target_os = "macos")]
+            let t2 = if gpu_rendering {
+                mac_render_thread.take().expect("macOS GPU render thread")
+            } else {
+                spawn_software_render()?
+            };
+            #[cfg(not(target_os = "macos"))]
+            let t2 = spawn_software_render()?;
             mpv.threads.lock().extend([t1, t2]);
             Ok(mpv)
         }
@@ -856,12 +1157,83 @@ impl Mpv {
     /// Decoder preference suitable for the currently active render backend.
     pub fn hwdec<'a>(&self, mode: &'a str) -> &'a str {
         let v = crate::store::hwdec_value(mode);
-        if v == "no" { "no" } else if self.gpu_rendering { "d3d11va" } else if v == "auto-copy" { "vaapi-copy,auto-copy" } else { v }
+        if v == "no" {
+            return "no";
+        }
+        #[cfg(windows)]
+        if self.gpu_rendering {
+            return "d3d11va";
+        }
+        #[cfg(target_os = "macos")]
+        if self.gpu_rendering {
+            return "videotoolbox";
+        }
+        if v == "auto-copy" { "vaapi-copy,auto-copy" } else { v }
     }
 
-    #[cfg(windows)]
+    pub fn renderer_name(&self) -> &'static str {
+        #[cfg(windows)]
+        if self.gpu_rendering {
+            return "D3D11 GPU";
+        }
+        #[cfg(target_os = "macos")]
+        if self.gpu_rendering {
+            return "Metal GPU (OpenGL IOSurface)";
+        }
+        "software copy-back"
+    }
+
+    /// Why a requested GPU renderer fell back to the software path.
+    pub fn renderer_fallback_reason(&self) -> Option<String> {
+        self.fallback_reason.clone()
+    }
+
+    pub fn gpu_active(&self) -> bool {
+        self.gpu_rendering
+    }
+
+    pub fn mailbox_drops(&self) -> u64 {
+        self.render.mailbox_drops.load(Ordering::Relaxed)
+    }
+
+    pub fn pool_skips(&self) -> u64 {
+        self.render.pool_skips.load(Ordering::Relaxed)
+    }
+
+    /// Per-player drops plus separate process-wide GPUI compositor counters.
+    pub fn renderer_diagnostics(&self) -> Option<String> {
+        if !self.gpu_rendering && self.mailbox_drops() == 0 && self.pool_skips() == 0 {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        if self.gpu_rendering {
+            let stats = gpui_apple::metal_renderer::presentation_stats();
+            return Some(format!(
+                "mailbox drops {}, pool skips {}; GPUI compositor process-wide (all windows): Metal command-buffer completions {}, drawable presentation callbacks {} (not scanout)",
+                self.mailbox_drops(),
+                self.pool_skips(),
+                stats.gpu_completed,
+                stats.presented
+            ));
+        }
+        Some(format!(
+            "mailbox drops {}, pool skips {}",
+            self.mailbox_drops(),
+            self.pool_skips()
+        ))
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn compositor_changed(&self, cx: &gpui_kit::App) -> bool {
-        self.gpu_rendering && self.compositor != cx.d3d11_device()
+        #[cfg(windows)]
+        {
+            self.gpu_rendering && self.compositor != cx.d3d11_device()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = cx;
+            self.gpu_rendering && self.compositor != gpui_apple::metal_renderer::compositor_device_identity()
+        }
     }
 
     pub fn set_analysis_interval(&self, ms: u64) {

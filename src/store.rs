@@ -84,6 +84,10 @@ pub struct Settings {
     /// libmpv `hwdec`: "auto" (direct where supported), "auto-copy" or "no"
     #[serde(default = "default_hwdec", deserialize_with = "deserialize_hwdec")]
     pub hwdec: String,
+    /// macOS-only opt-in: render libmpv with CGL into BGRA IOSurfaces and
+    /// composite directly in GPUI's Metal renderer using direct VideoToolbox.
+    /// Default off keeps the existing copy-back renderer.
+    pub macos_gpu_composition: bool,
     /// render video at its native size instead of downscaling it to the player
     pub full_resolution: bool,
     pub audio_only: bool,
@@ -306,6 +310,7 @@ impl Default for Settings {
             resume_playback: true,
             volume: 80.0,
             hwdec: default_hwdec(),
+            macos_gpu_composition: false,
             full_resolution: false,
             audio_only: false,
             captions_enabled: false,
@@ -1924,6 +1929,15 @@ mod settings_tests {
         let off = Settings { miniplayer_on_leave: false, ..old };
         let restored = settings_from_value(serde_json::to_value(off).unwrap());
         assert!(!restored.miniplayer_on_leave);
+    }
+
+    #[test]
+    fn macos_gpu_composition_is_opt_in_and_round_trips() {
+        let old = settings_from_value(serde_json::json!({}));
+        assert!(!old.macos_gpu_composition);
+        let enabled = Settings { macos_gpu_composition: true, ..old };
+        let restored = settings_from_value(serde_json::to_value(enabled).unwrap());
+        assert!(restored.macos_gpu_composition);
     }
 
     #[test]

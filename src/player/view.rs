@@ -735,6 +735,28 @@ impl Render for PlayerView {
                                 )
                             };
                             let clip = snap(clip.intersect(&picture_area));
+                            if std::env::var_os("STREAMTUBE_BENCH").is_some() {
+                                static LAST: std::sync::OnceLock<parking_lot::Mutex<Option<std::time::Instant>>> = std::sync::OnceLock::new();
+                                let mut last = LAST.get_or_init(|| parking_lot::Mutex::new(None)).lock();
+                                let due = match *last {
+                                    None => true,
+                                    Some(t) => t.elapsed() >= std::time::Duration::from_secs(1),
+                                };
+                                if due {
+                                    *last = Some(std::time::Instant::now());
+                                    let vp = window.viewport_size();
+                                    eprintln!(
+                                        "[bench] video logical={:.1}x{:.1} backing={}x{} scale={:.2} window={:.1}x{:.1}",
+                                        f32::from(clip.size.width),
+                                        f32::from(clip.size.height),
+                                        (f32::from(clip.size.width) * s).round() as i32,
+                                        (f32::from(clip.size.height) * s).round() as i32,
+                                        s,
+                                        f32::from(vp.width),
+                                        f32::from(vp.height),
+                                    );
+                                }
+                            }
                             let _ = window.paint_image(clip, image, corners, f, 0, false);
                             for color in picture_layers {
                                 window.paint_quad(fill(clip, color).corner_radii(corners));
