@@ -261,11 +261,11 @@ git fetch origin --prune
 test "$(git rev-parse --verify "$RESOLVED_REF")" = "$EXPECTED_SHA" || exit 1
 git checkout --detach "$EXPECTED_SHA" || exit 1
 test "$(git rev-parse HEAD)" = "$EXPECTED_SHA" || exit 1
-if ! status=$(git status --porcelain); then
+if ! working_tree_status=$(git status --porcelain); then
   echo "git status failed" >&2
   exit 1
 fi
-test -z "$status" || { echo "working tree not clean" >&2; exit 1; }
+test -z "$working_tree_status" || { echo "working tree not clean" >&2; exit 1; }
 ```
 
 If a branch or PR head moved since the owner's request, do not silently build the
@@ -297,24 +297,41 @@ CLT/SDK, the installed Rust toolchain and a clean working tree. It never runs
 
 ### 4. Transfer the artifact back to Windows
 
+Use a fresh local directory for every transfer attempt so files from an earlier
+failed download cannot satisfy later verification, and stop if `scp` fails:
+
 ```powershell
-$artifactDir = "$env:LOCALAPPDATA\Temp\opencode\rusttube-prN-artifact"
 $EXPECTED_SHA = "<expected-requested-commit-sha>"
-New-Item -ItemType Directory -Force $artifactDir | Out-Null
+$artifactDir = Join-Path "$env:LOCALAPPDATA\Temp\opencode" (
+    "rusttube-artifact-{0}-{1}" -f
+    (Get-Date -Format 'yyyyMMdd-HHmmss'),
+    ([guid]::NewGuid().ToString('N').Substring(0, 8))
+)
+New-Item -ItemType Directory -Path $artifactDir -ErrorAction Stop | Out-Null
 scp rusttube-vm:/Users/build/rusttube/dist/RustTube-macos-x86_64.tar.gz `
     rusttube-vm:/Users/build/rusttube/dist/RustTube-macos-x86_64.tar.gz.sha256 `
     rusttube-vm:/Users/build/rusttube/dist/SOURCE_SHA `
     $artifactDir
+if ($LASTEXITCODE -ne 0) {
+    throw "scp failed with exit code $LASTEXITCODE"
+}
 ```
 
-Verify the transferred SHA-256 matches the `.sha256` file and the VM copy, and
-require `SOURCE_SHA` to equal the expected requested commit before deploying:
+Verify the transferred SHA-256 against the `.sha256` file (which matches the VM
+copy) and require `SOURCE_SHA` to equal the expected requested commit in that
+fresh directory before deploying:
 
 ```powershell
+$expectedHash = ((Get-Content -Raw "$artifactDir\RustTube-macos-x86_64.tar.gz.sha256").Trim() -split '\s+')[0].ToLowerInvariant()
+$actualHash = (Get-FileHash "$artifactDir\RustTube-macos-x86_64.tar.gz" -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actualHash -ne $expectedHash) {
+    throw "artifact SHA-256 $actualHash does not match $expectedHash"
+}
 $sourceSha = (Get-Content "$artifactDir\SOURCE_SHA").Trim()
 if ($sourceSha -ne $EXPECTED_SHA) {
     throw "SOURCE_SHA $sourceSha does not match expected $EXPECTED_SHA"
 }
+Write-Output "Verified artifact directory: $artifactDir"
 ```
 
 ### 5. Deploy and verify launch on the physical Big Sur Mac
@@ -324,7 +341,14 @@ Use the existing strict SSH access documented locally in
 physical Mac's hostname, user and key path in the local SSH configuration; do
 not commit them). Set local variables for the existing host and key, create a
 new scratch directory for the build, and never overwrite existing installations
-or the IINA stack:
+or the IINA stack.
+
+Run the deployment block below in a POSIX shell such as Git Bash or WSL, not
+PowerShell: it relies on POSIX variable assignments, `||` error handling and
+scp's `HOST:path/` syntax. Set `ARTIFACT_DIR` to the POSIX path of the verified
+fresh directory from the transfer step (for example
+`ARTIFACT_DIR="$(cygpath -u '<verified Windows artifactDir>')"` in Git Bash, or
+the `/mnt/c/...` path in WSL):
 
 ```sh
 MAC_HOST="<user>@<bigsur-host>"
@@ -332,13 +356,15 @@ MAC_KEY="<path-to-existing-private-key>"
 PR_N=3
 SHORT_SHA="<shortsha>"
 TEST_DIR="rt-pr${PR_N}-${SHORT_SHA}"
+ARTIFACT_DIR="<posix-path-to-verified-artifact-dir>"
+test -f "$ARTIFACT_DIR/SOURCE_SHA" || { echo "verified artifact directory $ARTIFACT_DIR is missing or incomplete" >&2; exit 1; }
 ssh -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes "$MAC_HOST" \
   "mkdir '$TEST_DIR'" || {
   echo "scratch directory $TEST_DIR already exists or could not be created; refusing to overwrite" >&2
   exit 1
 }
-scp -i "$MAC_KEY" RustTube-macos-x86_64.tar.gz \
-  RustTube-macos-x86_64.tar.gz.sha256 \
+scp -i "$MAC_KEY" "$ARTIFACT_DIR/RustTube-macos-x86_64.tar.gz" \
+  "$ARTIFACT_DIR/RustTube-macos-x86_64.tar.gz.sha256" \
   "$MAC_HOST:$TEST_DIR/" || exit 1
 ssh -i "$MAC_KEY" -o BatchMode=yes -o IdentitiesOnly=yes "$MAC_HOST" \
   "cd ~/$TEST_DIR && shasum -a 256 -c RustTube-macos-x86_64.tar.gz.sha256 && tar -xzf RustTube-macos-x86_64.tar.gz" || exit 1
