@@ -7,6 +7,7 @@ use parking_lot::{Condvar, Mutex};
 #[cfg(not(target_os = "macos"))]
 use std::error::Error;
 use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
+use std::path::Path;
 #[cfg(not(target_os = "macos"))]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -117,12 +118,20 @@ impl Node {
     }
 }
 
+const MPV_ERROR_INVALID_PARAMETER: c_int = -4;
+const MPV_ERROR_OPTION_NOT_FOUND: c_int = -5;
+
 const EV_SHUTDOWN: c_int = 1;
+const EV_SET_PROPERTY_REPLY: c_int = 4;
 const EV_END_FILE: c_int = 7;
 const EV_FILE_LOADED: c_int = 8;
 const EV_SEEK: c_int = 20;
 const EV_PROPERTY_CHANGE: c_int = 22;
 const EV_PLAYBACK_RESTART: c_int = 21;
+
+/// Tracks replies to explicitly tracked asynchronous property sets. Kept above
+/// the observed property indices used as reply_userdata for observations.
+static NEXT_REPLY_ID: AtomicU64 = AtomicU64::new(1);
 
 const RP_API_TYPE: c_int = 1;
 const RP_NEXT_FRAME_INFO: c_int = 11;
@@ -449,6 +458,7 @@ pub enum MpvEvent {
     PlaybackRestart,
     EndFile { eof: bool, error: Option<String> },
     Prop(&'static str, PropValue),
+    SetPropertyReply { id: u64, error: Option<String> },
     Frame,
     #[cfg(any(windows, target_os = "macos"))]
     RenderFailed(String),
@@ -703,12 +713,130 @@ struct RendererRequest {
 #[derive(Default)]
 struct RendererRequest {}
 
+/// Validates that `path` is an absolute, writable directory, creating it if
+/// necessary. Returns the path on success so callers can fall back safely when
+/// libmpv would otherwise be left with no usable cache directory.
+pub(crate) fn validate_cache_dir(path: &Path) -> std::result::Result<(), String> {
+    let Some(text) = path.to_str().filter(|s| !s.is_empty() && !s.contains('\0')) else {
+        return Err(format!("cache directory path is empty or not valid UTF-8: {}", path.display()));
+    };
+    if !Path::new(text).is_absolute() {
+        return Err(format!("cache directory is not absolute: {}", path.display()));
+    }
+    if path.exists() && !path.is_dir() {
+        return Err(format!("cache path is not a directory: {}", path.display()));
+    }
+    std::fs::create_dir_all(path)
+        .map_err(|e| format!("could not create cache directory {}: {e}", path.display()))?;
+    if !path.is_dir() {
+        return Err(format!("cache path is not a directory: {}", path.display()));
+    }
+    let probe = path.join(format!(
+        ".rusttube-cache-probe-{}-{}",
+        std::process::id(),
+        NEXT_REPLY_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|e| format!("cache directory {} is not writable: {e}", path.display()));
+    if result.is_ok() {
+        let _ = std::fs::remove_file(&probe);
+    }
+    result.map(|_| ())
+}
+
+/// Selects the cache-directory option name accepted by this libmpv build.
+/// Modern libmpv uses `demuxer-cache-dir`; older builds (such as the IINA 1.3.5
+/// library) only accept `cache-dir` and reject the modern name with
+/// `MPV_ERROR_OPTION_NOT_FOUND`.
+fn set_cache_dir_option(
+    set_option: &mut impl FnMut(&str, &str) -> c_int,
+    path: &str,
+    err_string: &dyn Fn(c_int) -> String,
+) -> std::result::Result<&'static str, String> {
+    const NAMES: [&str; 2] = ["demuxer-cache-dir", "cache-dir"];
+    let mut unsupported = Vec::new();
+    for (index, name) in NAMES.iter().enumerate() {
+        let rc = set_option(name, path);
+        if rc >= 0 {
+            return Ok(*name);
+        }
+        if rc == MPV_ERROR_OPTION_NOT_FOUND {
+            unsupported.push(format!("{name}: {} (error {rc})", err_string(rc)));
+            if let Some(next) = NAMES.get(index + 1) {
+                eprintln!("[mpv] {name} is not supported by this libmpv; trying {next}");
+                continue;
+            }
+        } else {
+            return Err(format!(
+                "mpv rejected {name}={path}: {} (error {rc})",
+                err_string(rc)
+            ));
+        }
+    }
+    Err(format!(
+        "libmpv supports neither {} ({})",
+        NAMES.join(" nor "),
+        unsupported.join("; ")
+    ))
+}
+
+#[derive(Debug)]
+struct PreInitResult {
+    cache_dir_ready: bool,
+}
+
+/// Configures the cache directory and remaining options on a freshly created
+/// handle before calling `mpv_initialize`.
+fn run_pre_init(
+    options: &[(&str, &str)],
+    cache_dir: Option<&Path>,
+    set_option: &mut impl FnMut(&str, &str) -> c_int,
+    initialize: &mut impl FnMut() -> c_int,
+    err_string: &dyn Fn(c_int) -> String,
+) -> std::result::Result<PreInitResult, String> {
+    let mut cache_dir_ready = false;
+    if let Some(path) = cache_dir {
+        match validate_cache_dir(path) {
+            Ok(()) => {
+                let value = path.to_str().unwrap_or_default();
+                match set_cache_dir_option(set_option, value, err_string) {
+                    Ok(option) => {
+                        cache_dir_ready = true;
+                        eprintln!("[mpv] disk cache directory {} configured with {option}", path.display());
+                    }
+                    Err(e) => eprintln!("[mpv] disk caching unavailable, using memory cache only: {e}"),
+                }
+            }
+            Err(e) => eprintln!("[mpv] disk caching unavailable, using memory cache only: {e}"),
+        }
+    }
+    for (name, value) in options {
+        if !cache_dir_ready && *name == "cache-on-disk" && *value != "no" {
+            eprintln!("[mpv] ignoring {name}={value} without a configured disk cache directory");
+            continue;
+        }
+        let rc = set_option(name, value);
+        if rc < 0 {
+            eprintln!("[mpv] option {name} rejected: {} (error {rc})", err_string(rc));
+        }
+    }
+    let rc = initialize();
+    if rc < 0 {
+        return Err(format!("mpv_initialize failed: {}", err_string(rc)));
+    }
+    Ok(PreInitResult { cache_dir_ready })
+}
+
 pub struct Mpv {
     h: Arc<Handle>,
     render: Arc<RenderShared>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     gpu_rendering: bool,
     fallback_reason: Option<String>,
+    cache_dir_ready: bool,
     #[cfg(windows)]
     compositor: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
     #[cfg(target_os = "macos")]
@@ -733,11 +861,21 @@ impl Mpv {
     /// Creates a player. `events` receives property changes and frame notifications.
     #[cfg(test)]
     pub fn new(options: &[(&str, &str)], events: impl Fn(MpvEvent) + Send + Sync + 'static) -> Result<Arc<Self>> {
-        Self::new_inner(options, RendererRequest::default(), events)
+        Self::new_inner(options, RendererRequest::default(), None, events)
+    }
+
+    #[cfg(test)]
+    pub fn new_with_cache_dir(
+        options: &[(&str, &str)],
+        cache_dir: Option<&Path>,
+        events: impl Fn(MpvEvent) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>> {
+        Self::new_inner(options, RendererRequest::default(), cache_dir, events)
     }
 
     pub fn new_for_app(
         options: &[(&str, &str)], cx: &gpui_kit::App, force_software: bool,
+        cache_dir: Option<&Path>,
         events: impl Fn(MpvEvent) + Send + Sync + 'static,
     ) -> Result<Arc<Self>> {
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -750,12 +888,13 @@ impl Mpv {
             #[cfg(target_os = "macos")]
             gpu_requested: !force_software && options.iter().any(|&(k, v)| k == "hwdec" && v != "no"),
         };
-        Self::new_inner(options, request, events)
+        Self::new_inner(options, request, cache_dir, events)
     }
 
     fn new_inner(
         options: &[(&str, &str)],
         request: RendererRequest,
+        cache_dir: Option<&Path>,
         events: impl Fn(MpvEvent) + Send + Sync + 'static,
     ) -> Result<Arc<Self>> {
         #[cfg(windows)]
@@ -771,15 +910,23 @@ impl Mpv {
             if h.is_null() {
                 return Err(anyhow!("mpv_create failed"));
             }
-            for (k, v) in options {
-                let k = CString::new(*k)?;
-                let v = CString::new(*v)?;
-                (f.set_option_string)(h, k.as_ptr(), v.as_ptr());
-            }
-            let rc = (f.initialize)(h);
-            if rc < 0 {
-                return Err(anyhow!("mpv_initialize failed: {}", err_str(rc)));
-            }
+            let pre_init = {
+                let mut set_option = |name: &str, value: &str| -> c_int {
+                    match (CString::new(name), CString::new(value)) {
+                        (Ok(name), Ok(value)) => (f.set_option_string)(h, name.as_ptr(), value.as_ptr()),
+                        _ => MPV_ERROR_INVALID_PARAMETER,
+                    }
+                };
+                let mut initialize = || (f.initialize)(h);
+                run_pre_init(options, cache_dir, &mut set_option, &mut initialize, &err_str)
+            };
+            let cache_dir_ready = match pre_init {
+                Ok(result) => result.cache_dir_ready,
+                Err(e) => {
+                    (f.terminate_destroy)(h);
+                    return Err(anyhow!(e));
+                }
+            };
             for (i, (name, fmt)) in OBSERVED.iter().enumerate() {
                 let n = CString::new(*name)?;
                 (f.observe_property)(h, i as u64, n.as_ptr(), *fmt);
@@ -894,6 +1041,7 @@ impl Mpv {
             let mpv = Arc::new(Mpv {
                 h: handle.clone(), render: render.clone(), threads: Mutex::new(Vec::new()), gpu_rendering,
                 fallback_reason,
+                cache_dir_ready,
                 #[cfg(windows)]
                 compositor: if gpu_rendering { compositor } else { None },
                 #[cfg(target_os = "macos")]
@@ -948,6 +1096,11 @@ impl Mpv {
                                     direct_verify.on_playback_restart();
                                 }
                                 ev_cb(MpvEvent::PlaybackRestart);
+                            }
+                            EV_SET_PROPERTY_REPLY => {
+                                let error = (e.error != 0)
+                                    .then(|| format!("{} (error {})", err_str(e.error), e.error));
+                                ev_cb(MpvEvent::SetPropertyReply { id: e.reply_userdata, error });
                             }
                             EV_END_FILE => {
                                 let d = &*(e.data as *const mpv_event_end_file);
@@ -1203,6 +1356,12 @@ impl Mpv {
         self.gpu_rendering
     }
 
+    /// Whether libmpv accepted a validated absolute cache directory before
+    /// initialization. Runtime on-disk cache enablement must be gated on this.
+    pub fn disk_cache_ready(&self) -> bool {
+        self.cache_dir_ready
+    }
+
     pub fn mailbox_drops(&self) -> u64 {
         self.render.mailbox_drops.load(Ordering::Relaxed)
     }
@@ -1310,6 +1469,36 @@ impl Mpv {
         }
     }
 
+    /// Sets a string property asynchronously and returns the reply id carried
+    /// by the matching [`MpvEvent::SetPropertyReply`]. An error here means mpv
+    /// rejected the submission itself; later execution errors arrive as the
+    /// reply event.
+    pub fn set_tracked(&self, name: &str, value: &str) -> std::result::Result<u64, String> {
+        let lib = lib().map_err(|e| e.to_string())?;
+        let f = &lib.fns;
+        let n = CString::new(name).map_err(|_| format!("property name contains NUL: {name:?}"))?;
+        let v = CString::new(value).map_err(|_| format!("value for {name} contains NUL"))?;
+        let mut p: *const c_char = v.as_ptr();
+        let id = NEXT_REPLY_ID.fetch_add(1, Ordering::Relaxed);
+        let rc = unsafe {
+            (f.set_property_async)(
+                self.h.0,
+                id,
+                n.as_ptr(),
+                MPV_FORMAT_STRING,
+                &mut p as *mut *const c_char as *mut c_void,
+            )
+        };
+        if rc < 0 {
+            Err(format!(
+                "mpv rejected setting {name}={value:?}: {} (error {rc})",
+                err_str(rc)
+            ))
+        } else {
+            Ok(id)
+        }
+    }
+
     pub fn set_f64(&self, name: &str, mut value: f64) {
         if let Ok(lib) = lib() {
             let f = &lib.fns;
@@ -1400,10 +1589,310 @@ fn err_str(rc: c_int) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rusttube-mpv-{name}-{}-{}",
+            std::process::id(),
+            NEXT_REPLY_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn fake_err(rc: c_int) -> String {
+        match rc {
+            MPV_ERROR_OPTION_NOT_FOUND => "option not found".into(),
+            MPV_ERROR_INVALID_PARAMETER => "invalid parameter".into(),
+            _ => format!("error {rc}"),
+        }
+    }
+
+    #[test]
+    fn cache_dir_uses_the_modern_option_when_supported() {
+        let dir = scratch("modern");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut calls = Vec::new();
+        let mut set_option = |name: &str, value: &str| {
+            calls.push((name.to_string(), value.to_string()));
+            if name == "demuxer-cache-dir" { 0 } else { MPV_ERROR_OPTION_NOT_FOUND }
+        };
+        let chosen = set_cache_dir_option(&mut set_option, dir.to_str().unwrap(), &fake_err).unwrap();
+        assert_eq!(chosen, "demuxer-cache-dir");
+        assert_eq!(calls, vec![("demuxer-cache-dir".into(), dir.to_str().unwrap().into())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_dir_falls_back_to_the_legacy_option_on_option_not_found() {
+        let dir = scratch("legacy");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut calls = Vec::new();
+        let mut set_option = |name: &str, value: &str| {
+            calls.push((name.to_string(), value.to_string()));
+            if name == "demuxer-cache-dir" { MPV_ERROR_OPTION_NOT_FOUND } else { 0 }
+        };
+        let chosen = set_cache_dir_option(&mut set_option, dir.to_str().unwrap(), &fake_err).unwrap();
+        assert_eq!(chosen, "cache-dir");
+        assert_eq!(
+            calls.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            ["demuxer-cache-dir", "cache-dir"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_dir_reports_when_both_options_are_unsupported() {
+        let mut calls = Vec::new();
+        let mut set_option = |name: &str, _value: &str| {
+            calls.push(name.to_string());
+            MPV_ERROR_OPTION_NOT_FOUND
+        };
+        let error = set_cache_dir_option(&mut set_option, "/tmp/cache", &fake_err).unwrap_err();
+        assert!(error.contains("demuxer-cache-dir"), "{error}");
+        assert!(error.contains("cache-dir"), "{error}");
+        assert!(error.contains("option not found"), "{error}");
+        assert_eq!(calls, ["demuxer-cache-dir", "cache-dir"]);
+    }
+
+    #[test]
+    fn cache_dir_distinguishes_other_failures_without_falling_back() {
+        let mut calls = Vec::new();
+        let mut set_option = |name: &str, _value: &str| {
+            calls.push(name.to_string());
+            match name {
+                "demuxer-cache-dir" => -7,
+                _ => 0,
+            }
+        };
+        let error = set_cache_dir_option(&mut set_option, "/tmp/cache", &fake_err).unwrap_err();
+        assert!(error.contains("demuxer-cache-dir"), "{error}");
+        assert!(error.contains("/tmp/cache"), "{error}");
+        assert!(error.contains("error -7"), "{error}");
+        assert_eq!(calls, ["demuxer-cache-dir"]);
+    }
+
+    #[test]
+    fn cache_dir_reports_a_legacy_option_failure_distinctly() {
+        let mut set_option = |name: &str, _value: &str| {
+            if name == "demuxer-cache-dir" { MPV_ERROR_OPTION_NOT_FOUND } else { -6 }
+        };
+        let error = set_cache_dir_option(&mut set_option, "/tmp/cache", &fake_err).unwrap_err();
+        assert!(error.contains("cache-dir"), "{error}");
+        assert!(error.contains("error -6"), "{error}");
+    }
+
+    #[test]
+    fn cache_dir_validation_creates_an_absolute_writable_directory() {
+        let base = scratch("valid");
+        let dir = base.join("nested").join("playback-cache");
+        validate_cache_dir(&dir).unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cache_dir_validation_rejects_relative_and_non_directory_paths() {
+        let error = validate_cache_dir(Path::new("relative-cache-dir")).unwrap_err();
+        assert!(error.contains("not absolute"), "{error}");
+
+        let file = scratch("file-path");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let error = validate_cache_dir(&file).unwrap_err();
+        assert!(error.contains("not a directory"), "{error}");
+        let error = validate_cache_dir(&file.join("child")).unwrap_err();
+        assert!(error.contains("could not create") || error.contains("not a directory"), "{error}");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_dir_validation_rejects_an_unwritable_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("readonly");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let error = validate_cache_dir(&dir).unwrap_err();
+        assert!(error.contains("not writable"), "{error}");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_dir_is_configured_before_options_and_initialization() {
+        let dir = scratch("order");
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut set_option = |name: &str, value: &str| {
+            calls.borrow_mut().push(format!("set:{name}={value}"));
+            0
+        };
+        let mut initialize = || {
+            calls.borrow_mut().push("initialize".into());
+            0
+        };
+        let result = run_pre_init(
+            &[("cache-on-disk", "yes"), ("cache", "yes")],
+            Some(&dir),
+            &mut set_option,
+            &mut initialize,
+            &fake_err,
+        )
+        .unwrap();
+        let calls = calls.into_inner();
+        assert!(result.cache_dir_ready);
+        let cache_index = calls.iter().position(|c| c.starts_with("set:demuxer-cache-dir=")).unwrap();
+        let disk_index = calls.iter().position(|c| c == "set:cache-on-disk=yes").unwrap();
+        let init_index = calls.iter().position(|c| c == "initialize").unwrap();
+        assert!(cache_index < disk_index, "{calls:?}");
+        assert!(disk_index < init_index, "{calls:?}");
+        assert!(calls.iter().any(|c| c == "set:cache=yes"), "{calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_cache_dir_keeps_memory_caching_without_enabling_disk_cache() {
+        let file = scratch("unavailable");
+        std::fs::write(&file, b"not a directory").unwrap();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut set_option = |name: &str, value: &str| {
+            calls.borrow_mut().push(format!("set:{name}={value}"));
+            0
+        };
+        let mut initialize = || {
+            calls.borrow_mut().push("initialize".into());
+            0
+        };
+        let result = run_pre_init(
+            &[("cache-on-disk", "yes"), ("cache", "yes"), ("demuxer-max-bytes", "48MiB")],
+            Some(&file),
+            &mut set_option,
+            &mut initialize,
+            &fake_err,
+        )
+        .unwrap();
+        let calls = calls.into_inner();
+        assert!(!result.cache_dir_ready);
+        assert!(!calls.iter().any(|c| c.contains("cache-dir")), "{calls:?}");
+        assert!(!calls.iter().any(|c| c.contains("cache-on-disk")), "{calls:?}");
+        assert!(calls.contains(&"set:cache=yes".to_string()), "{calls:?}");
+        assert!(calls.contains(&"set:demuxer-max-bytes=48MiB".to_string()), "{calls:?}");
+        assert_eq!(calls.last().unwrap(), "initialize");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn initialization_failures_are_still_reported() {
+        let mut set_option = |_name: &str, _value: &str| 0;
+        let mut initialize = || -7;
+        let error = run_pre_init(&[], None, &mut set_option, &mut initialize, &fake_err).unwrap_err();
+        assert!(error.contains("mpv_initialize failed"), "{error}");
+        assert!(error.contains("error -7"), "{error}");
+    }
+
+    fn write_test_wav(path: &Path) {
+        let sample_rate = 8000u32;
+        let samples = sample_rate * 2;
+        let data_len = samples * 2;
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..samples {
+            let phase = i as f32 * 440.0 * 2.0 * std::f32::consts::PI / sample_rate as f32;
+            let sample = (phase.sin() * 8000.0) as i16;
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
 
     #[test]
     #[ignore = "requires libmpv runtime installed on host"]
     fn test_mpv_available() {
         assert!(available(), "libmpv should be available and loadable: {:?}", lib().err());
+    }
+
+    #[test]
+    #[ignore = "requires libmpv runtime installed on host"]
+    fn opens_local_media_and_exercises_disk_cache_transition() {
+        let base = scratch("disk-cache-integration");
+        let cache_dir = base.join("cache");
+        std::fs::create_dir_all(&base).unwrap();
+        let media = base.join("tone.wav");
+        write_test_wav(&media);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mpv = Mpv::new_with_cache_dir(
+            &[
+                ("vo", "libmpv"),
+                ("ao", "null"),
+                ("idle", "yes"),
+                ("keep-open", "yes"),
+                ("config", "no"),
+                ("cache", "yes"),
+                ("demuxer-max-bytes", "16MiB"),
+            ],
+            Some(&cache_dir),
+            move |event| {
+                let _ = tx.send(event);
+            },
+        )
+        .expect("libmpv");
+        assert!(mpv.disk_cache_ready(), "libmpv should accept a cache directory option");
+        assert!(cache_dir.is_dir());
+        assert!(
+            ["options/demuxer-cache-dir", "options/cache-dir"]
+                .iter()
+                .filter_map(|name| mpv.get_string(name))
+                .any(|value| Path::new(&value) == cache_dir),
+            "cache directory option was not effective"
+        );
+        mpv.command_sync(&["loadfile", &media.to_string_lossy()]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while mpv.get_f64("time-pos").unwrap_or(0.0) < 0.05 {
+            assert!(Instant::now() < deadline, "local media did not start playing");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let wait_reply = |id: u64| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(MpvEvent::SetPropertyReply { id: received, error }) if received == id => {
+                        assert!(error.is_none(), "cache-on-disk reply failed: {error:?}");
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!("mpv event channel closed")
+                    }
+                }
+            }
+            panic!("timed out waiting for cache-on-disk reply");
+        };
+        let enable_id = mpv
+            .set_tracked("file-local-options/cache-on-disk", "yes")
+            .expect("submit cache-on-disk yes");
+        wait_reply(enable_id);
+        assert_eq!(mpv.get_string("file-local-options/cache-on-disk").as_deref(), Some("yes"));
+        std::thread::sleep(Duration::from_millis(300));
+        let disable_id = mpv
+            .set_tracked("file-local-options/cache-on-disk", "no")
+            .expect("submit cache-on-disk no");
+        wait_reply(disable_id);
+        assert_eq!(mpv.get_string("file-local-options/cache-on-disk").as_deref(), Some("no"));
+        drop(mpv);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

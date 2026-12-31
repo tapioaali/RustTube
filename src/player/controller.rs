@@ -8,6 +8,7 @@ use crate::store;
 use crate::ui::{blocking, toast};
 use gpui_kit::*;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,7 @@ pub enum KeyboardFeedback {
 
 const SEEK_DISK_CACHE_LIMIT: u64 = 128 * 1024 * 1024;
 const BACK_CACHE_SIZE: &str = "12MiB";
+const SEEK_BACK_CACHE_SIZE: &str = "20MiB";
 
 /// Forward cache: "Read further ahead" keeps about 20 minutes of a 1080p video.
 fn cache_bytes(s: &store::Settings) -> &'static str {
@@ -59,6 +61,118 @@ fn cache_bytes(s: &store::Settings) -> &'static str {
 
 fn cache_secs(s: &store::Settings) -> &'static str {
     if s.read_ahead { "1200" } else { "40" }
+}
+
+/// Selects the first validated writable absolute cache directory.
+fn select_cache_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
+    for dir in candidates {
+        match super::mpv::validate_cache_dir(dir) {
+            Ok(()) => return Some(dir.clone()),
+            Err(e) => eprintln!("[player] Playback cache directory {} unavailable: {e}", dir.display()),
+        }
+    }
+    None
+}
+
+/// Embedded libmpv can have no default cache directory, so provide a validated
+/// one under the app data directory with a temporary fallback.
+fn playback_cache_dir() -> Option<PathBuf> {
+    select_cache_dir(&[
+        store::data_dir().join("playback-cache"),
+        std::env::temp_dir(),
+    ])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiskCacheRequest {
+    Enable,
+    Disable,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingDiskCacheSet {
+    reply_id: u64,
+    request: DiskCacheRequest,
+}
+
+/// Tracks whether the current engine can safely use a disk cache and keeps the
+/// file-local back-buffer policy in sync with runtime disk-cache changes.
+#[derive(Default)]
+struct SeekDiskCache {
+    ready: bool,
+    rejected: bool,
+    pending: Vec<PendingDiskCacheSet>,
+}
+
+impl SeekDiskCache {
+    fn reset_engine(&mut self, ready: bool) {
+        self.ready = ready;
+        self.rejected = false;
+        self.pending.clear();
+    }
+
+    fn reset_file(&mut self) {
+        self.pending.clear();
+    }
+
+    fn set_target_active(
+        &mut self,
+        active: bool,
+        mut set_back_bytes: impl FnMut(&str),
+        mut set_cache_on_disk: impl FnMut(bool) -> std::result::Result<u64, String>,
+    ) {
+        if !self.ready || self.rejected {
+            return;
+        }
+        if active {
+            set_back_bytes(SEEK_BACK_CACHE_SIZE);
+            match set_cache_on_disk(true) {
+                Ok(reply_id) => self.pending.push(PendingDiskCacheSet {
+                    reply_id,
+                    request: DiskCacheRequest::Enable,
+                }),
+                Err(error) => {
+                    eprintln!("[player] mpv rejected enabling disk caching: {error}");
+                    self.rejected = true;
+                    set_back_bytes(BACK_CACHE_SIZE);
+                }
+            }
+        } else {
+            set_back_bytes(BACK_CACHE_SIZE);
+            match set_cache_on_disk(false) {
+                Ok(reply_id) => self.pending.push(PendingDiskCacheSet {
+                    reply_id,
+                    request: DiskCacheRequest::Disable,
+                }),
+                Err(error) => {
+                    eprintln!("[player] mpv rejected disabling disk caching: {error}");
+                }
+            }
+        }
+    }
+
+    fn on_set_reply(
+        &mut self,
+        reply_id: u64,
+        error: Option<String>,
+        mut set_back_bytes: impl FnMut(&str),
+    ) {
+        let Some(index) = self.pending.iter().position(|pending| pending.reply_id == reply_id) else {
+            return;
+        };
+        let pending = self.pending.remove(index);
+        let Some(error) = error else { return };
+        match pending.request {
+            DiskCacheRequest::Enable => {
+                eprintln!("[player] mpv rejected enabling disk caching: {error}");
+                self.rejected = true;
+                set_back_bytes(BACK_CACHE_SIZE);
+            }
+            DiskCacheRequest::Disable => {
+                eprintln!("[player] mpv rejected disabling disk caching: {error}");
+            }
+        }
+    }
 }
 
 /// Picture presets: (key, label, [brightness, tint hue in degrees, tint strength, unused]).
@@ -158,6 +272,7 @@ pub struct Player {
     // End of contiguous data from the last seek, and the farthest buffered end to reconnect.
     seek_cache_target: Option<(f64, f64)>,
     seek_disk_bytes: u64,
+    seek_disk_cache: SeekDiskCache,
     preloaded_until: f64,
     pub volume: f64,
     pub muted: bool,
@@ -423,6 +538,7 @@ impl Player {
             cache_ranges: None,
             seek_cache_target: None,
             seek_disk_bytes: 0,
+            seek_disk_cache: SeekDiskCache::default(),
             preloaded_until: 0.0,
             volume: s.volume,
             muted: false,
@@ -630,6 +746,7 @@ impl Player {
     pub(crate) fn release_tab_engine(&mut self, cx: &mut Context<Self>) {
         self.stop(cx);
         self.engine_generation += 1;
+        self.seek_disk_cache.reset_engine(false);
         self.mpv = None;
     }
 
@@ -691,16 +808,10 @@ impl Player {
             audio_filter(&s.eq_preset, s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)),
         ));
         opts_owned.push(("vf".into(), rotation_filter(self.rotation).into()));
-        // Embedded libmpv can have no default cache directory.
-        let cache_dir = store::data_dir().join("playback-cache");
-        let cache_dir = match std::fs::create_dir_all(&cache_dir) {
-            Ok(()) => cache_dir,
-            Err(e) => {
-                eprintln!("[player] Could not create playback cache directory: {e}");
-                std::env::temp_dir()
-            }
-        };
-        opts_owned.push(("demuxer-cache-dir".into(), cache_dir.to_string_lossy().into_owned()));
+        // Embedded libmpv can have no default cache directory. Configure a
+        // validated writable absolute one before mpv_initialize and gate later
+        // runtime disk-cache requests on whether libmpv accepted it.
+        let cache_dir = playback_cache_dir();
         // normal videos reach mpv through the app's local stream proxy, which already
         // uses the user's proxy; mpv itself only fetches live streams directly, and can
         // only use HTTP proxies (127.0.0.1 is excluded through no_proxy, see main)
@@ -723,7 +834,8 @@ impl Player {
         #[cfg(not(target_os = "macos"))]
         let force_software = self.force_software_renderer;
         let t_init = std::time::Instant::now();
-        let created = Mpv::new_for_app(&refs, cx, force_software, move |ev| {
+        self.seek_disk_cache.reset_engine(false);
+        let created = Mpv::new_for_app(&refs, cx, force_software, cache_dir.as_deref(), move |ev| {
             let _ = tx.unbounded_send(ev);
         });
         if crate::perf::on() {
@@ -731,6 +843,7 @@ impl Player {
         }
         match created {
             Ok(m) => {
+                self.seek_disk_cache.reset_engine(m.disk_cache_ready());
                 m.set_analysis_interval(analysis_interval(&s));
                 if let Some(reason) = m.renderer_fallback_reason() {
                     self.renderer_fallback = Some(reason);
@@ -1047,9 +1160,20 @@ impl Player {
                     cx.notify();
                 }
             }
+            MpvEvent::SetPropertyReply { id, error } => {
+                let mpv = self.mpv.clone();
+                self.seek_disk_cache.on_set_reply(id, error, |value| {
+                    if let Some(mpv) = &mpv {
+                        mpv.set("file-local-options/demuxer-max-back-bytes", value);
+                    }
+                });
+            }
             #[cfg(any(windows, target_os = "macos"))]
             MpvEvent::RenderFailed(error) => self.recover_renderer(&error, cx),
-            MpvEvent::Shutdown => self.mpv = None,
+            MpvEvent::Shutdown => {
+                self.seek_disk_cache.reset_engine(false);
+                self.mpv = None;
+            }
         }
         if tracked {
             self.sync_idle(cx);
@@ -1776,6 +1900,7 @@ impl Player {
         // mpv restores file-local options when the previous file closes.
         self.seek_cache_target = None;
         self.seek_disk_bytes = 0;
+        self.seek_disk_cache.reset_file();
         self.cache_ranges = None;
         self.cache_time = 0.0;
         self.preloaded_until = 0.0;
@@ -2315,11 +2440,19 @@ impl Player {
 
     fn set_seek_cache_target(&mut self, target: Option<(f64, f64)>) {
         if self.seek_cache_target.is_some() != target.is_some() {
-            if let Some(mpv) = &self.mpv {
+            if let Some(mpv) = self.mpv.clone() {
                 // Write incoming packets to a temporary file while closing the gap.
                 // Their headers still use RAM even when the payload is on disk.
-                mpv.set("file-local-options/demuxer-max-back-bytes", if target.is_some() { "20MiB" } else { BACK_CACHE_SIZE });
-                mpv.set("file-local-options/cache-on-disk", if target.is_some() { "yes" } else { "no" });
+                self.seek_disk_cache.set_target_active(
+                    target.is_some(),
+                    |value| mpv.set("file-local-options/demuxer-max-back-bytes", value),
+                    |enable| {
+                        mpv.set_tracked(
+                            "file-local-options/cache-on-disk",
+                            if enable { "yes" } else { "no" },
+                        )
+                    },
+                );
             }
         }
         self.seek_cache_target = target;
@@ -3938,5 +4071,203 @@ mod caption_translate_tests {
         assert_eq!(with_tlang("https://x/api/timedtext?v=a&lang=en&fmt=vtt", "tr"), "https://x/api/timedtext?v=a&lang=en&fmt=vtt&tlang=tr");
         assert_eq!(with_tlang("https://x/api/timedtext?v=a&tlang=de&fmt=vtt", "tr"), "https://x/api/timedtext?v=a&fmt=vtt&tlang=tr");
         assert_eq!(with_tlang("https://x/api/timedtext", "tr"), "https://x/api/timedtext?tlang=tr");
+    }
+}
+
+#[cfg(test)]
+mod playback_cache_dir_tests {
+    use super::{PathBuf, select_cache_dir};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rusttube-cache-dir-select-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn falls_back_to_a_writable_absolute_directory() {
+        let base = scratch("fallback");
+        std::fs::create_dir_all(&base).unwrap();
+        let invalid = base.join("blocked");
+        std::fs::write(&invalid, b"not a directory").unwrap();
+        let valid = base.join("playback-cache");
+        assert_eq!(select_cache_dir(&[invalid, valid.clone()]), Some(valid.clone()));
+        assert!(valid.is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn returns_none_when_no_directory_is_usable() {
+        let base = scratch("none");
+        std::fs::create_dir_all(&base).unwrap();
+        let first = base.join("first");
+        let second = base.join("second");
+        std::fs::write(&first, b"file").unwrap();
+        std::fs::write(&second, b"file").unwrap();
+        assert_eq!(select_cache_dir(&[first, second]), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod seek_disk_cache_tests {
+    use super::{
+        BACK_CACHE_SIZE, DiskCacheRequest, SEEK_BACK_CACHE_SIZE, SeekDiskCache,
+    };
+
+    #[test]
+    fn disk_cache_requests_are_gated_without_a_cache_directory() {
+        let mut cache = SeekDiskCache::default();
+        cache.reset_engine(false);
+        let mut back = Vec::new();
+        let mut disk = Vec::new();
+        cache.set_target_active(
+            true,
+            |value| back.push(value.to_string()),
+            |enable| {
+                disk.push(enable);
+                Ok(1)
+            },
+        );
+        cache.set_target_active(
+            false,
+            |value| back.push(value.to_string()),
+            |enable| {
+                disk.push(enable);
+                Ok(2)
+            },
+        );
+        assert!(back.is_empty(), "{back:?}");
+        assert!(disk.is_empty(), "{disk:?}");
+        assert!(cache.pending.is_empty());
+    }
+
+    #[test]
+    fn enables_and_disables_with_the_seek_back_buffer_policy() {
+        let mut cache = SeekDiskCache::default();
+        cache.reset_engine(true);
+        let mut back = Vec::new();
+        let mut disk = Vec::new();
+        cache.set_target_active(
+            true,
+            |value| back.push(value.to_string()),
+            |enable| {
+                disk.push(enable);
+                Ok(10)
+            },
+        );
+        assert_eq!(back, [SEEK_BACK_CACHE_SIZE]);
+        assert_eq!(disk, [true]);
+        assert_eq!(cache.pending.len(), 1);
+        assert_eq!(cache.pending[0].reply_id, 10);
+        assert_eq!(cache.pending[0].request, DiskCacheRequest::Enable);
+
+        cache.set_target_active(
+            false,
+            |value| back.push(value.to_string()),
+            |enable| {
+                disk.push(enable);
+                Ok(11)
+            },
+        );
+        assert_eq!(back, [SEEK_BACK_CACHE_SIZE, BACK_CACHE_SIZE]);
+        assert_eq!(disk, [true, false]);
+        assert_eq!(cache.pending[1].reply_id, 11);
+        assert_eq!(cache.pending[1].request, DiskCacheRequest::Disable);
+    }
+
+    #[test]
+    fn rejected_submission_restores_the_memory_back_buffer() {
+        let mut cache = SeekDiskCache::default();
+        cache.reset_engine(true);
+        let mut back = Vec::new();
+        cache.set_target_active(
+            true,
+            |value| back.push(value.to_string()),
+            |_enable| Err("property not found".into()),
+        );
+        assert_eq!(back, [SEEK_BACK_CACHE_SIZE, BACK_CACHE_SIZE]);
+        assert!(cache.rejected);
+        assert!(cache.pending.is_empty());
+
+        let mut later_back = Vec::new();
+        let mut later_disk = Vec::new();
+        cache.set_target_active(
+            true,
+            |value| later_back.push(value.to_string()),
+            |enable| {
+                later_disk.push(enable);
+                Ok(1)
+            },
+        );
+        cache.set_target_active(
+            false,
+            |value| later_back.push(value.to_string()),
+            |enable| {
+                later_disk.push(enable);
+                Ok(2)
+            },
+        );
+        assert!(later_back.is_empty(), "{later_back:?}");
+        assert!(later_disk.is_empty(), "{later_disk:?}");
+    }
+
+    #[test]
+    fn rejected_enable_reply_restores_the_memory_back_buffer() {
+        let mut cache = SeekDiskCache::default();
+        cache.reset_engine(true);
+        let mut disk = Vec::new();
+        cache.set_target_active(
+            true,
+            |_value| {},
+            |enable| {
+                disk.push(enable);
+                Ok(7)
+            },
+        );
+        assert_eq!(disk, [true]);
+        let mut back = Vec::new();
+        cache.on_set_reply(7, Some("file-local option rejected".into()), |value| {
+            back.push(value.to_string());
+        });
+        assert_eq!(back, [BACK_CACHE_SIZE]);
+        assert!(cache.rejected);
+        assert!(cache.pending.is_empty());
+    }
+
+    #[test]
+    fn successful_or_stale_replies_keep_the_policy() {
+        let mut cache = SeekDiskCache::default();
+        cache.reset_engine(true);
+        cache.set_target_active(true, |_value| {}, |_enable| Ok(9));
+        let mut back = Vec::new();
+        cache.on_set_reply(9, None, |value| back.push(value.to_string()));
+        assert!(back.is_empty());
+        assert!(!cache.rejected);
+        assert!(cache.pending.is_empty());
+
+        let mut stale_back = Vec::new();
+        cache.on_set_reply(12345, Some("stale".into()), |value| {
+            stale_back.push(value.to_string());
+        });
+        assert!(stale_back.is_empty());
+        assert!(!cache.rejected);
+    }
+
+    #[test]
+    fn resetting_for_a_new_file_ignores_old_replies() {
+        let mut cache = SeekDiskCache::default();
+        cache.reset_engine(true);
+        cache.set_target_active(true, |_value| {}, |_enable| Ok(12));
+        cache.reset_file();
+        let mut back = Vec::new();
+        cache.on_set_reply(12, Some("old file".into()), |value| {
+            back.push(value.to_string());
+        });
+        assert!(back.is_empty());
+        assert!(!cache.rejected);
     }
 }

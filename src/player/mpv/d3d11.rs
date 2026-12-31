@@ -584,6 +584,7 @@ mod tests {
                     compositor: Some(device),
                     ..Default::default()
                 },
+                None,
                 move |event| {
                     let _ = tx.send(event);
                 },
