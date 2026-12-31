@@ -22,7 +22,7 @@
 #
 # Exit codes and final status lines:
 #   0  DEPLOY_STATUS=deployed | rolled_back
-#   2  DEPLOY_STATUS=deferred-running (running Dev app did not exit; no changes)
+#   2  DEPLOY_STATUS=deferred-running (Dev app remained/relaunched after graceful+forced shutdown; no bundle/metadata changes)
 #   3  DEPLOY_STATUS=skipped-unreachable (Mac asleep/offline/unreachable)
 #   1  hard error (input/artifact/config/SSH auth/host-key/remote/launch failure)
 
