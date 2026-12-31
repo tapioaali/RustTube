@@ -1043,5 +1043,13 @@
   "Press Play to load the video.": "Nhấn Phát để tải video.",
   "Restored tab. Press Play to load the video.": "Đã khôi phục thẻ. Nhấn Phát để tải video.",
   "From playlist: {0}": "Từ danh sách phát: {0}",
-  "Replay": "Phát lại"
+  "Replay": "Phát lại",
+  "Notifications": "Thông báo",
+  "Notifications are hidden while Incognito is on.": "Thông báo bị ẩn khi chế độ Ẩn danh đang bật.",
+  "Browser sign-in required": "Cần đăng nhập bằng trình duyệt",
+  "Connect your browser sign-in to see YouTube notifications.": "Kết nối phiên đăng nhập trình duyệt để xem thông báo YouTube.",
+  "Browser sign-in expired": "Phiên đăng nhập trình duyệt đã hết hạn",
+  "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube không còn chấp nhận phiên trình duyệt này. Hãy kết nối lại để xem thông báo.",
+  "No notifications": "Không có thông báo",
+  "You're all caught up.": "Bạn đã xem hết."
 }

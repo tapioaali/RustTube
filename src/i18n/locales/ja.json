@@ -1043,5 +1043,13 @@
   "Press Play to load the video.": "動画を読み込むには再生を押してください。",
   "Restored tab. Press Play to load the video.": "復元されたタブです。動画を読み込むには再生を押してください。",
   "From playlist: {0}": "再生リストから：{0}",
-  "Replay": "もう一度再生"
+  "Replay": "もう一度再生",
+  "Notifications": "通知",
+  "Notifications are hidden while Incognito is on.": "シークレットモードがオンの間、通知は非表示になります。",
+  "Browser sign-in required": "ブラウザログインが必要です",
+  "Connect your browser sign-in to see YouTube notifications.": "YouTube の通知を表示するには、ブラウザログインを接続してください。",
+  "Browser sign-in expired": "ブラウザログインの有効期限が切れました",
+  "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube がこのブラウザセッションを受け付けなくなりました。通知を表示するには再度接続してください。",
+  "No notifications": "通知はありません",
+  "You're all caught up.": "すべて確認済みです。"
 }

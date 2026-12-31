@@ -1043,5 +1043,13 @@
   "Press Play to load the video.": "Pressione Reproduzir para carregar o vídeo.",
   "Restored tab. Press Play to load the video.": "Aba restaurada. Pressione Reproduzir para carregar o vídeo.",
   "From playlist: {0}": "Da lista de reprodução: {0}",
-  "Replay": "Reproduzir novamente"
+  "Replay": "Reproduzir novamente",
+  "Notifications": "Notificações",
+  "Notifications are hidden while Incognito is on.": "As notificações ficam ocultas enquanto o modo Anônimo está ativado.",
+  "Browser sign-in required": "Login do navegador necessário",
+  "Connect your browser sign-in to see YouTube notifications.": "Conecte seu login do navegador para ver as notificações do YouTube.",
+  "Browser sign-in expired": "Login do navegador expirou",
+  "YouTube no longer accepts this browser session. Connect it again to see notifications.": "O YouTube não aceita mais esta sessão do navegador. Conecte-a novamente para ver as notificações.",
+  "No notifications": "Nenhuma notificação",
+  "You're all caught up.": "Você está em dia."
 }

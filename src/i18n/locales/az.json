@@ -1043,5 +1043,13 @@
   "Press Play to load the video.": "Videonu yükləmək üçün Oxudun düyməsinə basın.",
   "Restored tab. Press Play to load the video.": "Vərəq bərpa olundu. Videonu yükləmək üçün Oxudun düyməsinə basın.",
   "From playlist: {0}": "Pleylistdən: {0}",
-  "Replay": "Yenidən oxut"
+  "Replay": "Yenidən oxut",
+  "Notifications": "Bildirişlər",
+  "Notifications are hidden while Incognito is on.": "Bildirişlər İnkoqnito aktiv olduqda gizlədilir.",
+  "Browser sign-in required": "Səyyah girişi tələb olunur",
+  "Connect your browser sign-in to see YouTube notifications.": "YouTube bildirişlərini görmək üçün səyyah girişinizi qoşun.",
+  "Browser sign-in expired": "Səyyah girişinin vaxtı bitdi",
+  "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube bu səyyah sessiyasını artıq qəbul etmir. Bildirişləri görmək üçün yenidən qoşun.",
+  "No notifications": "Bildiriş yoxdur",
+  "You're all caught up.": "Hər şeyi görmüsünüz."
 }
