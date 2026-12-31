@@ -220,7 +220,7 @@ impl Preview {
         if store::mpv_http_proxy(&proxy) {
             opts.push(("http-proxy", proxy.as_str()));
         }
-        let m = Mpv::new_for_app(&opts, cx, self.force_software_renderer, move |ev| {
+        let m = Mpv::new_for_app(&opts, cx, self.force_software_renderer, None, move |ev| {
             let _ = tx.unbounded_send(ev);
         })
         .ok()?;
