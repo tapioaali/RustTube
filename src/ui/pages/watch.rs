@@ -2213,6 +2213,108 @@ impl WatchPage {
     }
 }
 
+/// Lightweight inert placeholder for a restored/playlist video tab. It never
+/// constructs a WatchPage, player, or media fetch until the explicit Play action.
+pub struct RestoredWatchPage {
+    key: String,
+    video_id: String,
+    title: String,
+    playlist_title: Option<String>,
+    replay: bool,
+}
+
+impl RestoredWatchPage {
+    pub fn new(key: String, video_id: String, title: String, playlist_title: Option<String>, replay: bool) -> Self {
+        Self { key, video_id, title, playlist_title, replay }
+    }
+}
+
+impl Render for RestoredWatchPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = pal(cx);
+        let title = if self.title.trim().is_empty() { translate("Video").to_string() } else { self.title.clone() };
+        let label = if self.replay { translate("Replay") } else { translate("Play") };
+        let key = self.key.clone();
+        let thumb = crate::api::innertube::default_thumb(&self.video_id);
+        let ui = *cx.global::<UiState>();
+        let width = ui.viewport.width.min(px(1120.)).max(px(360.));
+        let height = (width * (9. / 16.)).min(px(560.));
+        page_scroll("restored-scroll", &ScrollHandle::new()).child(
+            div()
+                .flex()
+                .justify_center()
+                .px_6()
+                .pt_6()
+                .pb_24()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .w(width)
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(height)
+                                .rounded_xl()
+                                .overflow_hidden()
+                                .bg(black())
+                                .border_1()
+                                .border_color(p.border)
+                                .child(img(SharedString::from(thumb)).lazy().size_full().object_fit(ObjectFit::Contain))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("restored-play-{}", self.key)))
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .px_5()
+                                                .h(px(48.))
+                                                .rounded_full()
+                                                .bg(hsla(0., 0., 0., 0.72))
+                                                .border_1()
+                                                .border_color(hsla(0., 0., 1., 0.28))
+                                                .text_color(white())
+                                                .text_base()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(hsla(0., 0., 0., 0.86)))
+                                                .child(icon("play").size_5().text_color(white()))
+                                                .child(label.to_string())
+                                                .on_click(move |_, window, cx| {
+                                                    crate::ui::app::play_restored_tab(key.clone(), window, cx);
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(p.text).child(title))
+                        .when_some(self.playlist_title.clone(), |d, t| {
+                            d.child(div().text_sm().text_color(p.text2).child(tf!("From playlist: {0}", t)))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_sm()
+                                .text_color(p.text2)
+                                .child(icon("info").size_4().text_color(p.text2))
+                                .child(translate("Restored tab. Press Play to load the video.")),
+                        )
+                        .child(div().text_xs().text_color(p.text3).child(self.video_id.clone())),
+                ),
+        )
+    }
+}
+
 impl Render for WatchPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::add(&crate::perf::PAGE_RENDERS, 1);

@@ -199,6 +199,61 @@ mod link_tests {
 }
 
 #[cfg(test)]
+mod session_tab_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn restored_descriptor_stays_inert_with_stable_key_and_no_player_or_page() {
+        let descriptor = crate::session::SessionTab {
+            key: "restored-key".into(),
+            video_id: "dQw4w9WgXcQ".into(),
+            playlist: Some("PL123".into()),
+            playlist_title: Some("My playlist".into()),
+            title: Some("Saved title".into()),
+            pinned: true,
+        };
+        let tab = Tab::restored(7, &descriptor);
+        assert_eq!(tab.session_key, "restored-key");
+        assert_eq!(tab.route, Route::Watch { id: "dQw4w9WgXcQ".into(), playlist: Some("PL123".into()), start: None });
+        assert!(tab.pinned);
+        assert!(tab.page.is_none());
+        assert!(tab.player.is_none());
+        let inert = tab.inert.as_ref().expect("restored tab is inert");
+        assert_eq!(inert.display_title(), "Saved title");
+        assert_eq!(inert.playlist_title.as_deref(), Some("My playlist"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn duplicate_video_descriptors_keep_distinct_keys() {
+        let a = crate::session::SessionTab {
+            key: "a".into(),
+            video_id: "same".into(),
+            playlist: None,
+            playlist_title: None,
+            title: None,
+            pinned: false,
+        };
+        let b = crate::session::SessionTab { key: "b".into(), ..a.clone() };
+        let first = Tab::restored(1, &a);
+        let second = Tab::restored(2, &b);
+        assert_eq!(first.route, second.route);
+        assert_ne!(first.session_key, second.session_key);
+        assert_ne!(first.id, second.id);
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_watch_routes_are_legacy_pinned_video_owners() {
+        assert!(Tab::is_pinned_video_route(&Route::Home).is_none());
+        assert!(Tab::is_pinned_video_route(&Route::Channel("UC1".into())).is_none());
+        assert!(Tab::is_pinned_video_route(&Route::Watch { id: "bad id".into(), playlist: None, start: None }).is_none());
+        let pin = Tab::is_pinned_video_route(&Route::Watch { id: "abc".into(), playlist: Some("PL".into()), start: Some(4.0) }).unwrap();
+        assert!(pin.pinned);
+        assert_eq!(pin.video_id, "abc");
+        assert_eq!(pin.playlist.as_deref(), Some("PL"));
+    }
+}
+
+#[cfg(test)]
 mod miniplayer_tests {
     use super::{Route, stop_on_leave_needed, stops_closed_tab, stops_instead_of_miniplayer};
 
@@ -368,6 +423,28 @@ pub(crate) fn begin_mini_drag(start: Point<Pixels>, cx: &mut App) {
 pub fn open_in_new_tab(route: Route, switch: bool, window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| a.new_tab(route, switch, window, cx));
+    }
+}
+
+pub fn play_restored_tab(key: String, window: &mut Window, cx: &mut App) {
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| a.play_restored_tab(&key, window, cx));
+    }
+}
+
+/// Shared explicit Play path for keyboard/media controls on an inert active tab.
+pub fn play_active_inert(window: &mut Window, cx: &mut App) -> bool {
+    let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) else { return false };
+    let key = app.read(cx).inert.as_ref().map(|i| i.key.clone());
+    let Some(key) = key else { return false };
+    app.update(cx, |a, cx| a.play_restored_tab(&key, window, cx));
+    true
+}
+
+/// Snapshot the current session before teardown/quit (unless undecided/Incognito).
+pub(crate) fn capture_session_for_quit(cx: &mut App) {
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| a.capture_session_snapshot(cx));
     }
 }
 
@@ -569,6 +646,8 @@ pub enum Dialog {
     Confirm { title: String, body: String, confirm: String, on_confirm: Arc<dyn Fn(&mut Window, &mut App)> },
     /// a newer version is on GitHub
     Update,
+    /// previous normal-mode video tabs are available at startup
+    RestoreSession,
 }
 
 /// State of the TV device-code sign-in shown in the sign-in dialog.
@@ -846,11 +925,56 @@ pub fn confirm(title: &str, body: &str, confirm: &str, window: &mut Window, cx: 
 
 // ───────────────────────── AppView ─────────────────────────
 
+/// Inert descriptor for a restored/playlist/pinned video tab. No WatchPage,
+/// player engine, or media fetch exists until the shared explicit Play path.
+#[derive(Clone)]
+pub(crate) struct InertTab {
+    pub key: String,
+    pub video_id: String,
+    pub playlist: Option<String>,
+    pub playlist_title: Option<String>,
+    pub title: Option<String>,
+    pub replay: bool,
+}
+
+impl InertTab {
+    fn from_session(tab: &crate::session::SessionTab) -> Self {
+        let action = crate::session::restore_action(store::ledger_position(&tab.video_id), None, false);
+        Self {
+            key: tab.key.clone(),
+            video_id: tab.video_id.clone(),
+            playlist: tab.playlist.clone(),
+            playlist_title: tab.playlist_title.clone(),
+            title: tab.title.clone(),
+            replay: matches!(action, crate::session::RestoreAction::ReplayAtEnd(_)),
+        }
+    }
+
+    fn route(&self) -> Route {
+        Route::Watch { id: self.video_id.clone(), playlist: self.playlist.clone(), start: None }
+    }
+
+    fn display_title(&self) -> String {
+        self.title.clone().or_else(|| known_title(&self.video_id)).unwrap_or_else(|| t("Video").into())
+    }
+}
+
+#[derive(Clone)]
+struct TabPlayback {
+    id: String,
+    queue: Vec<crate::api::types::VideoItem>,
+    queue_pos: Option<usize>,
+    time: f64,
+    paused: bool,
+}
+
 /// A tab that isn't the one shown. The shown tab lives in AppView's own
 /// route/page/history fields; switching swaps them with one of these.
 #[derive(Clone)]
 struct Tab {
     id: u64,
+    /// Stable across snapshots/restores so duplicate video IDs stay distinguishable.
+    session_key: String,
     route: Route,
     /// built the first time the tab is shown, so a video opened in the
     /// background doesn't start playing on its own
@@ -859,28 +983,66 @@ struct Tab {
     forward: Vec<(Route, AnyView)>,
     /// the queue and position of the video this tab was playing when it was
     /// left, so coming back resumes it with its queue (one player is shared)
-    playback: Option<(String, Vec<crate::api::types::VideoItem>, Option<usize>, f64)>,
+    playback: Option<TabPlayback>,
     pinned: bool,
     player: Option<Entity<Player>>,
+    inert: Option<InertTab>,
     last_active: std::time::Instant,
 }
 
 impl Tab {
     fn new(id: u64, route: Route, pinned: bool) -> Self {
         Self {
-            id, route, pinned,
+            id,
+            session_key: format!("tab-{id}"),
+            route, pinned,
             page: None,
             history: Vec::new(),
             forward: Vec::new(),
             playback: None,
             player: None,
+            inert: None,
             last_active: std::time::Instant::now(),
         }
     }
+
+    fn restored(id: u64, tab: &crate::session::SessionTab) -> Self {
+        let inert = InertTab::from_session(tab);
+        let route = inert.route();
+        Self {
+            id,
+            session_key: tab.key.clone(),
+            route,
+            pinned: tab.pinned,
+            page: None,
+            history: Vec::new(),
+            forward: Vec::new(),
+            playback: None,
+            player: None,
+            inert: Some(inert),
+            last_active: std::time::Instant::now(),
+        }
+    }
+
+    fn is_pinned_video_route(route: &Route) -> Option<crate::session::SessionTab> {
+        let Route::Watch { id, playlist, .. } = route else { return None };
+        if !crate::session::valid_video_id(id) {
+            return None;
+        }
+        Some(crate::session::SessionTab {
+            key: format!("pin-{id}"),
+            video_id: id.clone(),
+            playlist: playlist.clone().filter(|p| crate::session::valid_playlist_id(p)),
+            playlist_title: None,
+            title: known_title(id),
+            pinned: true,
+        })
+    }
 }
 
-/// At most this many tabs; more would only hold pages nobody looks at.
-const MAX_TABS: usize = 12;
+/// At most this many tabs (descriptors stay lightweight); background playback
+/// engines are bounded separately by MAX_BACKGROUND_PLAYERS.
+const MAX_TABS: usize = 64;
 const MAX_BACKGROUND_PLAYERS: usize = 2;
 
 #[cfg(all(test, windows))]
@@ -1410,7 +1572,7 @@ impl Render for Shell {
         // music mode's "Now playing" shows the cover art unless the video is asked
         // for (fullscreen always shows the video)
         let has_slot = match a.route {
-            Route::Watch { .. } => !music.on || music.video || cx.global::<UiState>().fullscreen,
+            Route::Watch { .. } => a.inert.is_none() && (!music.on || music.video || cx.global::<UiState>().fullscreen),
             Route::Shorts(_) => true,
             _ => false,
         };
@@ -1509,6 +1671,13 @@ pub struct AppView {
     dl_panel: bool,
     _subs: Vec<Subscription>,
     had_mini_video: bool,
+    /// Active only while the shown tab is an inert restored/pinned video placeholder.
+    inert: Option<InertTab>,
+    session_generation: u64,
+    /// Valid nonempty snapshot awaiting Restore/Start fresh; retained on Decide later.
+    session_pending: Option<crate::session::SessionSnapshot>,
+    /// False for corrupt/future snapshots so an older reader never overwrites them.
+    session_writes_allowed: bool,
 }
 
 impl AppView {
@@ -1539,7 +1708,13 @@ impl AppView {
     /// stop it when it is still playing in the mini player (#282).
     fn remember_tab_video(&mut self, video_id: &str, cx: &mut Context<Self>) {
         let pl = player(cx).read(cx);
-        let playback = pl.video.as_ref().filter(|v| v.id == video_id).map(|v| (v.id.clone(), pl.queue.clone(), pl.queue_pos, pl.time));
+        let playback = pl.video.as_ref().filter(|v| v.id == video_id).map(|v| TabPlayback {
+            id: v.id.clone(),
+            queue: pl.queue.clone(),
+            queue_pos: pl.queue_pos,
+            time: pl.time,
+            paused: pl.paused,
+        });
         self.tabs[self.active_tab].playback = playback;
     }
 
@@ -1810,8 +1985,32 @@ impl AppView {
             "history" => Route::History,
             _ => Route::Home,
         });
+        let loaded_session = store::session_snapshot_loaded();
+        let session_writes_allowed = loaded_session.writes_allowed();
+        let session_pending = loaded_session.offerable().cloned();
+        let session_generation = loaded_session.snapshot().map(|s| s.generation).unwrap_or(0);
+        // A deep link arriving while the restore prompt is pending stays inert too:
+        // no WatchPage/player/media fetch before the user decides.
+        let start_inert = if session_pending.is_some() {
+            match &start {
+                Route::Watch { id, playlist, .. } if crate::session::valid_video_id(id) => Some(InertTab {
+                    key: "tab-start-link".into(),
+                    video_id: id.clone(),
+                    playlist: playlist.clone().filter(|p| crate::session::valid_playlist_id(p)),
+                    playlist_title: None,
+                    title: None,
+                    replay: false,
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
         crate::perf::mark("app shell");
-        let page = build_page(&start, window, cx);
+        let page = match &start_inert {
+            Some(inert) => Self::inert_page(inert, cx),
+            None => build_page(&start, window, cx),
+        };
         super::history::refresh_current(cx, false);
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(super::history::REFRESH_INTERVAL).await;
@@ -1859,14 +2058,24 @@ impl AppView {
         let independent_tab_playback = store::settings_snapshot().independent_tab_playback;
         let mut next_tab_id = 1u64;
         for r in pinned_routes.into_iter().take(MAX_TABS.saturating_sub(1)) {
-            tabs.push(Tab::new(next_tab_id, r, true));
+            if let Some(session_tab) = Tab::is_pinned_video_route(&r) {
+                tabs.push(Tab::restored(next_tab_id, &session_tab));
+            } else {
+                tabs.push(Tab::new(next_tab_id, r, true));
+            }
             next_tab_id += 1;
         }
         let active_tab = tabs.len();
         let mut first = Tab::new(next_tab_id, start.clone(), false);
-        if independent_tab_playback { first.player = Some(p.clone()); }
+        if let Some(inert) = start_inert.clone() {
+            first.inert = Some(inert);
+            first.session_key = "tab-start-link".into();
+        } else if independent_tab_playback {
+            first.player = Some(p.clone());
+        }
         tabs.push(first);
         next_tab_id += 1;
+        let dialog = session_pending.as_ref().map(|_| Dialog::RestoreSession);
         Self {
             tabs,
             active_tab,
@@ -1897,7 +2106,7 @@ impl AppView {
             images,
             sidebar_cache: None,
             last_bounds_save: std::time::Instant::now(),
-            dialog: None,
+            dialog,
             yt_playlists: None,
             yt_playlist_session: None,
             favorite_membership: None,
@@ -1915,7 +2124,394 @@ impl AppView {
             dl_panel: false,
             space_down: false,
             _subs: subs,
+            inert: start_inert,
+            session_generation,
+            session_pending,
+            session_writes_allowed,
         }
+    }
+
+    fn inert_page(inert: &InertTab, cx: &mut Context<Self>) -> AnyView {
+        let title = inert.display_title();
+        cx.new(|_| {
+            watch::RestoredWatchPage::new(
+                inert.key.clone(),
+                inert.video_id.clone(),
+                title,
+                inert.playlist_title.clone(),
+                inert.replay,
+            )
+        })
+        .into()
+    }
+
+    fn build_session_snapshot(&mut self, generation: u64, cx: &mut Context<Self>) -> crate::session::SessionSnapshot {
+        let mut tabs = Vec::new();
+        let mut used = std::collections::HashSet::new();
+        let mut active_key = None;
+        let count = self.tabs.len();
+        for i in 0..count {
+            let (route, tab_key, tab_pinned, inert) = if i == self.active_tab {
+                (self.route.clone(), self.tabs[i].session_key.clone(), self.tabs[i].pinned, self.inert.clone())
+            } else {
+                let tab = &self.tabs[i];
+                (tab.route.clone(), tab.session_key.clone(), tab.pinned, tab.inert.clone())
+            };
+            let Route::Watch { id, playlist, .. } = route else { continue };
+            if !crate::session::valid_video_id(&id) {
+                continue;
+            }
+            let mut key = tab_key;
+            if !used.insert(key.clone()) {
+                let base = key.clone();
+                let mut n = 2usize;
+                loop {
+                    let candidate = format!("{base}-{n}");
+                    if used.insert(candidate.clone()) {
+                        key = candidate;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            let mut title = inert.as_ref().and_then(|x| x.title.clone()).or_else(|| known_title(&id));
+            if title.is_none() {
+                let video_title = if i == self.active_tab {
+                    player(cx).read(cx).video.as_ref().filter(|v| v.id == id).map(|v| v.title.clone())
+                } else {
+                    self.tabs[i]
+                        .player
+                        .as_ref()
+                        .and_then(|p| p.read(cx).video.as_ref().filter(|v| v.id == id).map(|v| v.title.clone()))
+                };
+                if let Some(t) = video_title.filter(|t| !t.trim().is_empty()) {
+                    remember_title(&id, &t);
+                    title = Some(t);
+                }
+            }
+            let playlist = playlist.filter(|p| crate::session::valid_playlist_id(p));
+            let playlist_title = inert.as_ref().and_then(|x| x.playlist_title.clone());
+            if i == self.active_tab {
+                active_key = Some(key.clone());
+            }
+            tabs.push(crate::session::SessionTab {
+                key,
+                video_id: id,
+                playlist,
+                playlist_title,
+                title,
+                pinned: tab_pinned,
+            });
+        }
+        crate::session::sanitize_snapshot(crate::session::SessionSnapshot {
+            version: crate::session::SESSION_VERSION,
+            generation,
+            tabs,
+            selected_tab_key: active_key,
+        })
+    }
+
+    /// Captures the current ordered video descriptors after a compound mutation.
+    /// Skipped while undecided (pending snapshot preserved), in Incognito, or when
+    /// the stored snapshot is corrupt/future and must not be overwritten.
+    fn capture_session_snapshot(&mut self, cx: &mut Context<Self>) {
+        if !self.session_writes_allowed || crate::incognito::active() || self.session_pending.is_some() {
+            return;
+        }
+        let generation = self.session_generation.saturating_add(1);
+        let snapshot = self.build_session_snapshot(generation, cx);
+        self.session_generation = generation;
+        let _ = store::session_snapshot_submit(snapshot);
+    }
+
+    fn dismiss_session_prompt(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.dialog, Some(Dialog::RestoreSession)) {
+            self.dialog = None;
+            cx.notify();
+        }
+    }
+
+    /// Restore previous session: recreates saved descriptors in order (inert),
+    /// preserves pinned non-video tabs, appends tabs opened while undecided, and
+    /// selects by stable tab key.
+    fn restore_pending_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::incognito::active() {
+            return;
+        }
+        let Some(prior) = self.session_pending.clone() else { return };
+        let prior = crate::session::sanitize_snapshot(prior);
+        let selected_key = prior.selected_tab_key.clone();
+        let mut used: std::collections::HashSet<String> = prior.tabs.iter().map(|t| t.key.clone()).collect();
+
+        // Clone current-run state before replacing self.tabs.
+        let count = self.tabs.len();
+        let mut pinned_nonvideo: Vec<Tab> = Vec::new();
+        let mut staged: Vec<(usize, Tab, crate::session::SessionTab)> = Vec::new();
+        for i in 0..count {
+            let mut tab = self.tabs[i].clone();
+            if i == self.active_tab {
+                tab.route = self.route.clone();
+                tab.page = Some(self.page.clone());
+                tab.history = self.history.clone();
+                tab.forward = self.forward.clone();
+                tab.inert = self.inert.clone();
+            }
+            if tab.pinned && !matches!(tab.route, Route::Watch { .. }) {
+                pinned_nonvideo.push(tab);
+                continue;
+            }
+            let Route::Watch { id, playlist, .. } = tab.route.clone() else { continue };
+            if !crate::session::valid_video_id(&id) {
+                continue;
+            }
+            let mut key = tab.session_key.clone();
+            if !used.insert(key.clone()) {
+                let base = key.clone();
+                let mut n = 2usize;
+                loop {
+                    let candidate = format!("{base}-new{n}");
+                    if used.insert(candidate.clone()) {
+                        key = candidate;
+                        break;
+                    }
+                    n += 1;
+                }
+                tab.session_key = key.clone();
+            }
+            let title = tab.inert.as_ref().and_then(|x| x.title.clone()).or_else(|| known_title(&id));
+            let descriptor = crate::session::SessionTab {
+                key,
+                video_id: id,
+                playlist: playlist.filter(|p| crate::session::valid_playlist_id(p)),
+                playlist_title: tab.inert.as_ref().and_then(|x| x.playlist_title.clone()),
+                title,
+                pinned: tab.pinned,
+            };
+            staged.push((i, tab, descriptor));
+        }
+
+        let mut tabs: Vec<Tab> = pinned_nonvideo;
+        let mut selected_index: Option<usize> = None;
+        let mut next_tab_id = self.next_tab_id;
+        for descriptor in &prior.tabs {
+            if tabs.len() >= MAX_TABS {
+                break;
+            }
+            let idx = tabs.len();
+            tabs.push(Tab::restored(next_tab_id, descriptor));
+            next_tab_id += 1;
+            if selected_key.as_deref() == Some(descriptor.key.as_str()) {
+                selected_index = Some(idx);
+            }
+        }
+        let first_restored = tabs.iter().position(|t| t.inert.is_some());
+        let active_was_staged = staged.iter().position(|(old, _, _)| *old == self.active_tab);
+        let pinned_len = tabs.len();
+        for (_, mut tab, _descriptor) in staged {
+            if tabs.len() >= MAX_TABS {
+                break;
+            }
+            // A staged tab may have been the live shown tab; its page/player stays usable.
+            if tab.inert.is_some() {
+                // Pinned video descriptors opened during undecided remain inert.
+                tab.page = None;
+            } else if tab.page.is_none() {
+                // Background watch tabs keep their lazy page; when selected they build normally.
+                tab.player = None;
+            }
+            tabs.push(tab);
+        }
+        let mut selected_home = false;
+        match selected_key.as_deref() {
+            Some(key) => {
+                if selected_index.is_none() {
+                    // Repaired invalid key fallback (sanitize normally fixes it first).
+                    selected_index = first_restored.or_else(|| {
+                        active_was_staged.filter(|offset| pinned_len + *offset < tabs.len()).map(|offset| pinned_len + offset)
+                    });
+                }
+                let _ = key;
+            }
+            None => {
+                // Previously selected route was non-video: keep restored video tabs and
+                // fall back predictably to a selected Home tab.
+                if tabs.len() < MAX_TABS {
+                    let mut home = Tab::new(next_tab_id, Route::Home, false);
+                    if self.independent_tab_playback {
+                        home.player = Some(player(cx));
+                    }
+                    next_tab_id += 1;
+                    selected_index = Some(tabs.len());
+                    tabs.push(home);
+                    selected_home = true;
+                }
+            }
+        }
+        if tabs.is_empty() {
+            let mut home = Tab::new(next_tab_id, Route::Home, false);
+            if self.independent_tab_playback {
+                home.player = Some(player(cx));
+            }
+            next_tab_id += 1;
+            tabs.push(home);
+            selected_index = Some(0);
+            selected_home = true;
+        }
+        if !selected_home && selected_index.is_none() {
+            selected_index = Some(0);
+        }
+        let active_tab = selected_index.unwrap_or(0).min(tabs.len() - 1);
+        self.tabs = tabs;
+        self.next_tab_id = next_tab_id;
+        self.active_tab = active_tab;
+        self.bg_opened = (0, 0);
+        self.dialog = None;
+        self.session_pending = None;
+        let selected = self.tabs[active_tab].clone();
+        self.route = selected.route.clone();
+        self.history = selected.history;
+        self.forward = selected.forward;
+        self.inert = selected.inert.clone();
+        self.page = if let Some(inert) = &self.inert {
+            Self::inert_page(inert, cx)
+        } else if let Some(page) = selected.page {
+            page
+        } else {
+            build_page(&self.route, window, cx)
+        };
+        if self.independent_tab_playback && self.inert.is_none() {
+            if self.tabs[active_tab].player.is_some() {
+                self.activate_tab_player(active_tab, cx);
+            }
+        }
+        if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+            self.explicit_miniplayer = false;
+        }
+        crate::ui::slot::clear_slot(cx);
+        window.set_window_title(&format!("{} - RustTube", self.route.title()));
+        window.focus(&self.focus, cx);
+        // Record restored + appended staged descriptors (new generation).
+        self.capture_session_snapshot(cx);
+        cx.notify();
+    }
+
+    /// Start fresh atomically replaces the prior snapshot, preserving permanent pins
+    /// and any current-run video tabs opened while undecided.
+    fn start_fresh_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::incognito::active() {
+            return;
+        }
+        let Some(prior) = self.session_pending.clone() else { return };
+        if !self.session_writes_allowed {
+            return;
+        }
+        let prior = crate::session::sanitize_snapshot(prior);
+        let generation = self.session_generation.max(prior.generation).saturating_add(1);
+        // Keep pinned video descriptors as inert owners unless a current tab already
+        // owns that video (then that tab becomes the single pinned owner).
+        let current_video_ids: std::collections::HashSet<String> = (0..self.tabs.len())
+            .filter_map(|i| {
+                let route = if i == self.active_tab { &self.route } else { &self.tabs[i].route };
+                match route {
+                    Route::Watch { id, .. } => Some(id.clone()),
+                    _ => None,
+                }
+            })
+            .collect();
+        let mut to_insert = Vec::new();
+        for descriptor in prior.tabs.iter().filter(|t| t.pinned) {
+            if current_video_ids.contains(&descriptor.video_id) {
+                for (i, tab) in self.tabs.iter_mut().enumerate() {
+                    let route = if i == self.active_tab { &self.route } else { &tab.route };
+                    if matches!(route, Route::Watch { id, .. } if id == &descriptor.video_id) {
+                        tab.pinned = true;
+                        break;
+                    }
+                }
+            } else if !to_insert.iter().any(|t: &crate::session::SessionTab| t.video_id == descriptor.video_id) {
+                to_insert.push(descriptor.clone());
+            }
+        }
+        for descriptor in to_insert {
+            if self.tabs.len() >= MAX_TABS {
+                break;
+            }
+            self.tabs.insert(0, Tab::restored(self.next_tab_id, &descriptor));
+            self.next_tab_id += 1;
+            self.active_tab += 1;
+        }
+        let snapshot = self.build_session_snapshot(generation, cx);
+        if !store::session_snapshot_replace(snapshot, std::time::Duration::from_secs(3)) {
+            toast(cx, t("Couldn't save the fresh session. It will be retried."));
+            cx.notify();
+            return;
+        }
+        self.session_generation = generation;
+        self.session_pending = None;
+        if matches!(self.dialog, Some(Dialog::RestoreSession)) {
+            self.dialog = None;
+        }
+        // Active tab may now be inert (pinned restored) or normal.
+        let selected = self.tabs[self.active_tab].clone();
+        self.route = selected.route.clone();
+        self.history = selected.history;
+        self.forward = selected.forward;
+        self.inert = selected.inert.clone();
+        self.page = if let Some(inert) = &self.inert {
+            Self::inert_page(inert, cx)
+        } else if let Some(page) = selected.page {
+            page
+        } else {
+            build_page(&self.route, window, cx)
+        };
+        window.set_window_title(&format!("{} - RustTube", self.route.title()));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Explicit Play launch path shared by placeholder click, keyboard, and media controls.
+    pub(crate) fn play_restored_tab(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inert.as_ref().is_none_or(|i| i.key != key) {
+            let Some(index) = self.tabs.iter().position(|t| t.inert.as_ref().is_some_and(|i| i.key == key)) else { return };
+            self.switch_tab(index, window, cx);
+        }
+        let Some(inert) = self.inert.clone() else { return };
+        if inert.key != key {
+            return;
+        }
+        let action = crate::session::restore_action(store::ledger_position(&inert.video_id), None, false);
+        let (start, replay_at_end) = match action {
+            crate::session::RestoreAction::Start => (Some(0.0), false),
+            crate::session::RestoreAction::Seek(t) => (Some(t), false),
+            crate::session::RestoreAction::ReplayAtEnd(t) => (Some(t), true),
+        };
+        let video = VideoItem {
+            id: inert.video_id.clone(),
+            title: inert.display_title(),
+            thumbnail: innertube::default_thumb(&inert.video_id),
+            ..Default::default()
+        };
+        let pl = player(cx);
+        pl.update(cx, |p, cx| {
+            p.reset_queue();
+            p.play_restored(video, start, replay_at_end, cx);
+        });
+        let route = Route::Watch { id: inert.video_id.clone(), playlist: inert.playlist.clone(), start: None };
+        self.route = route.clone();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.route = route.clone();
+            tab.inert = None;
+        }
+        self.inert = None;
+        self.history.clear();
+        self.forward.clear();
+        crate::ui::slot::clear_slot(cx);
+        self.page = build_page(&route, window, cx);
+        self.note_video_page();
+        window.set_window_title(&format!("{} - RustTube", self.route.title()));
+        window.focus(&self.focus, cx);
+        self.capture_session_snapshot(cx);
+        cx.notify();
     }
 
     fn sign_in_pending(&self, attempt: u64) -> bool {
@@ -2328,6 +2924,7 @@ impl AppView {
             tab.history.clear();
             tab.forward.clear();
             tab.playback = None;
+            tab.inert = None;
             if matches!(tab.route, Route::Watch { .. } | Route::Shorts(_) | Route::LocalPlaylist(_)) {
                 tab.route = Route::Home;
             }
@@ -2335,6 +2932,7 @@ impl AppView {
         if matches!(self.route, Route::Watch { .. } | Route::Shorts(_) | Route::LocalPlaylist(_)) {
             self.route = Route::Home;
         }
+        self.inert = None;
         self.rebuild_page = true;
         super::history::refresh_current(cx, false);
         toast(cx, t(if on { "Incognito mode is on" } else { "Incognito mode is off" }));
@@ -2450,6 +3048,10 @@ impl AppView {
         let page = build_page(&route, window, cx);
         let old_route = std::mem::replace(&mut self.route, route);
         let old_page = std::mem::replace(&mut self.page, page);
+        self.inert = None;
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.inert = None;
+        }
         pause_short_on_leave(&old_route, &self.route, cx);
         self.note_video_page();
         if !keep_playing {
@@ -2470,6 +3072,7 @@ impl AppView {
         self.bg_opened = (0, 0);
         window.set_window_title(&format!("{} - RustTube", self.route.title()));
         window.focus(&self.focus, cx);
+        self.capture_session_snapshot(cx);
         cx.notify();
     }
 
@@ -2498,6 +3101,7 @@ impl AppView {
             self.switch_tab(at, window, cx);
         } else {
             toast(cx, t("Opened in a new tab"));
+            self.capture_session_snapshot(cx);
             cx.notify();
         }
     }
@@ -2527,6 +3131,7 @@ impl AppView {
         cur.page = Some(self.page.clone());
         cur.history = std::mem::take(&mut self.history);
         cur.forward = std::mem::take(&mut self.forward);
+        cur.inert = self.inert.take();
         if self.independent_tab_playback {
             player(cx).update(cx, |p, cx| {
                 p.end_boost();
@@ -2538,16 +3143,44 @@ impl AppView {
         if let Route::Watch { id, .. } = &cur.route {
             let id = id.clone();
             let pl = player(cx).read(cx);
-            cur.playback = pl.video.as_ref().filter(|v| v.id == id).map(|v| (v.id.clone(), pl.queue.clone(), pl.queue_pos, pl.time));
+            cur.playback = pl.video.as_ref().filter(|v| v.id == id).map(|v| TabPlayback {
+                id: v.id.clone(),
+                queue: pl.queue.clone(),
+                queue_pos: pl.queue_pos,
+                time: pl.time,
+                paused: pl.paused,
+            });
         }
         // a tab that left its watch page keeps the video it owned, so closing
         // it can still stop that video
         // and show the other one
         self.active_tab = index;
+        let next = self.tabs[index].clone();
+        if let Some(inert) = next.inert.clone() {
+            // Restored/playlist placeholder: no player allocation or media fetch.
+            self.inert = Some(inert.clone());
+            self.route = next.route;
+            self.history.clear();
+            self.forward.clear();
+            self.page = match next.page.clone() {
+                Some(page) => page,
+                None => {
+                    let page = Self::inert_page(&inert, cx);
+                    self.tabs[index].page = Some(page.clone());
+                    page
+                }
+            };
+            crate::ui::slot::clear_slot(cx);
+            window.set_window_title(&format!("{} - RustTube", self.route.title()));
+            window.focus(&self.focus, cx);
+            self.capture_session_snapshot(cx);
+            cx.notify();
+            return;
+        }
+        self.inert = None;
         if self.independent_tab_playback {
             self.activate_tab_player(index, cx);
         }
-        let next = self.tabs[index].clone();
         self.route = next.route;
         self.history = next.history;
         self.forward = next.forward;
@@ -2563,17 +3196,19 @@ impl AppView {
             }
             stale |= matches!(&self.route, Route::Shorts(_)) && playing.is_none();
         }
+        let mut restore_paused = false;
         if stale {
             // put back this tab's queue (the watch page keeps a queue its video is in)
-            // and carry on where it left off
-            if let (Route::Watch { id, start, .. }, Some((vid, queue, pos, time))) = (&mut self.route, next.playback) {
-                if *id == vid {
-                    if queue.iter().any(|v| v.id == vid) {
-                        player(cx).update(cx, |p, _| p.replace_queue(queue, pos));
+            // and carry on where it left off, including its intended pause state
+            if let (Route::Watch { id, start, .. }, Some(pb)) = (&mut self.route, next.playback) {
+                if *id == pb.id {
+                    if pb.queue.iter().any(|v| v.id == pb.id) {
+                        player(cx).update(cx, |p, _| p.replace_queue(pb.queue, pb.queue_pos));
                     }
-                    if time > 1.0 {
-                        *start = Some(time);
-                    }
+                    // Raw saved position (including zero/near-start) launches explicitly,
+                    // so the legacy near-start/end resume filter is not reapplied.
+                    *start = Some(pb.time.max(0.0));
+                    restore_paused = pb.paused;
                 }
             }
         }
@@ -2581,6 +3216,13 @@ impl AppView {
             Some(p) if !stale => p,
             _ => build_page(&self.route.clone(), window, cx),
         };
+        if restore_paused {
+            player(cx).update(cx, |p, cx| {
+                if p.video.is_some() {
+                    p.set_paused(true, cx);
+                }
+            });
+        }
         if matches!(self.route, Route::Shorts(_)) {
             if let Ok(page) = self.page.clone().downcast::<shorts::ShortsPage>() {
                 page.update(cx, |page, cx| page.resume(cx));
@@ -2599,6 +3241,7 @@ impl AppView {
         }
         window.set_window_title(&format!("{} - RustTube", self.route.title()));
         window.focus(&self.focus, cx);
+        self.capture_session_snapshot(cx);
         cx.notify();
     }
 
@@ -2626,7 +3269,13 @@ impl AppView {
                 if matches!(&tab.route, Route::Watch { id, .. } if id != &video.id) {
                     tab.route = Route::Watch { id: video.id.clone(), playlist: None, start: None };
                 }
-                tab.playback = Some((video.id.clone(), playback.queue.clone(), playback.queue_pos, playback.time));
+                tab.playback = Some(TabPlayback {
+                    id: video.id.clone(),
+                    queue: playback.queue.clone(),
+                    queue_pos: playback.queue_pos,
+                    time: playback.time,
+                    paused: playback.paused,
+                });
             }
             player.update(cx, |p, cx| p.release_tab_engine(cx));
         }
@@ -2643,7 +3292,7 @@ impl AppView {
             self.switch_tab(to, window, cx);
         }
         let tab = self.tabs.remove(index);
-        let closed_video = tab.playback.as_ref().map(|(id, ..)| id.clone());
+        let closed_video = tab.playback.as_ref().map(|p| p.id.clone());
         let had_own_player = tab.player.is_some();
         if let Some(player) = tab.player {
             if crate::ui::pip::owner(cx).as_ref() == Some(&player) {
@@ -2669,7 +3318,25 @@ impl AppView {
         if index < self.active_tab {
             self.active_tab -= 1;
         }
+        self.capture_session_snapshot(cx);
         cx.notify();
+    }
+
+    /// Committed tab reorder used by tab UI/acceptance and snapshot capture.
+    pub fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) -> bool {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return false;
+        }
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if let Some(id) = active_id {
+            self.active_tab = self.tabs.iter().position(|t| t.id == id).unwrap_or(0);
+        }
+        self.bg_opened = (0, 0);
+        self.capture_session_snapshot(cx);
+        cx.notify();
+        true
     }
 
     fn cycle_tab(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2720,21 +3387,33 @@ impl AppView {
         }
     }
 
+    /// Only non-video pins live in `kv("pinned_tabs")`; pinned video descriptors
+    /// are stored once in the session snapshot so they never duplicate restored tabs.
     fn save_pinned_tabs(&self) {
         let pinned: Vec<Route> = self
             .tabs
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.pinned)
-            .map(|(i, t)| if i == self.active_tab { self.route.clone() } else { t.route.clone() })
+            .filter_map(|(i, t)| {
+                if !t.pinned {
+                    return None;
+                }
+                let route = if i == self.active_tab { self.route.clone() } else { t.route.clone() };
+                (!matches!(route, Route::Watch { .. })).then_some(route)
+            })
             .collect();
         store::kv_set("pinned_tabs", &serde_json::to_string(&pinned).unwrap_or_default());
     }
 
     fn toggle_pin_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mut changed = false;
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.pinned = !tab.pinned;
+            changed = true;
+        }
+        if changed {
             self.save_pinned_tabs();
+            self.capture_session_snapshot(cx);
             cx.notify();
         }
     }
@@ -2765,7 +3444,8 @@ impl AppView {
             let pinned = self.tabs[i].pinned;
             let route = if active { self.route.clone() } else { self.tabs[i].route.clone() };
             let id = self.tabs[i].id;
-            let label = Self::tab_label(&route, self.tabs[i].player.as_ref(), cx);
+            let inert_label = if active { self.inert.as_ref() } else { self.tabs[i].inert.as_ref() }.map(InertTab::display_title);
+            let label = inert_label.unwrap_or_else(|| Self::tab_label(&route, self.tabs[i].player.as_ref(), cx));
             strip = strip.child(
                 div()
                     .id(("tab", id))
@@ -2800,6 +3480,7 @@ impl AppView {
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             let can_close = !pinned && this.tabs.len() > 1;
+                            let tab_index = this.tabs.iter().position(|t| t.id == id).unwrap_or(0);
                             let mut items = vec![MenuItem::new(
                                 "pin",
                                 t(if pinned { "Unpin tab" } else { "Pin tab" }),
@@ -2813,6 +3494,28 @@ impl AppView {
                                     }
                                 },
                             )];
+                            if tab_index > 0 {
+                                items.push(MenuItem::new("chevron-left", t("Move tab left"), move |_, cx| {
+                                    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                        app.update(cx, |a, cx| {
+                                            if let Some(idx) = a.tabs.iter().position(|t| t.id == id).filter(|idx| *idx > 0) {
+                                                a.move_tab(idx, idx - 1, cx);
+                                            }
+                                        });
+                                    }
+                                }));
+                            }
+                            if tab_index + 1 < this.tabs.len() {
+                                items.push(MenuItem::new("chevron-right", t("Move tab right"), move |_, cx| {
+                                    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                                        app.update(cx, |a, cx| {
+                                            if let Some(idx) = a.tabs.iter().position(|t| t.id == id).filter(|idx| *idx + 1 < a.tabs.len()) {
+                                                a.move_tab(idx, idx + 1, cx);
+                                            }
+                                        });
+                                    }
+                                }));
+                            }
                             if can_close {
                                 items.push(MenuItem::new("x", t("Close tab"), move |window, cx| {
                                     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
@@ -2926,6 +3629,7 @@ impl AppView {
                 }
             }
             window.set_window_title(&format!("{} - RustTube", self.route.title()));
+            self.capture_session_snapshot(cx);
             cx.notify();
         }
     }
@@ -2954,6 +3658,7 @@ impl AppView {
                 }
             }
             window.set_window_title(&format!("{} - RustTube", self.route.title()));
+            self.capture_session_snapshot(cx);
             cx.notify();
         }
     }
@@ -3045,6 +3750,12 @@ impl AppView {
     /// Reloads the current page (the watch page keeps the player going).
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.set_global(OpenMenu(None));
+        if let Some(inert) = self.inert.clone() {
+            // Refreshing an inert restored tab must not bypass explicit Play.
+            self.page = Self::inert_page(&inert, cx);
+            cx.notify();
+            return;
+        }
         if let Route::Watch { id, playlist, .. } = self.route.clone() {
             let t = player(cx).read(cx).time;
             self.route = Route::Watch { id, playlist, start: Some(t) };
@@ -3411,7 +4122,13 @@ impl AppView {
                     return;
                 }
                 "pageup" | "pagedown" if self.tabs.len() > 1 => {
-                    self.cycle_tab(if k == "pageup" { -1 } else { 1 }, window, cx);
+                    if m.shift {
+                        let delta = if k == "pageup" { -1isize } else { 1isize };
+                        let to = (self.active_tab as isize + delta).clamp(0, self.tabs.len() as isize - 1) as usize;
+                        self.move_tab(self.active_tab, to, cx);
+                    } else {
+                        self.cycle_tab(if k == "pageup" { -1 } else { 1 }, window, cx);
+                    }
                     return;
                 }
                 d if self.tabs.len() > 1 && matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") => {
@@ -3430,6 +4147,11 @@ impl AppView {
             return;
         }
         if k == "escape" {
+            if matches!(self.dialog, Some(Dialog::RestoreSession)) {
+                // Escape/close means Decide later: suppress for this run and keep pending.
+                self.dismiss_session_prompt(cx);
+                return;
+            }
             if self.dialog.is_some() {
                 self.dialog = None;
                 cx.notify();
@@ -3484,6 +4206,15 @@ impl AppView {
                 }
             }
             return;
+        }
+        if self.inert.is_some() && !m.control && !m.alt && !m.platform
+            && matches!(k, "space" | "enter" | "k")
+        {
+            if let Some(key) = self.inert.as_ref().map(|i| i.key.clone()) {
+                cx.stop_propagation();
+                self.play_restored_tab(&key, window, cx);
+                return;
+            }
         }
         if m.alt && k == "left" {
             self.back(window, cx);
@@ -4644,6 +5375,49 @@ impl AppView {
         div().flex().flex_col().child(hero).child(body).into_any_element()
     }
 
+    fn render_session_banner(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if crate::incognito::active()
+            || self.session_pending.is_none()
+            || matches!(self.dialog, Some(Dialog::RestoreSession))
+        {
+            return None;
+        }
+        let p = pal(cx);
+        let count = self.session_pending.as_ref().map(|s| s.tabs.len()).unwrap_or(0);
+        Some(
+            div()
+                .id("session-banner")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .h(px(32.))
+                .px_4()
+                .bg(p.surface2)
+                .border_b_1()
+                .border_color(p.border)
+                .text_xs()
+                .text_color(p.text2)
+                .child(icon("history").size_4().text_color(p.text2))
+                .child(div().child(tf!("Previous session with {0} video tabs is available.", count)))
+                .child(
+                    div()
+                        .id("session-banner-restore")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.link)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.hover))
+                        .child(t("Restore previous session"))
+                        .on_click(cx.listener(|this, _, window, cx| this.restore_pending_session(window, cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = pal(cx);
         let d = self.dialog.as_ref()?;
@@ -4841,6 +5615,63 @@ impl AppView {
                 )
                 .into_any_element(),
             Dialog::Update => self.render_update(cx),
+            Dialog::RestoreSession => {
+                let count = self.session_pending.as_ref().map(|s| s.tabs.len()).unwrap_or(0);
+                let titles: Vec<String> = self
+                    .session_pending
+                    .as_ref()
+                    .map(|s| {
+                        s.tabs
+                            .iter()
+                            .take(4)
+                            .map(|t| t.title.clone().unwrap_or_else(|| t.video_id.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                div()
+                    .id("session-restore-dialog")
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t("Restore previous session?")))
+                    .child(div().text_sm().text_color(p.text2).child(tf!("{0} video tabs were open last time.", count)))
+                    .children(titles.into_iter().map(|title| {
+                        div().text_xs().text_color(p.text2).truncate().child(format!(". {title}"))
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pt_2()
+                            .child(
+                                div()
+                                    .id("session-decide-later")
+                                    .text_sm()
+                                    .text_color(p.text2)
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(p.text))
+                                    .child(t("Decide later"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_session_prompt(cx))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        pill("session-start-fresh", None, "Start fresh", cx).on_click(cx.listener(|this, _, window, cx| this.start_fresh_session(window, cx))),
+                                    )
+                                    .child(
+                                        pill("session-restore", Some("history"), "Restore previous session", cx)
+                                            .bg(p.link)
+                                            .text_color(white())
+                                            .on_click(cx.listener(|this, _, window, cx| this.restore_pending_session(window, cx))),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
             Dialog::Confirm { title, body, confirm, .. } => div()
                 .flex()
                 .flex_col()
@@ -4869,8 +5700,12 @@ impl AppView {
                     .bg(hsla(0., 0., 0., 0.5))
                     .occlude()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.dialog = None;
-                        cx.notify();
+                        if matches!(this.dialog, Some(Dialog::RestoreSession)) {
+                            this.dismiss_session_prompt(cx);
+                        } else {
+                            this.dialog = None;
+                            cx.notify();
+                        }
                     }))
                     .child(
                         div()
@@ -5003,6 +5838,7 @@ impl Render for AppView {
                     let old = std::mem::replace(&mut self.route, r);
                     let old_page = std::mem::replace(&mut self.page, page);
                     self.history.push((old, old_page));
+                    self.capture_session_snapshot(cx);
                 }
             }
         }
@@ -5147,7 +5983,7 @@ impl Render for AppView {
                             .on_click(|_, _, cx| set_incognito(false, cx)),
                     )
             });
-            root = root.child(self.render_topbar(window, cx)).children(self.render_tabs(cx)).children(incognito_banner).child(
+            root = root.child(self.render_topbar(window, cx)).children(self.render_tabs(cx)).children(incognito_banner).children(self.render_session_banner(cx)).child(
                 div()
                     .flex()
                     .flex_1()

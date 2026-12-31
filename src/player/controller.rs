@@ -341,6 +341,9 @@ pub struct Player {
     pub audio_track: Option<String>,
     /// "Stats for nerds" overlay
     pub show_stats: bool,
+    /// Restored near-end playback is held at the clamped end for Replay instead of
+    /// auto-advancing to Up next.
+    restored_replay_at_end: bool,
 }
 
 impl EventEmitter<PlayerEvent> for Player {}
@@ -594,6 +597,7 @@ impl Player {
             channel_id: None,
             audio_track: None,
             show_stats: false,
+            restored_replay_at_end: false,
         }
         .with_cx(cx)
     }
@@ -1031,6 +1035,7 @@ impl Player {
             MpvEvent::PlaybackRestart => {
                 self.frame_progress = None;
                 self.stale_recovery_tried = false;
+                let seek_completed = self.seeking;
                 if !self.loading && !self.buffering && self.error.is_none() && self.streams.is_some() {
                     if let Some((action, started)) = self.playback_timing.take() {
                         eprintln!("[player] {action} to playback restart: {} ms", started.elapsed().as_millis());
@@ -1038,6 +1043,9 @@ impl Player {
                     self.set_playback_ready(true, cx);
                 }
                 self.seeking = false;
+                if seek_completed && self.playback_ready {
+                    self.checkpoint_session_position(true);
+                }
                 cx.notify();
             }
             MpvEvent::EndFile { eof, error } => {
@@ -1205,6 +1213,14 @@ impl Player {
         }
         self.eof = true;
         self.time = position;
+        if self.restored_replay_at_end {
+            // Near-end restoration holds at the clamped end so the user gets Replay
+            // instead of automatically advancing to another video.
+            self.checkpoint_session_position(true);
+            self.sync_idle(cx);
+            cx.notify();
+            return;
+        }
         if looping {
             self.eof = false;
             self.save_progress(true);
@@ -1481,7 +1497,10 @@ impl Player {
                 report.start(t, self.duration);
             }
         }
-        // progress save
+        // progress save (history projection) and wall-clock checkpoint (local ledger)
+        if !self.loading && !self.eof {
+            self.checkpoint_session_position(false);
+        }
         if !self.loading && !self.eof && (t - self.last_progress_save).abs() >= 5.0 {
             self.save_progress(self.paused);
             if let Some(report) = &self.history_report {
@@ -1584,6 +1603,24 @@ impl Player {
                 self.last_progress_save = self.time;
             }
         }
+        self.checkpoint_session_position(force);
+    }
+
+    /// Samples the shared local playback-position ledger. Only a ready (or ended)
+    /// matching video can write; placeholders and failed loads never write zero.
+    fn checkpoint_session_position(&mut self, force: bool) {
+        if crate::incognito::active() || !store::settings_snapshot().history_enabled {
+            return;
+        }
+        let Some(video) = self.video.as_ref() else { return };
+        if video.id.is_empty() || !self.time.is_finite() || self.time < 0.0 {
+            return;
+        }
+        let trusted = self.playback_ready || self.eof || (force && self.time > 0.0 && self.error.is_none());
+        if !trusted || (self.loading && !self.eof) {
+            return;
+        }
+        store::session_position_queued(&video.id, self.time, self.duration, force);
     }
 
     pub fn finish_playback_history(&mut self) {
@@ -1614,7 +1651,17 @@ impl Player {
         }
     }
 
+    /// Explicit Play from a restored/playlist descriptor. `start` is always passed
+    /// through so the legacy near-start/end resume filter and history fallback are
+    /// never consulted for restored playback. `replay_at_end` holds near-end playback
+    /// for Replay rather than auto-advancing.
+    pub fn play_restored(&mut self, video: VideoItem, start: Option<f64>, replay_at_end: bool, cx: &mut Context<Self>) {
+        self.play(video, start, cx);
+        self.restored_replay_at_end = replay_at_end;
+    }
+
     pub fn play(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
+        self.restored_replay_at_end = false;
         self.rotation = rotation_for_video(self.video.as_ref().map(|current| current.id.as_str()), &video.id, self.rotation);
         self.remember_played(&video);
         self.autoplay_next = None;
@@ -2339,6 +2386,7 @@ impl Player {
     pub fn toggle_pause(&mut self, cx: &mut App) {
         if self.eof {
             self.eof = false;
+            self.restored_replay_at_end = false;
             if let Some(video) = &self.video {
                 self.history_report = crate::api::web::PlaybackReport::new(video.id.clone(), self.load_serial);
             }
@@ -2375,7 +2423,8 @@ impl Player {
         {
             return None;
         }
-        let (position, _) = store::playback_position(&self.video.as_ref()?.id)?;
+        // Local ledger only: remote history merges must never move a paused player.
+        let position = store::ledger_position(&self.video.as_ref()?.id)?.seconds;
         (position.is_finite() && (position - self.last_progress_save).abs() >= 1.0).then_some(position)
     }
 
@@ -2392,6 +2441,10 @@ impl Player {
         }
         if paused && !self.loading {
             self.save_progress(true);
+        }
+        if !paused {
+            // Preserve an intentional pause transition for restored/evicted tabs.
+            self.checkpoint_session_position(true);
         }
     }
 
@@ -2899,8 +2952,9 @@ impl Player {
         self.playback_timing = None;
         self.keyboard_feedback = None;
         self.preloaded_until = 0.0;
-        self.set_playback_ready(false, cx);
         self.save_progress(true);
+        self.set_playback_ready(false, cx);
+        self.restored_replay_at_end = false;
         self.finish_playback_history();
         self.load_serial += 1;
         if let Some(m) = &self.mpv {

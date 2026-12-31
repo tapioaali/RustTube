@@ -22,6 +22,7 @@ mod now_playing;
 mod perf;
 mod player;
 mod recommend;
+mod session;
 mod store;
 mod taskbar_progress;
 #[cfg(windows)]
@@ -115,6 +116,10 @@ pub(crate) fn flush_watch_history(cx: &mut App) {
     }
     cx.set_global(WatchHistoryFlushed);
     player::controller::player(cx).update(cx, |p, _| p.finish_playback_history());
+    ui::app::capture_session_for_quit(cx);
+    if !store::flush_session_writes(std::time::Duration::from_secs(3)) {
+        eprintln!("rusttube: session snapshot/positions did not finish saving before exit");
+    }
     // The network worker does not depend on the UI thread. GPUI only allows
     // 200 ms for async quit handlers, so wait here with a bounded exit delay.
     if let Some(pending) = api::web::pending_reports() {
