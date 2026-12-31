@@ -532,22 +532,29 @@ additional owner approval: verified instances are sent `SIGTERM` first with a
 bounded graceful wait (default 10 seconds, allowed 1..60,
 `RUSTTUBE_DEPLOY_CLOSE_TIMEOUT`), then remaining verified instances are sent
 `SIGKILL` with a bounded termination-verification wait (default 5 seconds,
-allowed 1..30, `RUSTTUBE_DEPLOY_FORCE_TIMEOUT`). Both timeouts are validated
-before any signal is sent. A target is matched only by the current user's UID,
-the exact executable path `~/Applications/RustTube Dev.app/Contents/MacOS/rusttube`
-and its recorded process start identity, which is rescanned immediately before
-each signal; process name, bundle ID, path substrings and process groups are
-never used. Normal `/Applications/RustTube.app`, IINA, lookalike processes and
-other users' processes are never signaled. The helper reports
-`RUNNING_DEV_APP_PIDS`, `DEV_SHUTDOWN=not-running|graceful|forced|unconfirmed`
-and `CLOSED_DEV_APP=yes` when stopped. Process inspection errors, malformed or
-empty scans, invalid timeouts and unconfirmed identity all fail safely without
-changing bundles or metadata. Immediately before the bundle transaction it
-rescans again; if the app is still running, relaunched, survived the forced wait
-or termination cannot be confirmed, it leaves current/previous bundles and
-metadata unchanged and exits 2 with `DEPLOY_STATUS=deferred-running` (and
-`DEV_SHUTDOWN=unconfirmed` where applicable). User data and settings are never
-deleted. If replacement verification fails, the previous deployment is restored.
+allowed 1..30, `RUSTTUBE_DEPLOY_FORCE_TIMEOUT`). Both timeout variables are read
+on the remote Mac side only; the local `deploy-bigsur.sh` invocation and SSH do
+not forward them, so they must already be present in the remote environment.
+Both timeouts are validated before any signal is sent. A target is matched only
+by the current user's UID, the exact executable path
+`~/Applications/RustTube Dev.app/Contents/MacOS/rusttube` and its recorded
+process start identity, which is rescanned immediately before each signal;
+process name, bundle ID, path substrings and process groups are never used.
+Normal `/Applications/RustTube.app`, IINA, lookalike processes and other users'
+processes are never signaled. The helper reports `RUNNING_DEV_APP_PIDS`,
+`DEV_SHUTDOWN=not-running|graceful|forced|unconfirmed` and
+`CLOSED_DEV_APP=yes` when stopped. A Dev instance relaunched during the
+graceful wait is included in the force phase (`SIGKILL` after bounded grace),
+while a Dev instance appearing after confirmed shutdown is caught by the
+pre-transaction rescan and defers. If a verified Dev instance survives the
+bounded force wait, or the pre-transaction rescan finds one still running, the
+operation leaves current/previous bundles and metadata unchanged and exits 2
+with `DEPLOY_STATUS=deferred-running` (and `DEV_SHUTDOWN=unconfirmed` where
+applicable). Process inspection errors (`ps` failure, empty/malformed scans or
+ambiguous path whitespace), identity verification failures and invalid timeout
+values fail hard with exit 1 (`DEPLOY_STATUS=deploy_failed` or `error-*`)
+without changing bundles or metadata. User data and settings are never deleted.
+If replacement verification fails, the previous deployment is restored.
 
 The script does not launch or relaunch the app after routine deployment.
 `--launch` is an explicit opt-in test/launch flag (used after deployment or
@@ -559,9 +566,9 @@ Status and exit semantics:
 | Exit | Final line | Meaning |
 | --- | --- | --- |
 | `0` | `DEPLOY_STATUS=deployed` or `rolled_back` | Deployment/rollback succeeded. |
-| `2` | `DEPLOY_STATUS=deferred-running` | Dev app remained running/relaunched, survived the bounded graceful-then-forced shutdown, or termination was unconfirmed; current/previous bundles and metadata unchanged. |
+| `2` | `DEPLOY_STATUS=deferred-running` | A verified Dev instance remained running or was relaunched at shutdown or the pre-transaction rescan, survived the bounded graceful-then-forced shutdown, or termination was not confirmed within the bounded force wait; current/previous bundles and metadata unchanged. |
 | `3` | `DEPLOY_STATUS=skipped-unreachable` | Physical Mac asleep/offline/unreachable, including dropping out during prepare or artifact transfer; artifact preserved and no deployment applied. Build success is separate from deployment status. |
-| `1` | `DEPLOY_STATUS=error-*`, `deploy_failed*` or `*_failed` | Hard error: input/artifact/config, SSH auth or host-key, non-unreachable transfer, remote verification/replacement or explicit launch failure. Auth, host-key and configuration errors are hard errors and are never reported as skipped-unreachable. |
+| `1` | `DEPLOY_STATUS=error-*`, `deploy_failed*` or `*_failed` | Hard error: input/artifact/config, SSH auth or host-key, non-unreachable transfer, remote verification/replacement or explicit launch failure, or process scan/identity/timeout validation error (`ps` failure, empty/malformed/ambiguous scan, invalid timeout, unconfirmed identity), including `--status` inspection failure. Auth, host-key and configuration errors are hard errors and are never reported as skipped-unreachable. |
 
 Deploying an existing artifact later is the same command: keep the verified
 artifact directory (or archive plus `.sha256`) and run
@@ -571,6 +578,11 @@ the current and retained previous commits read-only:
 ```sh
 sh tools/macos-vm/deploy-bigsur.sh --status
 ```
+
+`--status` reports current/previous deployment metadata and running Dev app PIDs
+read-only; if `ps` process inspection fails or returns empty/malformed output it
+hard-fails with exit 1 and `DEPLOY_STATUS=error-status` instead of reporting an
+empty running list.
 
 To manually roll back to the retained previous deployment (no artifact or
 commit needed; `--launch` is optional and off by default):

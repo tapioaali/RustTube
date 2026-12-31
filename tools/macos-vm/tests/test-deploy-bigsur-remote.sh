@@ -108,7 +108,24 @@ fi
 if [ -f "$state/on_scan.sh" ]; then
   bash "$state/on_scan.sh" "$count"
 fi
-awk -F '\t' 'NF >= 4 { print $1 " " $2 " " $3 " " $4 }' "$state/processes.tsv"
+if [ "${MOCK_PS_PADDED:-0}" = "1" ]; then
+  awk -F '\t' '
+    NF >= 4 {
+      if ($3 == "") {
+        printf "  %8s   %6s   %s\n", $1, $2, $4
+        next
+      }
+      n = split($3, lf, /[ \t]+/)
+      if (n < 5) {
+        print $1 " " $2 " " $3 " " $4
+        next
+      }
+      printf "  %8s   %6s   %s   %s   %s   %s   %s       %s\n", $1, $2, lf[1], lf[2], lf[3], lf[4], lf[5], $4
+    }
+  ' "$state/processes.tsv"
+else
+  awk -F '\t' 'NF >= 4 { print $1 " " $2 " " $3 " " $4 }' "$state/processes.tsv"
+fi
 EOF
   cat > "$scen/bin/shasum" <<'EOF'
 #!/bin/bash
@@ -474,6 +491,39 @@ test_lookalike_and_unrelated_processes_untouched() {
   assert_signals "$scen" "-TERM 4401"
 }
 
+test_padded_ps_output_finds_and_signals_target() {
+  scen="$TEST_ROOT/padded"
+  setup_scenario "$scen"
+  add_process "$scen" 4451 "$TEST_UID" "Thu Dec 31 09:35:00 2026" "$(dev_executable "$scen")"
+  add_process "$scen" 4452 "$TEST_UID" "Thu Dec 31 09:35:01 2026" "/Applications/RustTube.app/Contents/MacOS/rusttube"
+  run_remote "$scen" deploy 1 1 MOCK_PS_PADDED=1
+  assert_successful_deploy "$scen"
+  assert_out_contains "$scen" "RUNNING_DEV_APP_PIDS=4451 "
+  assert_out_contains "$scen" "CLOSED_DEV_APP=yes"
+  assert_out_contains "$scen" "DEV_SHUTDOWN=graceful"
+  assert_signals "$scen" "-TERM 4451"
+}
+
+test_whitespace_variant_comm_is_inspection_error() {
+  scen="$TEST_ROOT/whitespace-variant"
+  setup_scenario "$scen"
+  add_process "$scen" 4471 "$TEST_UID" "Thu Dec 31 09:37:00 2026" "$(dev_executable "$scen")"
+  make_on_scan_script "$scen" '
+if [ "$count" -eq 1 ]; then
+  awk -F "\t" -v OFS="\t" '\''$1 == "4471" { gsub(/RustTube Dev.app/, "RustTube  Dev.app", $4) } { print }'\'' "$state/processes.tsv" > "$state/processes.tsv.tmp"
+  mv "$state/processes.tsv.tmp" "$state/processes.tsv"
+fi'
+  snapshot_state "$scen" "$scen/snapshot"
+  run_remote "$scen" deploy 1 1
+  assert_rc "$scen" 1
+  assert_out_contains "$scen" "DEV_SHUTDOWN=unconfirmed"
+  assert_out_contains "$scen" "DEPLOY_STATUS=deploy_failed"
+  assert_err_contains "$scen" "malformed process inspection output"
+  assert_no_signals "$scen"
+  assert_no_open "$scen"
+  assert_state_unchanged "$scen" "$scen/snapshot"
+}
+
 test_scan_failures_fail_safe() {
   for mode in always-fail empty malformed mid-shutdown; do
     scen="$TEST_ROOT/scan-failure-$mode"
@@ -677,6 +727,8 @@ run_test "no Dev app running" test_no_dev_app
 run_test "graceful exit sends only SIGTERM" test_graceful_exit_no_sigkill
 run_test "TERM-resistant Dev exits via SIGKILL after bounded wait" test_forced_termination_after_graceful_timeout
 run_test "lookalike/normal/IINA/unrelated processes receive no signals" test_lookalike_and_unrelated_processes_untouched
+run_test "padded ps output finds and signals target" test_padded_ps_output_finds_and_signals_target
+run_test "whitespace-variant comm is an inspection error" test_whitespace_variant_comm_is_inspection_error
 run_test "scan failures fail safely" test_scan_failures_fail_safe
 run_test "PID reuse/identity change is not signaled" test_pid_reuse_identity_change_not_signaled
 run_test "vanished process is handled cleanly" test_vanished_process_handled_cleanly

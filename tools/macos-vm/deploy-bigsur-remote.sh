@@ -277,6 +277,13 @@ scan_dev_processes() {
     return 1
   fi
   if scan_out="$(printf '%s\n' "$ps_output" | awk -v target="$DEV_EXECUTABLE" -v myuid="$my_uid" '
+    function strip_ws(s) {
+      gsub(/[ \t]+/, "", s)
+      return s
+    }
+    BEGIN {
+      target_ws = strip_ws(target)
+    }
     {
       line = $0
       sub(/^[ \t]+/, "", line)
@@ -295,9 +302,18 @@ scan_dev_processes() {
         for (i = 0; i < 7; i++) {
           if (!sub(/^[^ \t]+[ \t]+/, "", comm)) { bad = 1; next }
         }
-        if (uid == myuid && comm == target) {
-          lstart = fields[3] " " fields[4] " " fields[5] " " fields[6] " " fields[7]
-          print pid " " lstart
+        # Padded ps columns can leave residual whitespace before comm.
+        sub(/^[ \t]+/, "", comm)
+        if (uid == myuid) {
+          if (comm == target) {
+            lstart = fields[3] " " fields[4] " " fields[5] " " fields[6] " " fields[7]
+            print pid " " lstart
+          } else if (strip_ws(comm) == target_ws) {
+            # A whitespace-only path difference is ambiguous formatting, not a
+            # safe non-match; treat it as malformed inspection output.
+            bad = 1
+            next
+          }
         }
         next
       }
