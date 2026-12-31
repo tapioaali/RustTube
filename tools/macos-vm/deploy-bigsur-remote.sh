@@ -10,6 +10,10 @@
 #   bash -s -- deploy --stage DIR --archive-name NAME --commit SHA [--launch 0|1]
 #   bash -s -- rollback [--launch 0|1]
 #   bash -s -- status
+#
+# Shutdown timeout overrides (validated before any signal):
+#   RUSTTUBE_DEPLOY_CLOSE_TIMEOUT  graceful SIGTERM wait (default 10s, 1..60)
+#   RUSTTUBE_DEPLOY_FORCE_TIMEOUT  SIGKILL verification wait (default 5s, 1..30)
 
 set -euo pipefail
 umask 022
@@ -251,69 +255,257 @@ validate_archive_members() {
   done < "$verbose"
 }
 
-find_dev_pids() {
-  ps -axww -o pid=,comm= | awk -v target="$DEV_EXECUTABLE" '
-    {
-      pid = $1
-      line = $0
-      sub(/^[ \t]*[0-9]+[ \t]+/, "", line)
-      if (line == target) {
-        print pid
-      }
-    }
-  '
-}
-
-close_dev_app() {
-  pids="$(find_dev_pids || true)"
-  if [ -z "$pids" ]; then
-    echo "RUNNING_DEV_APP=none"
-    return 0
-  fi
-  echo "RUNNING_DEV_APP_PIDS=$(printf '%s' "$pids" | tr '\n' ' ')"
-  for pid in $pids; do
-    if ! current_comm="$(ps -p "$pid" -ww -o comm= 2>/dev/null)"; then
-      continue
-    fi
-    if [ "$current_comm" = "$DEV_EXECUTABLE" ]; then
-      if ! kill -TERM "$pid" 2>/dev/null; then
-        if [ -z "$(find_dev_pids || true)" ]; then
-          echo "CLOSED_DEV_APP=yes"
-          return 0
-        fi
-        echo "ERROR: failed to send SIGTERM to dev app pid $pid" >&2
-        return 21
-      fi
-    fi
-  done
-
-  close_timeout="${RUSTTUBE_DEPLOY_CLOSE_TIMEOUT:-10}"
-  case "$close_timeout" in
+# Print verified development app processes as one "PID LSTART" record per line.
+# A record is emitted only when the process belongs to the current UID and its
+# exact executable path equals DEV_EXECUTABLE. LSTART is ps' stable process start
+# identity used to detect PID reuse/exec before each signal. Returns 0 for a
+# successful scan (including a confirmed empty match set) and non-zero on any
+# inspection error; callers must never treat an error as "not running".
+scan_dev_processes() {
+  my_uid="$(id -u 2>/dev/null)" || {
+    echo "ERROR: could not determine current user UID" >&2
+    return 1
+  }
+  case "$my_uid" in
     ''|*[!0-9]*)
-      echo "ERROR: invalid RUSTTUBE_DEPLOY_CLOSE_TIMEOUT=$close_timeout" >&2
-      return 21
+      echo "ERROR: invalid current user UID '$my_uid'" >&2
+      return 1
       ;;
   esac
-  if [ "$close_timeout" -lt 1 ]; then
-    close_timeout=1
+  if ! ps_output="$(ps -axww -o pid=,uid=,lstart=,comm= 2>/dev/null)"; then
+    echo "ERROR: process inspection with ps failed" >&2
+    return 1
   fi
+  if scan_out="$(printf '%s\n' "$ps_output" | awk -v target="$DEV_EXECUTABLE" -v myuid="$my_uid" '
+    {
+      line = $0
+      sub(/^[ \t]+/, "", line)
+      sub(/[ \t]+$/, "", line)
+      if (line == "") next
+      seen = 1
+      if (line !~ /^[0-9]+[ \t]+[0-9]+[ \t]+/) { bad = 1; next }
+      pid = line
+      sub(/[ \t].*$/, "", pid)
+      rest = line
+      sub(/^[^ \t]+[ \t]+/, "", rest)
+      uid = rest
+      sub(/[ \t].*$/, "", uid)
+      if (split(line, fields, /[ \t]+/) >= 8) {
+        comm = line
+        for (i = 0; i < 7; i++) {
+          if (!sub(/^[^ \t]+[ \t]+/, "", comm)) { bad = 1; next }
+        }
+        if (uid == myuid && comm == target) {
+          lstart = fields[3] " " fields[4] " " fields[5] " " fields[6] " " fields[7]
+          print pid " " lstart
+        }
+        next
+      }
+      # Non-target processes rarely lack a start time (for example kernel
+      # tasks), so skip them. A matching target without a complete 5-token
+      # start identity is an inspection error, never a silent match.
+      if (uid == myuid && length(line) > length(target)) {
+        suffix = substr(line, length(line) - length(target) + 1)
+        if (suffix == target) {
+          prefix = substr(line, 1, length(line) - length(target))
+          if (prefix ~ /[ \t]$/) { bad = 1; next }
+        }
+      }
+    }
+    END {
+      if (bad) exit 2
+      if (!seen) exit 3
+    }
+  ')"; then
+    printf '%s\n' "$scan_out"
+    return 0
+  else
+    scan_rc=$?
+  fi
+  case "$scan_rc" in
+    2) echo "ERROR: malformed process inspection output from ps" >&2 ;;
+    3) echo "ERROR: process inspection returned no process records" >&2 ;;
+    *) echo "ERROR: process inspection failed" >&2 ;;
+  esac
+  return 1
+}
+
+record_present() {
+  records="$1"
+  wanted="$2"
+  case "
+$records
+" in
+    *"
+$wanted
+"*) return 0 ;;
+  esac
+  return 1
+}
+
+list_record_pids() {
+  printf '%s\n' "$1" | awk 'NF { print $1 }' | tr '\n' ' '
+}
+
+validate_timeout() {
+  timeout_name="$1"
+  timeout_value="$2"
+  timeout_min="$3"
+  timeout_max="$4"
+  case "$timeout_value" in
+    ''|*[!0-9]*)
+      echo "ERROR: invalid $timeout_name='$timeout_value': expected integer seconds" >&2
+      return 1
+      ;;
+  esac
+  case "$timeout_value" in
+    0?*)
+      echo "ERROR: invalid $timeout_name='$timeout_value': leading zeros are not accepted" >&2
+      return 1
+      ;;
+  esac
+  if [ "${#timeout_value}" -gt 4 ] || [ "$timeout_value" -lt "$timeout_min" ] || [ "$timeout_value" -gt "$timeout_max" ]; then
+    echo "ERROR: $timeout_name=$timeout_value is outside the allowed range ${timeout_min}..${timeout_max} seconds" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Stop only verified instances of DEV_EXECUTABLE: graceful SIGTERM with a bounded
+# wait, then SIGKILL for surviving verified instances with bounded verification.
+# Prints DEV_SHUTDOWN=not-running|graceful|forced or unconfirmed. Returns:
+#   0  all Dev instances stopped (or none were running)
+#   20 a verified Dev instance remains after bounded forced termination (defer)
+#   21 timeout validation, process inspection or identity/termination check error
+close_dev_app() {
+  grace_timeout="${RUSTTUBE_DEPLOY_CLOSE_TIMEOUT:-10}"
+  force_timeout="${RUSTTUBE_DEPLOY_FORCE_TIMEOUT:-5}"
+  if ! validate_timeout RUSTTUBE_DEPLOY_CLOSE_TIMEOUT "$grace_timeout" 1 60; then
+    echo "DEV_SHUTDOWN=unconfirmed"
+    return 21
+  fi
+  if ! validate_timeout RUSTTUBE_DEPLOY_FORCE_TIMEOUT "$force_timeout" 1 30; then
+    echo "DEV_SHUTDOWN=unconfirmed"
+    return 21
+  fi
+
+  if ! initial_records="$(scan_dev_processes)"; then
+    echo "DEV_SHUTDOWN=unconfirmed"
+    return 21
+  fi
+  if [ -z "$initial_records" ]; then
+    echo "RUNNING_DEV_APP=none"
+    echo "DEV_SHUTDOWN=not-running"
+    return 0
+  fi
+  echo "RUNNING_DEV_APP_PIDS=$(list_record_pids "$initial_records")"
+
+  while IFS= read -r record; do
+    [ -n "$record" ] || continue
+    pid="${record%% *}"
+    lstart="${record#* }"
+    if ! current_records="$(scan_dev_processes)"; then
+      echo "DEV_SHUTDOWN=unconfirmed"
+      return 21
+    fi
+    if ! record_present "$current_records" "$pid $lstart"; then
+      continue
+    fi
+    if ! kill -TERM "$pid" 2>/dev/null; then
+      if ! current_records="$(scan_dev_processes)"; then
+        echo "DEV_SHUTDOWN=unconfirmed"
+        return 21
+      fi
+      if record_present "$current_records" "$pid $lstart"; then
+        echo "WARNING: SIGTERM could not be delivered to dev app pid $pid; will verify and escalate if it remains" >&2
+      fi
+    fi
+  done <<EOF
+$initial_records
+EOF
+
   waited=0
-  while [ "$waited" -lt "$close_timeout" ]; do
-    remaining="$(find_dev_pids || true)"
-    if [ -z "$remaining" ]; then
+  while :; do
+    if ! current_records="$(scan_dev_processes)"; then
+      echo "DEV_SHUTDOWN=unconfirmed"
+      return 21
+    fi
+    if [ -z "$current_records" ]; then
       echo "CLOSED_DEV_APP=yes"
+      echo "DEV_SHUTDOWN=graceful"
       return 0
+    fi
+    if [ "$waited" -ge "$grace_timeout" ]; then
+      break
     fi
     sleep 1
     waited=$((waited + 1))
   done
-  remaining="$(find_dev_pids || true)"
-  if [ -z "$remaining" ]; then
-    echo "CLOSED_DEV_APP=yes"
-    return 0
-  fi
-  echo "ERROR: development app did not exit within ${close_timeout}s after SIGTERM (pids: $(printf '%s' "$remaining" | tr '\n' ' '))" >&2
+
+  while IFS= read -r record; do
+    [ -n "$record" ] || continue
+    pid="${record%% *}"
+    lstart="${record#* }"
+    if ! latest_records="$(scan_dev_processes)"; then
+      echo "DEV_SHUTDOWN=unconfirmed"
+      return 21
+    fi
+    if ! record_present "$latest_records" "$pid $lstart"; then
+      continue
+    fi
+    if ! kill -KILL "$pid" 2>/dev/null; then
+      if ! latest_records="$(scan_dev_processes)"; then
+        echo "DEV_SHUTDOWN=unconfirmed"
+        return 21
+      fi
+      if record_present "$latest_records" "$pid $lstart"; then
+        echo "WARNING: SIGKILL could not be delivered to dev app pid $pid; will verify termination" >&2
+      fi
+    fi
+  done <<EOF
+$current_records
+EOF
+
+  waited=0
+  while :; do
+    if ! current_records="$(scan_dev_processes)"; then
+      echo "DEV_SHUTDOWN=unconfirmed"
+      return 21
+    fi
+    if [ -z "$current_records" ]; then
+      echo "CLOSED_DEV_APP=yes"
+      echo "DEV_SHUTDOWN=forced"
+      return 0
+    fi
+    if [ "$waited" -ge "$force_timeout" ]; then
+      break
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+
+  remaining_pids="$(list_record_pids "$current_records")"
+  echo "SURVIVING_DEV_APP_PIDS=$remaining_pids"
+  echo "DEV_SHUTDOWN=unconfirmed"
+  echo "ERROR: development app is still running after forced termination within ${force_timeout}s (pids: $remaining_pids)" >&2
   return 20
+}
+
+# Last-chance scan immediately before a bundle/metadata transaction. Any live Dev
+# instance (including a relaunch) defers without changing bundles or metadata.
+ensure_dev_app_stopped_before_replace() {
+  if ! guard_records="$(scan_dev_processes)"; then
+    echo "DEV_SHUTDOWN=unconfirmed"
+    return 21
+  fi
+  if [ -n "$guard_records" ]; then
+    guard_pids="$(list_record_pids "$guard_records")"
+    echo "RUNNING_DEV_APP_PIDS=$guard_pids"
+    echo "DEV_SHUTDOWN=unconfirmed"
+    echo "ERROR: development app is running before bundle replacement (pids: $guard_pids)" >&2
+    return 20
+  fi
+  return 0
 }
 
 launch_dev_app() {
@@ -331,9 +523,12 @@ launch_dev_app() {
   esac
   waited=0
   while [ "$waited" -le "$launch_timeout" ]; do
-    pids="$(find_dev_pids || true)"
-    if [ -n "$pids" ]; then
-      first_pid="$(printf '%s\n' "$pids" | head -n 1)"
+    if ! launched_records="$(scan_dev_processes)"; then
+      echo "ERROR: could not inspect processes while waiting for launched app" >&2
+      return 1
+    fi
+    if [ -n "$launched_records" ]; then
+      first_pid="$(printf '%s\n' "$launched_records" | awk 'NR == 1 { print $1 }')"
       echo "LAUNCH_STATUS=started"
       echo "LAUNCHED_PID=$first_pid"
       return 0
@@ -408,7 +603,10 @@ action_status() {
   else
     echo "PREVIOUS_EXISTS=no"
   fi
-  running="$(find_dev_pids | tr '\n' ' ')"
+  if ! status_records="$(scan_dev_processes)"; then
+    fail error-status "could not inspect running development app processes"
+  fi
+  running="$(list_record_pids "$status_records")"
   echo "RUNNING_DEV_APP_PIDS=$running"
 }
 
@@ -496,10 +694,22 @@ action_deploy() {
   set -e
   if [ "$close_rc" -eq 20 ]; then
     echo "DEPLOY_STATUS=deferred-running"
-    echo "DEFERRED_REASON=development app did not exit after SIGTERM within bounded wait"
+    echo "DEFERRED_REASON=development app is still running after bounded graceful and forced shutdown"
     exit 2
   elif [ "$close_rc" -ne 0 ]; then
     die "could not close running development app safely (rc=$close_rc)"
+  fi
+
+  set +e
+  ensure_dev_app_stopped_before_replace
+  guard_rc=$?
+  set -e
+  if [ "$guard_rc" -eq 20 ]; then
+    echo "DEPLOY_STATUS=deferred-running"
+    echo "DEFERRED_REASON=development app started or remained running before bundle replacement"
+    exit 2
+  elif [ "$guard_rc" -ne 0 ]; then
+    die "could not verify development app is stopped before bundle replacement (rc=$guard_rc)"
   fi
 
   txn="$STATE_ROOT/txn.$$"
@@ -638,10 +848,22 @@ action_rollback() {
   set -e
   if [ "$close_rc" -eq 20 ]; then
     echo "DEPLOY_STATUS=deferred-running"
-    echo "DEFERRED_REASON=development app did not exit after SIGTERM within bounded wait"
+    echo "DEFERRED_REASON=development app is still running after bounded graceful and forced shutdown"
     exit 2
   elif [ "$close_rc" -ne 0 ]; then
     die "could not close running development app safely (rc=$close_rc)"
+  fi
+
+  set +e
+  ensure_dev_app_stopped_before_replace
+  guard_rc=$?
+  set -e
+  if [ "$guard_rc" -eq 20 ]; then
+    echo "DEPLOY_STATUS=deferred-running"
+    echo "DEFERRED_REASON=development app started or remained running before bundle replacement"
+    exit 2
+  elif [ "$guard_rc" -ne 0 ]; then
+    die "could not verify development app is stopped before bundle replacement (rc=$guard_rc)"
   fi
 
   txn="$STATE_ROOT/rollback.$$"
