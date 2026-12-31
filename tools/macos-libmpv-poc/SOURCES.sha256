@@ -1,0 +1,14 @@
+1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433  ffmpeg-9.1.tar.xz
+f9e62d3774a9c4cfd198ec3abaa88294aaade2e31c04d5ab02bcf4abc98b1df5  libplacebo.tar.gz
+bcfebbfa2b65a6d88dc97ea18117831072373e38b5785a2afb874ed4df5070dd  mpv-0.42.0.tar.gz
+2b132274539286e41f37857cac22aa8441d21bd86d55de825a3342b149f66801  downloads/fast_float-97b54ca.tar.gz
+32427e8c471ac095853212a37aef816c60b42052d4d9e48230bab3bdf2936ccc  downloads/freetype-2.14.1.tar.xz
+1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c  downloads/fribidi-1.0.16.tar.xz
+6f6db164359a2da5a84ef826615b448b33e6306067ad829d85d5b0bf936f1bb8  downloads/harfbuzz-12.3.2.tar.xz
+78f1179b838d025e9c26e8fef33f8092f65611444ffa1bfc0cfac6a33511a05a  downloads/libass-0.17.4.tar.xz
+cd05c9589b9f86ecf044c10a2269822bc9eb001eced2582cfffd658b0a50c243  downloads/pkgconf-2.5.1.tar.xz
+75967a8288ff16044a86d1af462b96d2e75c435937efb75f2bb4102ab0382f29  downloads/vulkan-headers-74d8a6c.tar.gz
+85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67  wheels/jinja2-3.1.6-py3-none-any.whl
+15d939a21d546304880945ca1ecb8a039db6b4dc49b2c5a400387cdae6a62e26  wheels/markupsafe-3.0.3-cp39-cp39-macosx_10_9_x86_64.whl
+5f84ef186e6e788d9154db63620fc61b3ece69f643b94b43c8b9203c43d89b36  wheels/meson-1.10.2-py3-none-any.whl
+fa2a8bfc62e31b08f83127d1613d10821775a0eb334197154c4d6067b7068ff1  wheels/ninja-1.13.0-py3-none-macosx_10_9_universal2.whl
