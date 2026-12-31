@@ -171,6 +171,8 @@
   "Default speed": "السرعة الافتراضية",
   "Remember speed per channel": "تذكّر السرعة لكل قناة",
   "Autoplay next video": "تشغيل الفيديو التالي تلقائياً",
+  "Play videos automatically when opened": "تشغيل الفيديوهات تلقائياً عند فتحها",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "عند الإيقاف، يعرض تبويب الفيديو الجديد صورته المصغرة وينتظر الضغط على تشغيل",
   "Resume where you left off": "المتابعة من حيث توقفت",
   "Loop videos by default": "تكرار الفيديوهات افتراضياً",
   "Read further ahead": "Read further ahead",

@@ -171,6 +171,8 @@
   "Default speed": "Velocidade padrão",
   "Remember speed per channel": "Lembrar velocidade por canal",
   "Autoplay next video": "Reproduzir próximo vídeo automaticamente",
+  "Play videos automatically when opened": "Reproduzir vídeos automaticamente ao abrir",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Quando desativado, uma nova aba de vídeo mostra a miniatura e aguarda Reproduzir",
   "Resume where you left off": "Retomar onde você parou",
   "Loop videos by default": "Repetir vídeos por padrão",
   "Read further ahead": "Read further ahead",

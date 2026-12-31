@@ -926,6 +926,12 @@ impl SettingsPage {
             .child(row("Remember speed across videos", "", switch("rspeed", s.remember_speed, |s, v| s.remember_speed = v, cx), cx))
             .child(row("Remember speed per channel", "", switch("rsp", s.remember_speed_per_channel, |s, v| s.remember_speed_per_channel = v, cx), cx))
             .child(row("Autoplay next video", "", switch("autoplay", s.autoplay_next, |s, v| s.autoplay_next = v, cx), cx))
+            .child(row(
+                "Play videos automatically when opened",
+                "When off, a newly opened video tab shows its thumbnail and waits for Play",
+                switch("play-on-open", s.play_videos_automatically_when_opened, |s, v| s.play_videos_automatically_when_opened = v, cx),
+                cx,
+            ))
             .child(row("Speed button on the player", "Shows the speed on the player bar; scroll over it to change, click for normal", switch("speed-btn", s.speed_button, |s, v| s.speed_button = v, cx), cx))
             .child(row("Picture button on the player", "Brightness and tint, with preset effects", switch("picture-btn", s.picture_button, |s, v| s.picture_button = v, cx), cx))
             .child(row("Resume where you left off", "", switch("resume", s.resume_playback, |s, v| s.resume_playback = v, cx), cx))

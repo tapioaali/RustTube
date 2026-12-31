@@ -171,6 +171,8 @@
   "Default speed": "デフォルト速度",
   "Remember speed per channel": "チャンネルごとに再生速度を記憶",
   "Autoplay next video": "次のビデオを自動再生",
+  "Play videos automatically when opened": "開いたときに動画を自動再生",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "オフの場合、新しく開いた動画タブはサムネイルを表示し、再生を待ちます",
   "Resume where you left off": "前回の再生位置から続ける",
   "Loop videos by default": "既定で動画をループ再生",
   "Read further ahead": "Read further ahead",

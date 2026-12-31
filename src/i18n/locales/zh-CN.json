@@ -171,6 +171,8 @@
   "Default speed": "默认速度",
   "Remember speed per channel": "记住每个频道的播放速度",
   "Autoplay next video": "自动播放下一个视频",
+  "Play videos automatically when opened": "打开时自动播放视频",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "关闭时，新打开的视频标签页会显示缩略图并等待点击播放",
   "Resume where you left off": "从上次停止的位置继续播放",
   "Loop videos by default": "默认循环播放视频",
   "Read further ahead": "Read further ahead",

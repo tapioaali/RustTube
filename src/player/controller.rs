@@ -1127,8 +1127,13 @@ impl Player {
                     }
                     ("duration", PropValue::Double(d)) => self.duration = d,
                     ("pause", PropValue::Flag(b)) => {
-                        self.update_paused(b);
-                        self.frame_progress = None;
+                        // A pause property event from the outgoing file can still be
+                        // queued while the next load is starting. The new load's
+                        // initial pause was already chosen by play/play_paused.
+                        if !self.loading {
+                            self.update_paused(b);
+                            self.frame_progress = None;
+                        }
                     }
                     ("eof-reached", PropValue::Flag(b)) => {
                         if b {
@@ -1702,7 +1707,18 @@ impl Player {
         self.restored_replay_at_end = replay_at_end;
     }
 
+    /// Ordinary resume of a displaced tab that was paused when it was left: the
+    /// initial pause is passed into the first loadfile so the outgoing file is
+    /// never unpaused and the returned video never starts and then pauses.
+    pub(crate) fn play_paused(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
+        self.play_with_pause(video, start, true, cx);
+    }
+
     pub fn play(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
+        self.play_with_pause(video, start, false, cx);
+    }
+
+    fn play_with_pause(&mut self, video: VideoItem, start: Option<f64>, initial_pause: bool, cx: &mut Context<Self>) {
         self.restored_replay_at_end = false;
         self.restored_start = None;
         self.rotation = rotation_for_video(self.video.as_ref().map(|current| current.id.as_str()), &video.id, self.rotation);
@@ -1718,6 +1734,9 @@ impl Player {
         let Some(mpv) = self.ensure_mpv(cx) else {
             self.video = Some(video);
             self.claim_checkpoint_owner(self.foreground);
+            if initial_pause {
+                self.update_paused(true);
+            }
             self.sync_idle(cx);
             cx.notify();
             return;
@@ -1734,9 +1753,15 @@ impl Player {
         self.video = Some(video.clone());
         self.claim_checkpoint_owner(self.foreground);
         self.loading = true;
-        // a new video starts playing; pausing it while it loads is kept
-        mpv.set_flag("pause", false);
-        self.update_paused(false);
+        if initial_pause {
+            // A paused return must not clear the outgoing file's pause flag; the
+            // new file gets `pause=yes` in its loadfile options as well.
+            self.update_paused(true);
+        } else {
+            // a new video starts playing; pausing it while it loads is kept
+            mpv.set_flag("pause", false);
+            self.update_paused(false);
+        }
         self.error = None;
         self.time = 0.0;
         self.last_progress_save = 0.0;
@@ -1761,6 +1786,9 @@ impl Player {
             cx.drop_image(old, None);
         }
         let _ = mpv.command(&["stop"]);
+        if initial_pause {
+            mpv.set_flag("pause", true);
+        }
         self.apply_ab_loop();
         // mpv can still redraw the stopped video's last picture (when the player moves to
         // another page's slot, say): hold it back until the new video's first picture
@@ -2079,34 +2107,15 @@ impl Player {
             self.sync_idle(cx);
             return;
         };
-        let was_paused = self.paused;
-        let mut opts = vec![format!("speed={}", self.speed)];
-        if self.recovering_picture {
-            opts.push("hwdec=no".into());
-        } else if info.hls_only && !info.is_live {
-            // The proxy already selects one HLS rendition. Limit how much of its
-            // opening segments libavformat reads before it can start or resume.
-            opts.push("demuxer-lavf-analyzeduration=0.8".into());
-        }
-        // Bound network readahead so previously buffered ranges survive a seek,
-        // while keeping a steady live buffer and reconnect resilience (#442).
-        if info.is_live {
-            opts.push("cache-secs=30".into());
-            opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5".into());
-        } else {
-            opts.push("cache-secs=40".into());
-        }
-        if let Some(t) = start.filter(|t| *t > 0.0) {
-            opts.push(format!("start={t}"));
-        }
-        if keep_pause && was_paused {
-            opts.push("pause=yes".into());
-        } else {
-            opts.push("pause=no".into());
-        }
-        if let Some(v) = &self.video {
-            opts.push(mpv_media_title_option(&v.title));
-        }
+        let opts = loadfile_options(
+            self.speed,
+            self.recovering_picture,
+            info.hls_only,
+            info.is_live,
+            start,
+            keep_pause && self.paused,
+            self.video.as_ref().map(|v| v.title.as_str()),
+        );
         mpv.set("vid", if self.audio_only || !self.video_visible() { "no" } else { "auto" });
         self.loading = true;
         // mpv 0.38 added an index argument; older libmpv (Ubuntu 22.04's 0.34) takes options third
@@ -3672,6 +3681,43 @@ fn mpv_media_title_option(title: &str) -> String {
     format!("force-media-title=%{}%{title}", title.len())
 }
 
+/// Options passed to mpv's `loadfile`. `paused` is the initial pause state of
+/// this load, including paused tab returns, so a paused load never starts playing.
+fn loadfile_options(
+    speed: f64,
+    recovering_picture: bool,
+    hls_only: bool,
+    is_live: bool,
+    start: Option<f64>,
+    paused: bool,
+    title: Option<&str>,
+) -> Vec<String> {
+    let mut opts = vec![format!("speed={speed}")];
+    if recovering_picture {
+        opts.push("hwdec=no".into());
+    } else if hls_only && !is_live {
+        // The proxy already selects one HLS rendition. Limit how much of its
+        // opening segments libavformat reads before it can start or resume.
+        opts.push("demuxer-lavf-analyzeduration=0.8".into());
+    }
+    // Bound network readahead so previously buffered ranges survive a seek,
+    // while keeping a steady live buffer and reconnect resilience (#442).
+    if is_live {
+        opts.push("cache-secs=30".into());
+        opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5".into());
+    } else {
+        opts.push("cache-secs=40".into());
+    }
+    if let Some(t) = start.filter(|t| *t > 0.0) {
+        opts.push(format!("start={t}"));
+    }
+    opts.push(if paused { "pause=yes".into() } else { "pause=no".into() });
+    if let Some(title) = title {
+        opts.push(mpv_media_title_option(title));
+    }
+    opts
+}
+
 fn premature_eof(position: f64, duration: f64) -> bool {
     // libmpv can report EOF for truncated streams. Allow for the last frame's timestamp.
     position.is_finite()
@@ -3817,6 +3863,27 @@ mod media_title_tests {
             super::mpv_media_title_option("[É], 日本語"),
             "force-media-title=%15%[É], 日本語"
         );
+    }
+}
+
+#[cfg(test)]
+mod loadfile_option_tests {
+    use super::loadfile_options;
+
+    #[::core::prelude::v1::test]
+    fn paused_first_load_passes_pause_yes_and_playing_load_passes_pause_no() {
+        let paused = loadfile_options(1.0, false, false, false, Some(0.0), true, Some("Title"));
+        assert!(paused.iter().any(|o| o == "pause=yes"), "{paused:?}");
+        assert!(!paused.iter().any(|o| o == "pause=no"), "{paused:?}");
+        assert!(paused.iter().any(|o| o == "speed=1"), "{paused:?}");
+        // explicit raw zero is not emitted as a start option, but pause stays in the load itself
+        assert!(!paused.iter().any(|o| o.starts_with("start=")), "{paused:?}");
+        assert!(paused.iter().any(|o| o == "force-media-title=%5%Title"), "{paused:?}");
+
+        let playing = loadfile_options(1.0, false, false, false, Some(12.5), false, None);
+        assert!(playing.iter().any(|o| o == "pause=no"), "{playing:?}");
+        assert!(playing.iter().any(|o| o == "start=12.5"), "{playing:?}");
+        assert!(!playing.iter().any(|o| o == "pause=yes"), "{playing:?}");
     }
 }
 

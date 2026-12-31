@@ -55,7 +55,12 @@ remain separately bounded.
   a future reconciliation must verify session identity/playlist generation,
   preserve server order and duplicates, treat failures as failures rather than
   empty playlists, and keep manual opens from mutating membership.
-- **#148 play-on-open** is not present on this base. Restored descriptors use
-  the dedicated explicit Play path (`play_restored_tab`) regardless of the
-  ordinary open policy; #148 should keep that boundary for restored/playlist
-  tabs.
+- **#148 play-on-open** adds `Settings::play_videos_automatically_when_opened`
+  (default on). When off, ordinary video opens create inert pending placeholders
+  (thumbnail, Play control, retained video ID/playlist/launch timestamp) without
+  constructing a `WatchPage`, resolving streams or loading mpv until explicit
+  Play. Pending state is tab/history metadata, not inferred from `Player.video`.
+  Restored descriptors keep the dedicated explicit Play path
+  (`play_restored_tab`, ledger/clamp/replay rules) regardless of the ordinary
+  open policy; next-video, queue, Next/Previous and explicit playlist playback
+  remain explicit continuations and are not intercepted.

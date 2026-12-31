@@ -79,6 +79,9 @@ pub struct Settings {
     pub remember_speed: bool,
     pub last_speed: Option<f64>,
     pub autoplay_next: bool,
+    /// ordinary video opens start playback immediately; when off they wait on a
+    /// thumbnail/Play placeholder until explicit Play (#148)
+    pub play_videos_automatically_when_opened: bool,
     pub resume_playback: bool,
     pub volume: f64,
     /// libmpv `hwdec`: "auto" (direct where supported), "auto-copy" or "no"
@@ -307,6 +310,7 @@ impl Default for Settings {
             remember_speed: true,
             last_speed: None,
             autoplay_next: true,
+            play_videos_automatically_when_opened: true,
             resume_playback: true,
             volume: 80.0,
             hwdec: default_hwdec(),
@@ -2021,6 +2025,36 @@ mod settings_tests {
         let off = Settings { miniplayer_on_leave: false, ..old };
         let restored = settings_from_value(serde_json::to_value(off).unwrap());
         assert!(!restored.miniplayer_on_leave);
+    }
+
+    #[test]
+    fn play_videos_when_opened_defaults_on_and_round_trips_independently_of_autoplay_next() {
+        let old = settings_from_value(serde_json::json!({}));
+        assert!(old.play_videos_automatically_when_opened);
+        assert!(old.autoplay_next);
+
+        let mut off = Settings::default();
+        off.play_videos_automatically_when_opened = false;
+        // autoplay-next is a separate preference and keeps its own value
+        off.autoplay_next = true;
+        let restored = settings_from_value(serde_json::to_value(off).unwrap());
+        assert!(!restored.play_videos_automatically_when_opened);
+        assert!(restored.autoplay_next);
+
+        // a stored false survives loading and disabling autoplay-next does not
+        // change the play-on-open preference
+        let stored = settings_from_value(serde_json::json!({
+            "play_videos_automatically_when_opened": false,
+            "autoplay_next": false
+        }));
+        assert!(!stored.play_videos_automatically_when_opened);
+        assert!(!stored.autoplay_next);
+        let stored_round_trip = settings_from_value(serde_json::to_value(Settings {
+            autoplay_next: false,
+            ..stored
+        }).unwrap());
+        assert!(!stored_round_trip.play_videos_automatically_when_opened);
+        assert!(!stored_round_trip.autoplay_next);
     }
 
     #[test]

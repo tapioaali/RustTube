@@ -171,6 +171,8 @@
   "Default speed": "Tốc độ mặc định",
   "Remember speed per channel": "Nhớ tốc độ theo từng kênh",
   "Autoplay next video": "Tự động phát video tiếp theo",
+  "Play videos automatically when opened": "Tự động phát video khi mở",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Khi tắt, tab video mới mở sẽ hiển thị ảnh thu nhỏ và chờ nhấn Phát",
   "Resume where you left off": "Xem tiếp từ chỗ đã dừng",
   "Loop videos by default": "Mặc định lặp lại video",
   "Read further ahead": "Read further ahead",

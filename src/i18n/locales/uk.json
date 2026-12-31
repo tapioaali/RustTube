@@ -171,6 +171,8 @@
   "Default speed": "Типова швидкість",
   "Remember speed per channel": "Запам’ятовувати швидкість для кожного каналу",
   "Autoplay next video": "Автоматично відтворити наступне відео",
+  "Play videos automatically when opened": "Автоматично відтворювати відео під час відкриття",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Коли вимкнено, нова вкладка відео показує мініатюру й чекає на Відтворити",
   "Resume where you left off": "Продовжувати з місця зупинки",
   "Loop videos by default": "Повторювати відео за замовчуванням",
   "Read further ahead": "Read further ahead",
