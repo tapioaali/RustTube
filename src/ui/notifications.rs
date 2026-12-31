@@ -418,11 +418,16 @@ impl NotificationsPage {
     }
 
     fn sync_list(&mut self, count: usize, width: Pixels, window: &Window, cx: &Context<Self>) {
-        if self.row_width != width {
+        let width_changed = self.row_width != width;
+        let count_changed = self.list_len != count;
+        if !width_changed && !count_changed {
+            return;
+        }
+        if width_changed {
             self.row_width = width;
             self.scroll.remeasure();
         }
-        if self.list_len != count {
+        if count_changed {
             let old = self.list_len;
             let shared = old.min(count);
             self.scroll.splice(shared..old, count - shared);
@@ -531,7 +536,7 @@ impl Render for NotificationsPage {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(empty_state("bell", "No notifications", "You're all caught up.", cx)),
+                            .child(empty_state("bell", "No notifications", t("You're all caught up."), cx)),
                     )
                     .into_any_element(),
                 Load::Ready(items) => {
