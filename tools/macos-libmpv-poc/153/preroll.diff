@@ -1,0 +1,34 @@
+--- a/probe.c
++++ b/preroll.c
+@@ -73,6 +73,12 @@
+         for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
+             check(mpv_set_option_string(mpv, names[i], i < 3 ? "bilinear" : "no"), names[i]);
+     }
++    const char *dither = getenv("RT_DITHER");
++    if (dither)
++        check(mpv_set_option_string(mpv, "dither", dither), "dither");
++    int preroll = getenv("RT_PREROLL") != NULL;
++    if (preroll)
++        check(mpv_set_option_string(mpv, "pause", "yes"), "preroll pause");
+     if (!strcmp(argv[7], "no"))
+         check(mpv_set_option_string(mpv, "audio", "no"), "audio");
+     if (getenv("RT136_WINDOW"))
+@@ -212,6 +218,18 @@
+                 cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu;
+                 trace_end(n, began - start, submit - wall, elapsed, cpu);
+             }
++            if (preroll) {
++                int configured = 0;
++                double position;
++                if (mpv_get_property(mpv, "vo-configured", MPV_FORMAT_FLAG, &configured) >= 0 &&
++                    configured &&
++                    mpv_get_property(mpv, "time-pos", MPV_FORMAT_DOUBLE, &position) >= 0) {
++                    int unpause = 0;
++                    check(mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &unpause), "preroll unpause");
++                    printf("PREROLL frame=%d position=%.6f wall=%.6f\n", n, position, now() - start);
++                    preroll = 0;
++                }
++            }
+             n++;
+         }
+         const char *props[] = {

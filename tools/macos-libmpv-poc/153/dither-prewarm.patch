@@ -1,0 +1,45 @@
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -2968,6 +2968,17 @@
+ void gl_video_set_fb_depth(struct gl_video *p, int fb_depth)
+ {
+     p->fb_depth = fb_depth;
++}
++
++static void prepare_fruit_dither_matrix(struct gl_video *p, int sizeb)
++{
++    int size = 1 << sizeb;
++    if (p->last_dither_matrix_size == size)
++        return;
++    p->last_dither_matrix =
++        talloc_realloc(p, p->last_dither_matrix, float, size * size);
++    mp_make_fruit_dither_matrix(p->last_dither_matrix, sizeb);
++    p->last_dither_matrix_size = size;
+ }
+ 
+ static void pass_dither(struct gl_video *p, const struct ra_fbo *fbo)
+@@ -3037,12 +3048,7 @@
+             int sizeb = p->opts.dither_size;
+             int size = 1 << sizeb;
+ 
+-            if (p->last_dither_matrix_size != size) {
+-                p->last_dither_matrix = talloc_realloc(p, p->last_dither_matrix,
+-                                                       float, size * size);
+-                mp_make_fruit_dither_matrix(p->last_dither_matrix, sizeb);
+-                p->last_dither_matrix_size = size;
+-            }
++            prepare_fruit_dither_matrix(p, sizeb);
+ 
+             // Prefer R16 texture since they provide higher precision.
+             fmt = ra_find_unorm_format(p->ra, 2, 1);
+@@ -4328,6 +4334,10 @@
+     });
+     init_gl(p);
+     reinit_from_options(p);
++    // Warm only the default 64x64 CPU matrix. GL texture creation stays lazy.
++    if (p->opts.dither_algo == DITHER_FRUIT && p->opts.dither_depth >= 0 &&
++        p->opts.dither_size == 6)
++        prepare_fruit_dither_matrix(p, p->opts.dither_size);
+     return p;
+ }
+ 
