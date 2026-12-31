@@ -36,6 +36,15 @@ LOOPBACK="$BENCH_TOOLS_DIR/loopback.py"
 H264_CLIP="${POC_H264_CLIP:-$POC_ROOT/fixtures/1280x720-60.mp4}"
 VP9_CLIP="${POC_VP9_CLIP:-$POC_ROOT/fixtures/640x360-30.mp4}"
 RUN_DIR="${POC_RUN_DIR:-$POC_ROOT/app-$MODE}"
+RUN_SECONDS="${POC_RUN_SECONDS:-60}"
+
+case "$RUN_SECONDS" in
+  ''|*[!0-9]*) echo "error: POC_RUN_SECONDS must be an integer" >&2; exit 2 ;;
+esac
+if [ "$RUN_SECONDS" -lt 1 ]; then
+  echo "error: POC_RUN_SECONDS must be positive" >&2
+  exit 2
+fi
 
 if [ ! -d "$APP" ]; then
   echo "error: missing app bundle: $APP" >&2
@@ -60,8 +69,14 @@ is_port() {
 port=0
 pid=0
 server=0
+profiler=0
 cleanup() {
-  if [ "$pid" != "0" ]; then
+  if [ "$profiler" != "0" ]; then
+    kill "$profiler" 2>/dev/null || true
+    wait "$profiler" 2>/dev/null || true
+  fi
+  if [ "$pid" != "0" ] &&
+     [ "$(ps -ww -p "$pid" -o comm= 2>/dev/null || true)" = "$APP/Contents/MacOS/rusttube" ]; then
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   fi
@@ -75,6 +90,7 @@ trap cleanup EXIT
 mkdir "$RUN_DIR"
 mkdir "$RUN_DIR/profile" "$RUN_DIR/home"
 clip="$H264_CLIP"
+duration="${POC_H264_DURATION:-15}"
 
 if [ "$MODE" = "youtube" ]; then
   if [ -z "${POC_YOUTUBE_URL:-}" ]; then
@@ -87,6 +103,7 @@ if [ "$MODE" = "youtube" ]; then
 else
   if [ "$MODE" = "fallback" ]; then
     clip="$VP9_CLIP"
+    duration=15
     vcodec=vp9
     acodec=none
   else
@@ -136,6 +153,7 @@ fi
   --env "STREAMTUBE_PLAYBACK_TIMING=1" \
   --env "POC_VCODEC=$vcodec" \
   --env "POC_ACODEC=$acodec" \
+  --env "POC_CLIP_DURATION=$duration" \
   --env "STREAMTUBE_MPV_LOG=$RUN_DIR/mpv.log" \
   --env "RT_TEST_CLIP=$clip" \
   --env "RT_TEST_PORT=$port" \
@@ -154,15 +172,31 @@ if [ "$pid" = "0" ]; then
   exit 4
 fi
 
-for i in $(seq 1 20); do
+for i in $(seq 1 "$RUN_SECONDS"); do
   if ! ps -p "$pid" -o pid=,pcpu=,rss= >> "$RUN_DIR/process.txt"; then
     break
   fi
   /usr/sbin/lsof -p "$pid" 2>/dev/null \
     | grep -E 'libmpv|libav|libplacebo|libass|libsw' \
     > "$RUN_DIR/loaded-$i.txt" || true
+  if [ "$MODE" = gpu ] && [ -n "${POC_SEEK_HELPER:-}" ]; then
+    case "$i" in
+      14) "$POC_SEEK_HELPER" "$pid" forward ;;
+      24) "$POC_SEEK_HELPER" "$pid" backward ;;
+    esac
+  fi
+  if [ "$i" = 8 ] && [ "${POC_PROFILE:-0}" = 1 ]; then
+    /usr/bin/sample "$pid" 8 5 -file "$RUN_DIR/app.sample.txt" \
+      >"$RUN_DIR/sample.log" 2>&1 &
+    profiler=$!
+  fi
   sleep 1
 done
+
+if [ "$profiler" != "0" ]; then
+  wait "$profiler"
+  profiler=0
+fi
 
 echo "run artifacts: $RUN_DIR"
 echo "app log: $RUN_DIR/app.log"

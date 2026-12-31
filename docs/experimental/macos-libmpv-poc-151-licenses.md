@@ -6,6 +6,19 @@ advice. The scratch test artifact was ad-hoc signed and is **not cleared for
 redistribution**. Before any distribution, verify the notices, source offer,
 and relinking/replacement mechanics with the actual signed artifact.
 
+> **#152 note:** the optimization follow-up in
+> [macos-libmpv-optimization-152.md](macos-libmpv-optimization-152.md) builds
+> both a NASM-disabled baseline and a generic x86_64 assembly-enabled variant of the
+> same pinned runtime components with the `.mpv152` scratch identity. The
+> notice/source/replacement obligations above apply equally to both variants.
+> The assembly variant keeps the same pinned sources and LGPL FFmpeg
+> configuration with no GPL/nonfree components; its corresponding build
+> information additionally records the MacPorts NASM 3.02 (`3.02_1`) version,
+> executable SHA-256 and `--x86asmexe=/opt/local/bin/nasm` configuration. NASM
+> is a BSD-licensed VM build-time executable (`minos 15.0`) and is not bundled
+> or distributed. Retain the same notices/fast_float/Vulkan-Headers and
+> corresponding-source materials for whichever variant is ever distributed.
+
 ## Runtime components
 
 | Component | Version / identity | Build configuration (captured) | License | Role in bundle | Redistribution obligations and notes |

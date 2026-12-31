@@ -7,6 +7,13 @@
 > as a release recipe or adopt it as the default stack. Keep IINA 1.3.5 / the
 > existing libmpv stack as the default and fallback.
 
+> **Follow-up (#152):** the clean one-shot replay, MacPorts/NASM toolchain,
+> assembly-enabled build, matched benchmark results and profiling are recorded
+> in [macos-libmpv-optimization-152.md](macos-libmpv-optimization-152.md). The
+> #151 record below is retained as the historical feasibility package; the
+> recommendation remains keep IINA as default and the standalone stack as an
+> opt-in experiment only.
+
 The experiment established that mpv 0.42.0 with FFmpeg 9.1 can be built for
 x86_64 macOS 11.0, bundled as a self-contained `RustTube.app` scratch bundle,
 and launched on the physical Intel Mac (Big Sur 11.7.11) without IINA or

@@ -52,13 +52,14 @@ fetch "https://download.savannah.gnu.org/releases/freetype/freetype-2.14.1.tar.x
 fetch "https://github.com/harfbuzz/harfbuzz/releases/download/12.3.2/harfbuzz-12.3.2.tar.xz" "downloads/harfbuzz-12.3.2.tar.xz"
 fetch "https://github.com/libass/libass/releases/download/0.17.4/libass-0.17.4.tar.xz" "downloads/libass-0.17.4.tar.xz"
 
-wheels_present=1
-for wheel in \
-  "wheels/jinja2-3.1.6-py3-none-any.whl" \
-  "wheels/markupsafe-3.0.3-cp39-cp39-macosx_10_9_x86_64.whl" \
-  "wheels/meson-1.10.2-py3-none-any.whl" \
+wheels=(
+  "wheels/jinja2-3.1.6-py3-none-any.whl"
+  "wheels/markupsafe-3.0.3-cp39-cp39-macosx_10_9_x86_64.whl"
+  "wheels/meson-1.10.2-py3-none-any.whl"
   "wheels/ninja-1.13.0-py3-none-macosx_10_9_universal2.whl"
-do
+)
+wheels_present=1
+for wheel in "${wheels[@]}"; do
   if [ ! -f "$wheel" ]; then
     wheels_present=0
   fi
@@ -127,9 +128,8 @@ ensure_submodule "downloads/vulkan-headers-74d8a6c.tar.gz" \
   "libplacebo-7.387.0/3rdparty/Vulkan-Headers" "include/vulkan/vulkan.h"
 
 echo "unpacking build-tool wheels"
-for wheel in "$WORK"/wheels/*.whl; do
-  [ -f "$wheel" ] || continue
-  unzip -oq "$wheel" -d "$WORK/tools"
+for wheel in "${wheels[@]}"; do
+  unzip -oq "$WORK/$wheel" -d "$WORK/tools"
 done
 if [ ! -d "$WORK/tools/mesonbuild" ]; then
   echo "error: meson was not unpacked into $WORK/tools" >&2

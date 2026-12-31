@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build FFmpeg 9.1 for the experimental macOS libmpv 0.42.0 proof of concept.
 # Run inside the x86_64 macOS build VM after fetch-sources.sh.
-# Uses the validated minimal configuration (including --disable-x86asm).
+# Default: #151 baseline. Pass an absolute NASM path for the assembly variant.
 
 set -euo pipefail
 
@@ -24,6 +24,11 @@ JOBS="${JOBS:-3}"
 
 cd "$WORK/ffmpeg-9.1"
 export MACOSX_DEPLOYMENT_TARGET=11.0
+asm_flag=--disable-x86asm
+if [ -n "${NASM:-}" ]; then
+  "$NASM" -v
+  asm_flag="--x86asmexe=$NASM"
+fi
 
 ./configure \
   --prefix="$WORK/prefix" \
@@ -33,7 +38,7 @@ export MACOSX_DEPLOYMENT_TARGET=11.0
   --enable-videotoolbox \
   --enable-securetransport \
   --enable-zlib \
-  --disable-x86asm \
+  "$asm_flag" \
   --disable-doc \
   --disable-debug \
   --extra-cflags=-Werror=unguarded-availability-new

@@ -11,6 +11,9 @@
 #include "client.h"
 #include "render.h"
 #include "render_gl.h"
+#ifdef POC_TEST_DISPATCH
+#include "dispatch.h"
+#endif
 
 static void *gl_symbol(void *unused, const char *name) {
     return dlsym(RTLD_DEFAULT, name);
@@ -40,6 +43,9 @@ int main(int argc, char **argv) {
         return 2;
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
+#ifdef POC_TEST_DISPATCH
+    set_cpu_dispatch();
+#endif
     int gl = strcmp(argv[2], "gl") == 0;
     int size[] = {atoi(argv[4]), atoi(argv[5])};
     double duration = atof(argv[6]);

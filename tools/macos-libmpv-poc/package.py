@@ -76,6 +76,8 @@ def validate_archive_members(archive):
             raise ValueError("unsafe archive member path: %r" % name)
         if not (name == "RustTube.app" or name.startswith("RustTube.app/")):
             raise ValueError("unexpected archive member outside RustTube.app: %r" % name)
+        if not (member.isfile() or member.isdir()):
+            raise ValueError("unsupported archive member type: %r" % name)
 
 
 def extract_archive(archive_path, out_dir):
@@ -182,7 +184,7 @@ def main(argv):
         input_archive.parent,
         pathlib.Path.home(),
     }
-    if out in protected:
+    if any(out == path or out in path.parents for path in protected):
         sys.stderr.write("error: refusing to use protected output path: %s\n" % out)
         return 1
     if out.exists():
@@ -261,9 +263,9 @@ def main(argv):
 
     try:
         props = plistlib.loads(info.read_bytes())
-        props["CFBundleIdentifier"] = props.get("CFBundleIdentifier", "io.github.rusttube.RustTube") + ".mpv151"
-        props["CFBundleName"] = "RustTube mpv 151"
-        props["CFBundleDisplayName"] = "RustTube mpv 151"
+        props["CFBundleIdentifier"] = props.get("CFBundleIdentifier", "io.github.rusttube.RustTube") + ".mpv152"
+        props["CFBundleName"] = "RustTube mpv 152"
+        props["CFBundleDisplayName"] = "RustTube mpv 152"
         props.pop("CFBundleURLTypes", None)
         info.write_bytes(plistlib.dumps(props))
     except (OSError, plistlib.InvalidFileException) as exc:
@@ -286,12 +288,23 @@ def main(argv):
         if arch != "x86_64":
             sys.stderr.write("error: %s is not x86_64: %s\n" % (path, arch))
             return 1
-        if not any("minos 11.0" in line for line in minimum):
+        if not any(line == "minos 11.0" for line in minimum):
             sys.stderr.write(
                 "error: %s does not report minos 11.0: %s\n" % (path, minimum)
             )
             return 1
-        print(path.name, arch, minimum, path.stat().st_size, *otool_edges(path), sep="\n  ")
+        edges = otool_edges(path)
+        for edge in edges:
+            if edge.startswith(("/usr/lib/", "/System/Library/")):
+                continue
+            name = pathlib.Path(edge).name
+            if edge != "@loader_path/" + name or not (frameworks / name).is_file():
+                sys.stderr.write("error: unresolved bundle edge: %s: %s\n" % (path, edge))
+                return 1
+        if otool_rpaths(path):
+            sys.stderr.write("error: unexpected LC_RPATH in %s\n" % path)
+            return 1
+        print(path.name, arch, minimum, path.stat().st_size, *edges, sep="\n  ")
 
     print("packaged %d dylibs into %s" % (len(seen), frameworks))
     print("scratch bundle: %s" % app)

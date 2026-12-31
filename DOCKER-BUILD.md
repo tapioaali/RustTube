@@ -57,6 +57,9 @@ additional owner approval is required for these routine operations:
   settings.
 - Preserving and reusing the existing Cargo cache (`~/rusttube/target`,
   `~/.cargo`); do not perform unnecessary clean builds or reinstall the toolchain.
+- Use the existing MacPorts installation for ordinary build-time dependencies
+  in the dedicated VM. Avoid unrelated upgrades; do not change the CLT/SDK or
+  runtime dependency profile as a side effect.
 
 ## Destructive or recovery operations requiring owner approval
 
@@ -139,6 +142,71 @@ Install full Xcode 16.4 only if a CLT-only build fails and the owner approves th
 large download. Note that Software Update may offer/install an additional
 Command Line Tools update (16.2 was also installed during the POC after 16.4);
 the verified build and artifact checks succeeded with SDK 15.2 as well.
+
+### MacPorts and NASM for the experimental libmpv/FFmpeg build
+
+The Intel macOS 15 build VM uses **MacPorts 2.12.7** and **NASM 3.02**, port
+revision **3.02_1**, as its permanent build toolchain for FFmpeg's external x86
+assembly (`tapioaali/random#152`). Homebrew's current official installer
+(commit `d76ed6a2cee071ed104b97d56dd728fb42db1aef`, SHA-256
+`1a3e980f037257256f665a6dd3a67091d6f760e62459ea73c1bbd2e454c6530b`)
+rejects this VM with `Homebrew on macOS is only supported on Apple Silicon
+processors!` before installing; use MacPorts for this VM. If rebuilding the VM,
+install Command Line Tools first, then restore MacPorts and NASM in the VM.
+These install commands require VM administrator authorization; they are VM
+recovery/setup steps, not routine per-build operations:
+
+```sh
+curl -fL \
+  https://github.com/macports/macports-base/releases/download/v2.12.7/MacPorts-2.12.7-15-Sequoia.pkg \
+  -o MacPorts-2.12.7-15-Sequoia.pkg
+printf '%s  %s\n' \
+  87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63 \
+  MacPorts-2.12.7-15-Sequoia.pkg | shasum -a 256 -c -
+pkgutil --check-signature MacPorts-2.12.7-15-Sequoia.pkg
+# Expect a trusted, notarized package: Developer ID Installer: Joshua Root (QTA3A3B7F3).
+sudo /usr/sbin/installer -pkg MacPorts-2.12.7-15-Sequoia.pkg -target /
+sudo /opt/local/bin/port install nasm
+export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+port version
+port -q installed nasm
+nasm -v
+```
+
+The official MacPorts 2.12.7 Sequoia package SHA-256 is
+`87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63`;
+`pkgutil --check-signature` reported an Apple-notarized `Developer ID
+Installer: Joshua Root (QTA3A3B7F3)`. Non-interactive SSH need not include
+`/opt/local/bin` in `PATH`. Use an explicit `export PATH="/opt/local/bin:/opt/local/sbin:$PATH"`
+in commands that need it, or use absolute paths (`/opt/local/bin/port`,
+`/opt/local/bin/nasm`). The experimental FFmpeg build passes
+`/opt/local/bin/nasm` explicitly as `--x86asmexe` (or accepts it as the
+optional `NASM` argument to `tools/macos-libmpv-poc/replay.sh`); it is never
+added to the runtime dependency/link search paths.
+
+The verified output was `Version: 2.12.7`, `nasm @3.02_1 (active)`, and
+`NASM version 3.02 compiled on Aug 26 2026`. The binary came from the signed
+MacPorts archive `nasm-3.02_1.darwin_24.x86_64.tbz2` (SHA-256
+`fe961176672345995e9cfa9c41caaca57302dd1cca29b52e2e6e475784577991`).
+For an exact replay, verify the installed executable SHA-256 is
+`327fbc78e8736a915c81d5e4d53b6947f3b120845d90f493eb91fdd8a168e42c`
+(for example `shasum -a 256 /opt/local/bin/nasm`). If the live ports tree has
+moved, use the retained MacPorts [nasm.Portfile](tools/macos-libmpv-poc/macports/nasm.Portfile)
+as `Portfile` in a dedicated local directory and inspect it with
+`/opt/local/bin/port -D <directory> info --version --revision` before using
+`sudo /opt/local/bin/port -D <directory> install`. Verify versions and hashes
+again; a locally rebuilt binary may differ from the signed cached binary.
+
+NASM is a VM-native **build-time executable**. The tested MacPorts NASM binary
+is x86_64 with `minos 15.0` and is never bundled or deployed with RustTube.
+Build application runtime libraries for `MACOSX_DEPLOYMENT_TARGET=11.0` or
+independently verify every runtime binary and dependency for Big Sur 11.0.
+MacPorts libraries and executables built for the VM are not evidence of Big
+Sur compatibility; do not assume any MacPorts runtime binary can be shipped in
+the macOS 11.0 runtime closure. See the experimental
+[#152 libmpv optimization guide](docs/experimental/macos-libmpv-optimization-152.md)
+and [tools/macos-libmpv-poc](tools/macos-libmpv-poc) for the pinned replay,
+assembly verification and validation scripts.
 
 ### 4. Configure passwordless SSH and the stdio proxy
 
