@@ -1,0 +1,76 @@
+--- a/probe-original.c
++++ b/probe.c
+@@ -15,8 +15,13 @@
+ #include "dispatch.h"
+ #endif
+ 
++static void *(*trace_gl)(const char *);
++static void (*trace_begin)(void);
++static void (*trace_end)(int, double, uint64_t, uint64_t, uint64_t);
++
+ static void *gl_symbol(void *unused, const char *name) {
+-    return dlsym(RTLD_DEFAULT, name);
++    void *wrapped = trace_gl ? trace_gl(name) : NULL;
++    return wrapped ? wrapped : dlsym(RTLD_DEFAULT, name);
+ }
+ 
+ static double now(void) {
+@@ -46,6 +51,9 @@
+ #ifdef POC_TEST_DISPATCH
+     set_cpu_dispatch();
+ #endif
++    trace_gl = dlsym(RTLD_DEFAULT, "trace_gl");
++    trace_begin = dlsym(RTLD_DEFAULT, "trace_begin");
++    trace_end = dlsym(RTLD_DEFAULT, "trace_end");
+     int gl = strcmp(argv[2], "gl") == 0;
+     int size[] = {atoi(argv[4]), atoi(argv[5])};
+     double duration = atof(argv[6]);
+@@ -57,6 +65,14 @@
+     };
+     for (size_t i = 0; i < sizeof(options) / sizeof(*options); i++)
+         check(mpv_set_option_string(mpv, options[i][0], options[i][1]), options[i][0]);
++    if (getenv("RT_DUMB"))
++        check(mpv_set_option_string(mpv, "gpu-dumb-mode", "yes"), "gpu-dumb-mode");
++    if (getenv("RT_LEGACY_SCALE")) {
++        const char *names[] = {"scale", "dscale", "cscale", "correct-downscaling",
++                               "linear-downscaling", "sigmoid-upscaling"};
++        for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
++            check(mpv_set_option_string(mpv, names[i], i < 3 ? "bilinear" : "no"), names[i]);
++    }
+     if (!strcmp(argv[7], "no"))
+         check(mpv_set_option_string(mpv, "audio", "no"), "audio");
+     if (getenv("RT136_WINDOW"))
+@@ -121,7 +137,9 @@
+         if (getenv("RT136_WINDOW")) open_window(context, size[0], size[1]);
+ #endif
+     }
++    double context_begin = now();
+     check(mpv_render_context_create(&render, mpv, init), "render init");
++    printf("CONTEXT %.3f ms\n", (now() - context_begin) * 1000);
+     const char *load[] = {"loadfile", argv[1], "replace", NULL};
+     check(mpv_command_async(mpv, 0, load), "loadfile");
+     size_t stride = ((size_t)size[0] * 4 + 63) & ~(size_t)63;
+@@ -176,7 +194,11 @@
+         }
+         if (mpv_render_context_update(render) & MPV_RENDER_UPDATE_FRAME) {
+             double began = now();
++            if (trace_begin) trace_begin();
++            uint64_t cpu = trace_end ? clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) : 0;
++            uint64_t wall = trace_end ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+             check(mpv_render_context_render(render, gl ? gpu : sw), "frame");
++            uint64_t submit = trace_end ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+             if (gl) glFlush();
+ #ifdef __OBJC__
+             if (window) show_frame(fbo, size[0], size[1]);
+@@ -185,6 +207,11 @@
+                 times[n] = began - start;
+                 costs[n] = (now() - began) * 1000;
+             }
++            if (trace_end) {
++                uint64_t elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - submit;
++                cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpu;
++                trace_end(n, began - start, submit - wall, elapsed, cpu);
++            }
+             n++;
+         }
+         const char *props[] = {
