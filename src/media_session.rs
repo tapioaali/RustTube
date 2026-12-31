@@ -152,6 +152,14 @@ fn observe(active: &Entity<Player>, on_change: &OnChange, cx: &mut App) -> Subsc
 /// the same way the player's own buttons and shortcuts do.
 pub(crate) fn apply(command: Command, cx: &mut App) {
     if player(cx).read(cx).video.is_none() {
+        if matches!(command, Command::Play | Command::Toggle) {
+            let pip = crate::ui::pip::handle(cx);
+            if let Some(main) = cx.windows().into_iter().find(|w| Some(*w) != pip) {
+                let _ = main.update(cx, |_, window, cx| {
+                    crate::ui::app::play_active_inert(window, cx);
+                });
+            }
+        }
         return;
     }
     if let Command::Next | Command::Previous | Command::Raise = command {

@@ -10,6 +10,7 @@ use gpui_kit::*;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 struct FrameProgress {
@@ -341,7 +342,19 @@ pub struct Player {
     pub audio_track: Option<String>,
     /// "Stats for nerds" overlay
     pub show_stats: bool,
+    /// Restored near-end playback is held at the clamped end for Replay instead of
+    /// auto-advancing to Up next.
+    restored_replay_at_end: bool,
+    /// Raw restored launch offset awaiting duration resolution/clamping.
+    restored_start: Option<f64>,
+    /// Stable identity for local-ledger checkpoint ownership arbitration.
+    checkpoint_owner: u64,
+    /// Ledger updated_at baseline/reference from this owner's last claim or write;
+    /// older/unchanged positions are ignored by paused-resume reconciliation.
+    checkpoint_baseline: Option<i64>,
 }
+
+static NEXT_CHECKPOINT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 impl EventEmitter<PlayerEvent> for Player {}
 
@@ -594,6 +607,10 @@ impl Player {
             channel_id: None,
             audio_track: None,
             show_stats: false,
+            restored_replay_at_end: false,
+            restored_start: None,
+            checkpoint_owner: NEXT_CHECKPOINT_OWNER.fetch_add(1, AtomicOrdering::Relaxed),
+            checkpoint_baseline: None,
         }
         .with_cx(cx)
     }
@@ -629,6 +646,10 @@ impl Player {
             crate::idle_inhibit::set_playing(cx, Some(false), None);
         }
         self.foreground = active;
+        if active {
+            // Most recently foregrounded engine owns checkpoints for its video.
+            self.claim_checkpoint_owner(true);
+        }
         self.park_generation = self.park_generation.wrapping_add(1);
         if active {
             self.tab_parked = false;
@@ -1031,6 +1052,7 @@ impl Player {
             MpvEvent::PlaybackRestart => {
                 self.frame_progress = None;
                 self.stale_recovery_tried = false;
+                let seek_completed = self.seeking;
                 if !self.loading && !self.buffering && self.error.is_none() && self.streams.is_some() {
                     if let Some((action, started)) = self.playback_timing.take() {
                         eprintln!("[player] {action} to playback restart: {} ms", started.elapsed().as_millis());
@@ -1038,6 +1060,9 @@ impl Player {
                     self.set_playback_ready(true, cx);
                 }
                 self.seeking = false;
+                if seek_completed && self.playback_ready {
+                    self.checkpoint_session_position(true);
+                }
                 cx.notify();
             }
             MpvEvent::EndFile { eof, error } => {
@@ -1205,6 +1230,14 @@ impl Player {
         }
         self.eof = true;
         self.time = position;
+        if self.restored_replay_at_end {
+            // Near-end restoration holds at the clamped end so the user gets Replay
+            // instead of automatically advancing to another video.
+            self.checkpoint_session_position(true);
+            self.sync_idle(cx);
+            cx.notify();
+            return;
+        }
         if looping {
             self.eof = false;
             self.save_progress(true);
@@ -1481,7 +1514,10 @@ impl Player {
                 report.start(t, self.duration);
             }
         }
-        // progress save
+        // progress save (history projection) and wall-clock checkpoint (local ledger)
+        if !self.loading && !self.eof {
+            self.checkpoint_session_position(false);
+        }
         if !self.loading && !self.eof && (t - self.last_progress_save).abs() >= 5.0 {
             self.save_progress(self.paused);
             if let Some(report) = &self.history_report {
@@ -1584,6 +1620,48 @@ impl Player {
                 self.last_progress_save = self.time;
             }
         }
+        self.checkpoint_session_position(force);
+    }
+
+    fn claim_checkpoint_owner(&mut self, foreground: bool) {
+        let Some(video_id) = self.video.as_ref().map(|v| v.id.clone()) else {
+            self.checkpoint_baseline = None;
+            return;
+        };
+        let token = if foreground {
+            crate::session::checkpoint_foreground(&video_id, self.checkpoint_owner)
+        } else {
+            crate::session::checkpoint_claim_if_unowned(&video_id, self.checkpoint_owner)
+        };
+        self.checkpoint_baseline = token.and_then(|_| store::ledger_position(&video_id).map(|position| position.updated_at));
+    }
+
+    fn release_checkpoint_owner(&mut self) {
+        if let Some(video_id) = self.video.as_ref().map(|v| v.id.clone()) {
+            crate::session::checkpoint_release(&video_id, self.checkpoint_owner);
+        }
+        self.checkpoint_baseline = None;
+    }
+
+    /// Samples the shared local playback-position ledger. Only a ready (or ended)
+    /// matching video owned by this engine can write; placeholders, failed loads
+    /// and stale background duplicate engines never overwrite the owner's row.
+    fn checkpoint_session_position(&mut self, force: bool) {
+        if crate::incognito::active() || !store::settings_snapshot().history_enabled {
+            return;
+        }
+        let Some(video_id) = self.video.as_ref().map(|v| v.id.clone()) else { return };
+        if video_id.is_empty() || !self.time.is_finite() || self.time < 0.0 {
+            return;
+        }
+        let trusted = self.playback_ready || self.eof || (force && self.time > 0.0 && self.error.is_none());
+        if !trusted || (self.loading && !self.eof) {
+            return;
+        }
+        let Some(token) = crate::session::checkpoint_token(&video_id, self.checkpoint_owner) else { return };
+        if let Some(updated_at) = store::session_position_queued(&video_id, self.time, self.duration, force, token) {
+            self.checkpoint_baseline = Some(updated_at);
+        }
     }
 
     pub fn finish_playback_history(&mut self) {
@@ -1614,7 +1692,19 @@ impl Player {
         }
     }
 
+    /// Explicit Play from a restored/playlist descriptor. `start` is always passed
+    /// through so the legacy near-start/end resume filter and history fallback are
+    /// never consulted for restored playback. `replay_at_end` holds near-end playback
+    /// for Replay rather than auto-advancing.
+    pub fn play_restored(&mut self, video: VideoItem, start: Option<f64>, replay_at_end: bool, cx: &mut Context<Self>) {
+        self.play(video, start, cx);
+        self.restored_start = start;
+        self.restored_replay_at_end = replay_at_end;
+    }
+
     pub fn play(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
+        self.restored_replay_at_end = false;
+        self.restored_start = None;
         self.rotation = rotation_for_video(self.video.as_ref().map(|current| current.id.as_str()), &video.id, self.rotation);
         self.remember_played(&video);
         self.autoplay_next = None;
@@ -1624,8 +1714,10 @@ impl Player {
         self.set_playback_ready(false, cx);
         self.save_progress(true);
         self.finish_playback_history();
+        self.release_checkpoint_owner();
         let Some(mpv) = self.ensure_mpv(cx) else {
             self.video = Some(video);
+            self.claim_checkpoint_owner(self.foreground);
             self.sync_idle(cx);
             cx.notify();
             return;
@@ -1640,6 +1732,7 @@ impl Player {
         self.frame_progress = None;
         let serial = self.load_serial;
         self.video = Some(video.clone());
+        self.claim_checkpoint_owner(self.foreground);
         self.loading = true;
         // a new video starts playing; pausing it while it loads is kept
         mpv.set_flag("pause", false);
@@ -1758,11 +1851,31 @@ impl Player {
                         // a live stream starts at the live edge, like youtube.com: never
                         // where an earlier visit left it, which is minutes or hours behind
                         let live = p.streams.as_ref().is_some_and(|i| i.is_live);
-                        let resume = if live {
+                        let mut resume = if live {
                             None
                         } else {
                             start.or_else(|| s.resume_playback.then(|| store::resume_position(&id)).flatten())
                         };
+                        if live {
+                            p.restored_start = None;
+                            p.restored_replay_at_end = false;
+                        } else if let Some(raw_start) = p.restored_start.take() {
+                            // The real stream duration has now resolved: clamp restored
+                            // offsets (including stale-long rows without a stored duration)
+                            // and turn near-end results into held Replay.
+                            let resolved_duration = p
+                                .streams
+                                .as_ref()
+                                .map(|i| i.length_secs as f64)
+                                .filter(|d| d.is_finite() && *d > 0.0)
+                                .unwrap_or(p.duration);
+                            if resolved_duration.is_finite() && resolved_duration > 0.0 {
+                                p.duration = resolved_duration;
+                            }
+                            let (clamped, replay) = resolve_restored_start(Some(raw_start), resolved_duration, p.restored_replay_at_end);
+                            resume = clamped;
+                            p.restored_replay_at_end = replay;
+                        }
                         p.caption = if s.captions_enabled {
                             p.streams.as_ref().and_then(|i| pick_caption(i, &s.captions_lang))
                         } else {
@@ -2339,6 +2452,7 @@ impl Player {
     pub fn toggle_pause(&mut self, cx: &mut App) {
         if self.eof {
             self.eof = false;
+            self.restored_replay_at_end = false;
             if let Some(video) = &self.video {
                 self.history_report = crate::api::web::PlaybackReport::new(video.id.clone(), self.load_serial);
             }
@@ -2375,7 +2489,20 @@ impl Player {
         {
             return None;
         }
-        let (position, _) = store::playback_position(&self.video.as_ref()?.id)?;
+        let video_id = &self.video.as_ref()?.id;
+        // Only the checkpoint owner may reconcile; a paused background duplicate
+        // engine must not jump to another engine's ledger offset.
+        crate::session::checkpoint_token(video_id, self.checkpoint_owner)?;
+        // Local ledger only: remote history merges must never move a paused player.
+        let ledger = store::ledger_position(video_id)?;
+        // Ignore the pre-claim baseline / our own pending writes; only a strictly
+        // newer external update after ownership/claim triggers a resume seek.
+        if let Some(baseline) = self.checkpoint_baseline {
+            if ledger.updated_at <= baseline {
+                return None;
+            }
+        }
+        let position = ledger.seconds;
         (position.is_finite() && (position - self.last_progress_save).abs() >= 1.0).then_some(position)
     }
 
@@ -2392,6 +2519,10 @@ impl Player {
         }
         if paused && !self.loading {
             self.save_progress(true);
+        }
+        if !paused {
+            // Preserve an intentional pause transition for restored/evicted tabs.
+            self.checkpoint_session_position(true);
         }
     }
 
@@ -2899,9 +3030,12 @@ impl Player {
         self.playback_timing = None;
         self.keyboard_feedback = None;
         self.preloaded_until = 0.0;
-        self.set_playback_ready(false, cx);
         self.save_progress(true);
+        self.set_playback_ready(false, cx);
+        self.restored_replay_at_end = false;
+        self.restored_start = None;
         self.finish_playback_history();
+        self.release_checkpoint_owner();
         self.load_serial += 1;
         if let Some(m) = &self.mpv {
             let _ = m.command(&["stop"]);
@@ -3747,6 +3881,22 @@ fn clamp_seek(t: f64, duration: f64) -> f64 {
     }
 }
 
+/// Re-evaluates a restored launch offset against the real resolved duration.
+/// Missing/zero duration preserves the originally requested offset/replay flag;
+/// a known short duration clamps stale-long offsets to the end and reports Replay.
+fn resolve_restored_start(raw_start: Option<f64>, resolved_duration: f64, replay_at_end: bool) -> (Option<f64>, bool) {
+    let Some(raw) = raw_start else { return (None, replay_at_end) };
+    if !resolved_duration.is_finite() || resolved_duration <= 0.0 {
+        return (Some(raw), replay_at_end);
+    }
+    let position = crate::session::LocalPosition { seconds: raw, duration: None, updated_at: 0 };
+    match crate::session::restore_action(Some(position), Some(resolved_duration), false) {
+        crate::session::RestoreAction::Start => (Some(0.0), false),
+        crate::session::RestoreAction::Seek(t) => (Some(t), false),
+        crate::session::RestoreAction::ReplayAtEnd(t) => (Some(t), true),
+    }
+}
+
 /// Shortest section A-B repeat accepts: a shorter one would retrigger the seek
 /// constantly and sound like a stutter.
 const AB_MIN_LEN: f64 = 0.5;
@@ -4038,6 +4188,25 @@ mod queue_and_caption_tests {
         assert_eq!(caption_pref("en-orig"), "en");
         assert_eq!(caption_pref("en-nP7-2PuUl7o"), "en");
         assert_eq!(caption_pref("pt-BR"), "pt");
+    }
+}
+
+#[cfg(test)]
+mod restored_start_tests {
+    use super::resolve_restored_start;
+
+    #[test]
+    fn short_resolved_duration_clamps_stale_long_restored_offset_to_replay() {
+        // Ledger row had no duration: the stale 123s offset must not launch past
+        // the end of a 30s video; it clamps to the end for held Replay.
+        assert_eq!(resolve_restored_start(Some(123.0), 30.0, false), (Some(30.0), true));
+        assert_eq!(resolve_restored_start(Some(29.2), 30.0, false), (Some(30.0), true));
+        assert_eq!(resolve_restored_start(Some(12.0), 30.0, false), (Some(12.0), false));
+        // Unknown duration preserves the requested offset/flag until metadata arrives.
+        assert_eq!(resolve_restored_start(Some(123.0), 0.0, false), (Some(123.0), false));
+        assert_eq!(resolve_restored_start(Some(50.0), 0.0, true), (Some(50.0), true));
+        // Near-end restoration with real duration stays held Replay at the real end.
+        assert_eq!(resolve_restored_start(Some(50.0), 60.0, true), (Some(50.0), false));
     }
 }
 

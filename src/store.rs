@@ -652,7 +652,7 @@ fn system_data_dir() -> PathBuf {
     d
 }
 
-const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+pub(crate) const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
      CREATE TABLE IF NOT EXISTS subscriptions (channel_id TEXT PRIMARY KEY, name TEXT NOT NULL, avatar TEXT, added_at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS profiles (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, color INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS profile_channels (profile_id INTEGER NOT NULL, channel_id TEXT NOT NULL, PRIMARY KEY(profile_id, channel_id));
@@ -663,7 +663,9 @@ const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value
      CREATE TABLE IF NOT EXISTS search_history (query TEXT PRIMARY KEY, at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS feed_cache (channel_id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);
      CREATE TABLE IF NOT EXISTS channel_speed (channel_id TEXT PRIMARY KEY, speed REAL NOT NULL);
-     CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);";
+     CREATE TABLE IF NOT EXISTS saved_playlists (playlist_id TEXT PRIMARY KEY, json TEXT NOT NULL, added_at INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS session_snapshot (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL, json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS playback_positions (video_id TEXT PRIMARY KEY, position REAL NOT NULL, duration REAL, updated_at INTEGER NOT NULL);";
 
 /// Opens the database and checks it. A damaged one (its pages no longer agree
 /// with each other, so lookups can return another row's data) is rebuilt from
@@ -790,12 +792,16 @@ fn rebuild_into(old: &Connection, fresh: &std::path::Path) -> Result<()> {
 pub(crate) fn db() -> &'static Mutex<Connection> {
     static DB: OnceLock<Mutex<Connection>> = OnceLock::new();
     DB.get_or_init(|| {
-        let conn = open_checked(&data_dir().join("rusttube.db"));
+        let mut conn = open_checked(&data_dir().join("rusttube.db"));
         // WAL mode is crash-safe with synchronous=NORMAL and avoids an fsync
-        // on every 5-second playback progress save.
+        // on every 5-second playback progress save. Session snapshots and the local
+        // position ledger instead use the dedicated synchronous=FULL writer.
         conn.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {TABLES}"))
         .expect("init db");
         migrate_history_sync(&conn);
+        if let Err(error) = crate::session::migrate_legacy_pinned_tabs(&mut conn) {
+            eprintln!("streamtube: could not migrate pinned tabs: {error}");
+        }
         // built-in playlists
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM playlists WHERE protected=1", [], |r| r.get(0))
@@ -1195,6 +1201,88 @@ pub fn playback_position(video_id: &str) -> Option<(f64, f64)> {
     ).ok()
 }
 
+/// Raw local playback-position ledger entry. Missing means unknown; zero is valid.
+pub fn ledger_position(video_id: &str) -> Option<crate::session::LocalPosition> {
+    if crate::incognito::active() {
+        return None;
+    }
+    crate::session::load_position_from(&db().lock(), video_id)
+}
+
+/// Best available duration metadata for clamping a restored offset. Prefers the
+/// local ledger's recorded duration, then the history projection's duration (only
+/// as a duration hint; its progress position is never used as a ledger offset).
+pub fn restored_duration_hint(video_id: &str) -> Option<f64> {
+    if crate::incognito::active() {
+        return None;
+    }
+    let conn = db().lock();
+    let ledger = crate::session::load_position_from(&conn, video_id)
+        .and_then(|position| position.duration)
+        .filter(|duration| duration.is_finite() && *duration > 0.0);
+    ledger.or_else(|| {
+        conn.query_row("SELECT duration FROM history WHERE video_id=?1", [video_id], |row| row.get::<_, f64>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+    })
+}
+
+/// Queues a checkpoint to the ordered session writer, throttled to at most one
+/// periodic sample per video every 5 wall-clock seconds. Force samples bypass it.
+/// Returns the queued timestamp so the owning player can ignore its own ledger
+/// writes when deciding whether a paused resume saw an external update.
+pub fn session_position_queued(
+    video_id: &str,
+    seconds: f64,
+    duration: f64,
+    force: bool,
+    token: crate::session::CheckpointToken,
+) -> Option<i64> {
+    if crate::incognito::active()
+        || !settings_snapshot().history_enabled
+        || !crate::session::valid_video_id(video_id)
+        || !seconds.is_finite()
+        || seconds < 0.0
+    {
+        return None;
+    }
+    if !crate::session::checkpoint_token_active(video_id, token) {
+        return None;
+    }
+    if !crate::session::checkpoint_allowed(video_id, force) {
+        return None;
+    }
+    let duration = (duration.is_finite() && duration > 0.0).then_some(duration);
+    let now = chrono::Utc::now().timestamp_millis();
+    crate::session::global_writer().submit_owned_position(video_id, seconds, duration, now, token);
+    Some(now)
+}
+
+pub fn session_snapshot_loaded() -> crate::session::LoadedSnapshot {
+    crate::session::load_snapshot_from(&db().lock())
+}
+
+pub fn session_snapshot_submit(snapshot: crate::session::SessionSnapshot) -> bool {
+    if crate::incognito::active() {
+        return false;
+    }
+    crate::session::global_writer().submit_snapshot(snapshot)
+}
+
+pub fn session_snapshot_replace(snapshot: crate::session::SessionSnapshot, timeout: std::time::Duration) -> bool {
+    crate::session::global_writer().replace_snapshot(snapshot, timeout)
+}
+
+pub fn flush_session_writes(timeout: std::time::Duration) -> bool {
+    crate::session::flush_global_writer(timeout)
+}
+
+pub fn clear_session_positions(timeout: std::time::Duration) -> bool {
+    crate::session::clear_global_positions(timeout)
+}
+
 pub fn resume_position(video_id: &str) -> Option<f64> {
     if crate::incognito::active() {
         return None;
@@ -1370,6 +1458,7 @@ pub fn history_clear() {
             [chrono::Utc::now().timestamp_millis()],
         )?;
         tx.execute("DELETE FROM history", [])?;
+        tx.execute("DELETE FROM playback_positions", [])?;
         tx.commit()?;
         history_changed();
         Ok(())
@@ -1377,6 +1466,9 @@ pub fn history_clear() {
     if let Err(error) = result {
         eprintln!("streamtube: could not clear watch history: {error}");
     }
+    // Ordered barrier drops any pending checkpoints so they cannot resurrect positions
+    // after the user explicitly cleared retained history/positions.
+    let _ = clear_session_positions(std::time::Duration::from_secs(2));
 }
 
 #[cfg(test)]
