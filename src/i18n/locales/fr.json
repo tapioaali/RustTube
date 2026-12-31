@@ -171,6 +171,8 @@
   "Default speed": "Vitesse par défaut",
   "Remember speed per channel": "Mémoriser la vitesse pour chaque chaîne",
   "Autoplay next video": "Prochaine vidéo",
+  "Play videos automatically when opened": "Lire les vidéos automatiquement à l'ouverture",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Si désactivé, un nouvel onglet vidéo affiche sa vignette et attend Lecture",
   "Resume where you left off": "Reprendre là où vous vous êtes arrêté",
   "Loop videos by default": "Lire les vidéos en boucle par défaut",
   "Read further ahead": "Read further ahead",
@@ -1037,5 +1039,9 @@
   "Start with Windows": "Start with Windows",
   "Open Stream Tube in the notification area when you sign in to Windows": "Open Stream Tube in the notification area when you sign in to Windows",
   "Auto-translate": "Traduction automatique",
-  "YouTube isn't translating captions right now, so these are the original ones": "YouTube ne traduit pas les sous-titres pour le moment, voici donc les sous-titres d'origine"
+  "YouTube isn't translating captions right now, so these are the original ones": "YouTube ne traduit pas les sous-titres pour le moment, voici donc les sous-titres d'origine",
+  "Press Play to load the video.": "Appuyez sur Lire pour charger la vidéo.",
+  "Restored tab. Press Play to load the video.": "Onglet restauré. Appuyez sur Lire pour charger la vidéo.",
+  "From playlist: {0}": "De la playlist : {0}",
+  "Replay": "Rejouer"
 }

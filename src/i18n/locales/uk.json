@@ -171,6 +171,8 @@
   "Default speed": "Типова швидкість",
   "Remember speed per channel": "Запам’ятовувати швидкість для кожного каналу",
   "Autoplay next video": "Автоматично відтворити наступне відео",
+  "Play videos automatically when opened": "Автоматично відтворювати відео під час відкриття",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Коли вимкнено, нова вкладка відео показує мініатюру й чекає на Відтворити",
   "Resume where you left off": "Продовжувати з місця зупинки",
   "Loop videos by default": "Повторювати відео за замовчуванням",
   "Read further ahead": "Read further ahead",
@@ -1037,5 +1039,9 @@
   "Start with Windows": "Start with Windows",
   "Open Stream Tube in the notification area when you sign in to Windows": "Open Stream Tube in the notification area when you sign in to Windows",
   "Auto-translate": "Автопереклад",
-  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones"
+  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones",
+  "Press Play to load the video.": "Натисніть «Відтворити», щоб завантажити відео.",
+  "Restored tab. Press Play to load the video.": "Вкладку відновлено. Натисніть «Відтворити», щоб завантажити відео.",
+  "From playlist: {0}": "З плейлиста: {0}",
+  "Replay": "Відтворити знову"
 }

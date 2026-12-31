@@ -171,6 +171,8 @@
   "Default speed": "Tốc độ mặc định",
   "Remember speed per channel": "Nhớ tốc độ theo từng kênh",
   "Autoplay next video": "Tự động phát video tiếp theo",
+  "Play videos automatically when opened": "Tự động phát video khi mở",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Khi tắt, tab video mới mở sẽ hiển thị ảnh thu nhỏ và chờ nhấn Phát",
   "Resume where you left off": "Xem tiếp từ chỗ đã dừng",
   "Loop videos by default": "Mặc định lặp lại video",
   "Read further ahead": "Read further ahead",
@@ -1037,5 +1039,9 @@
   "Start with Windows": "Start with Windows",
   "Open Stream Tube in the notification area when you sign in to Windows": "Open Stream Tube in the notification area when you sign in to Windows",
   "Auto-translate": "Tự động dịch",
-  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones"
+  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones",
+  "Press Play to load the video.": "Nhấn Phát để tải video.",
+  "Restored tab. Press Play to load the video.": "Đã khôi phục thẻ. Nhấn Phát để tải video.",
+  "From playlist: {0}": "Từ danh sách phát: {0}",
+  "Replay": "Phát lại"
 }

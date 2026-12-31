@@ -3,7 +3,7 @@
 //! snapshot of the active player, the commands sent back, and following the active
 //! player tab.
 use crate::player::controller::{Player, PlayerHandle, player};
-use gpui_kit::{App, Entity, Subscription};
+use gpui_kit::{App, Global};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
@@ -36,6 +36,58 @@ pub(crate) enum State {
     Playing,
     Paused,
     Stopped,
+}
+
+/// Metadata of the selected inert/pending video tab. It is published as paused
+/// with no duration/seek/next capability without claiming any engine playback.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingMeta {
+    pub key: String,
+    pub id: String,
+    pub title: String,
+    pub channel: String,
+}
+
+impl PendingMeta {
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            channel: self.channel.clone(),
+            duration: 0.0,
+            rate: 0.0,
+            speed: 1.0,
+            state: State::Paused,
+            live: false,
+            can_next: false,
+            can_previous: false,
+        }
+    }
+}
+
+/// Currently selected pending/restored placeholder, if any. A global so the
+/// media-session followers republish when the selected tab changes.
+#[derive(Clone, Default)]
+pub(crate) struct PendingSelection(pub Option<PendingMeta>);
+impl Global for PendingSelection {}
+
+pub(crate) fn set_pending_selection(meta: Option<PendingMeta>, cx: &mut App) {
+    if cx.try_global::<PendingSelection>().is_none_or(|current| current.0 != meta) {
+        cx.set_global(PendingSelection(meta));
+    }
+}
+
+fn pending_selection(cx: &App) -> Option<PendingMeta> {
+    cx.try_global::<PendingSelection>().and_then(|selection| selection.0.clone())
+}
+
+fn current_snapshot(cx: &App) -> (Option<Snapshot>, f64) {
+    if let Some(meta) = pending_selection(cx) {
+        let snapshot = meta.snapshot();
+        return (Some(snapshot), 0.0);
+    }
+    let p = player(cx).read(cx);
+    (Snapshot::of(p), p.time)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,16 +170,32 @@ impl Clock {
     }
 }
 
-/// Calls `on_change` with the active player's snapshot and position whenever
-/// that player changes, following the active tab.
+/// Calls `on_change` with the selected pending placeholder's metadata or the
+/// active player's snapshot and position whenever either changes, following the
+/// active tab.
 pub(crate) fn follow(cx: &mut App, on_change: impl FnMut(Option<Snapshot>, f64, &mut App) + 'static) {
     let on_change: OnChange = Rc::new(RefCell::new(on_change));
+    if cx.try_global::<PendingSelection>().is_none() {
+        cx.set_global(PendingSelection(None));
+    }
+    emit(&on_change, cx);
     let active = player(cx);
-    let mut binding = (active.entity_id(), observe(&active, &on_change, cx));
+    let observer = {
+        let on_change = on_change.clone();
+        cx.observe(&active, move |_, cx| emit(&on_change, cx))
+    };
+    let mut binding = (active.entity_id(), observer);
+    let pending_change = on_change.clone();
+    cx.observe_global::<PendingSelection>(move |cx| emit(&pending_change, cx)).detach();
     cx.observe_global::<PlayerHandle>(move |cx| {
         let active = player(cx);
         if binding.0 != active.entity_id() {
-            binding = (active.entity_id(), observe(&active, &on_change, cx));
+            let observer_change = on_change.clone();
+            binding = (
+                active.entity_id(),
+                cx.observe(&active, move |_, cx| emit(&observer_change, cx)),
+            );
+            emit(&on_change, cx);
         }
     })
     .detach();
@@ -135,22 +203,41 @@ pub(crate) fn follow(cx: &mut App, on_change: impl FnMut(Option<Snapshot>, f64, 
 
 type OnChange = Rc<RefCell<dyn FnMut(Option<Snapshot>, f64, &mut App)>>;
 
-fn observe(active: &Entity<Player>, on_change: &OnChange, cx: &mut App) -> Subscription {
-    let call = {
-        let on_change = on_change.clone();
-        move |entity: &Entity<Player>, cx: &mut App| {
-            let p = entity.read(cx);
-            let (snapshot, time) = (Snapshot::of(p), p.time);
-            (on_change.borrow_mut())(snapshot, time, cx);
-        }
-    };
-    call(active, cx);
-    cx.observe(active, move |entity, cx| call(&entity, cx))
+fn emit(on_change: &OnChange, cx: &mut App) {
+    let (snapshot, time) = current_snapshot(cx);
+    (on_change.borrow_mut())(snapshot, time, cx);
 }
 
 /// Carries out a command from the system's media controls on the active player,
 /// the same way the player's own buttons and shortcuts do.
 pub(crate) fn apply(command: Command, cx: &mut App) {
+    // A selected pending/restored placeholder owns media Play/Play-Pause even
+    // when an unrelated engine still has a video loaded (independent tabs or a
+    // shared mini player). It has no seek/next/pause capability to advertise.
+    if let Some(meta) = pending_selection(cx) {
+        let pip = crate::ui::pip::handle(cx);
+        let main = cx.windows().into_iter().find(|w| Some(*w) != pip);
+        match command {
+            Command::Play | Command::Toggle => {
+                let key = meta.key.clone();
+                if let Some(main) = main {
+                    let _ = main.update(cx, |_, window, cx| {
+                        crate::ui::app::play_restored_tab(key, window, cx);
+                    });
+                }
+            }
+            Command::Raise => {
+                if let Some(main) = main {
+                    let _ = main.update(cx, |_, window, _| {
+                        crate::ui::app::restore_window(window);
+                        window.activate_window();
+                    });
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     if player(cx).read(cx).video.is_none() {
         if matches!(command, Command::Play | Command::Toggle) {
             let pip = crate::ui::pip::handle(cx);
@@ -190,4 +277,29 @@ pub(crate) fn apply(command: Command, cx: &mut App) {
         }
         cx.notify();
     });
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::{PendingMeta, Snapshot, State};
+
+    #[::core::prelude::v1::test]
+    fn pending_metadata_advertises_paused_unseekable_without_playback() {
+        let meta = PendingMeta {
+            key: "pending-1".into(),
+            id: "dQw4w9WgXcQ".into(),
+            title: "Saved title".into(),
+            channel: "PL123".into(),
+        };
+        let snapshot: Snapshot = meta.snapshot();
+        assert_eq!(snapshot.id, "dQw4w9WgXcQ");
+        assert_eq!(snapshot.title, "Saved title");
+        assert_eq!(snapshot.channel, "PL123");
+        assert_eq!(snapshot.state, State::Paused);
+        assert_eq!(snapshot.rate, 0.0, "the clock does not move");
+        assert_eq!(snapshot.duration, 0.0);
+        assert!(!snapshot.can_seek(), "pending tabs have no seek capability");
+        assert!(!snapshot.can_next);
+        assert!(!snapshot.can_previous);
+    }
 }

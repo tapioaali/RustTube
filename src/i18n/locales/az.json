@@ -171,6 +171,8 @@
   "Default speed": "Ön qurğulu sürət",
   "Remember speed per channel": "Hər kanal üçün sürəti yadda saxla",
   "Autoplay next video": "Sonrakı videonu avtomatik oynat",
+  "Play videos automatically when opened": "Videoları açılanda avtomatik oynat",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Deaktiv olduqda, yeni açılan video vərəqi miniatürünü göstərir və Oynat gözləyir",
   "Resume where you left off": "Qaldığınız yerdən davam et",
   "Loop videos by default": "Videoları standart olaraq təkrarla",
   "Read further ahead": "Read further ahead",
@@ -1037,5 +1039,9 @@
   "Start with Windows": "Start with Windows",
   "Open Stream Tube in the notification area when you sign in to Windows": "Open Stream Tube in the notification area when you sign in to Windows",
   "Auto-translate": "Avtomatik tərcümə",
-  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones"
+  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones",
+  "Press Play to load the video.": "Videonu yükləmək üçün Oxudun düyməsinə basın.",
+  "Restored tab. Press Play to load the video.": "Vərəq bərpa olundu. Videonu yükləmək üçün Oxudun düyməsinə basın.",
+  "From playlist: {0}": "Pleylistdən: {0}",
+  "Replay": "Yenidən oxut"
 }

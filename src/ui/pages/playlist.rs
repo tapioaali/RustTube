@@ -3,7 +3,7 @@ use crate::i18n::{t, tf};
 use crate::api::types::*;
 use crate::player::controller::player;
 use crate::store;
-use crate::ui::app::{Route, confirm, navigate, prompt_text};
+use crate::ui::app::{Route, confirm, navigate, navigate_playing, prompt_text};
 use crate::ui::cards::*;
 use crate::ui::widgets::*;
 use crate::ui::*;
@@ -364,7 +364,9 @@ impl PlaylistPage {
             p.set_playlist_queue(q, idx, continuation, authed, shuffle, cx);
         });
         let list = if shuffle { None } else { Some(self.playlist_param()) };
-        navigate(Route::Watch { id: first, playlist: list, start: None }, window, cx);
+        // Play all / Shuffle / choosing a playlist row is an explicit playback
+        // command, so it starts even when ordinary opens wait for Play.
+        navigate_playing(Route::Watch { id: first, playlist: list, start: None }, window, cx);
     }
 }
 

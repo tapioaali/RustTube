@@ -171,6 +171,8 @@
   "Default speed": "Әдетті жылдамдығы",
   "Remember speed per channel": "Әр арнаның жылдамдығын есте сақтау",
   "Autoplay next video": "Келесі бейнені автоматты түрде ойнату",
+  "Play videos automatically when opened": "Бейнелерді ашқанда автоматты түрде ойнату",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Өшірулі болса, жаңа бейне қойындысы кіші суретті көрсетіп, Ойнатуды күтеді",
   "Resume where you left off": "Тоқтаған жерден жалғастыру",
   "Loop videos by default": "Бейнелерді әдепкіде қайталау",
   "Read further ahead": "Read further ahead",
@@ -1037,5 +1039,9 @@
   "Start with Windows": "Start with Windows",
   "Open Stream Tube in the notification area when you sign in to Windows": "Open Stream Tube in the notification area when you sign in to Windows",
   "Auto-translate": "Автоматты аударма",
-  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones"
+  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones",
+  "Press Play to load the video.": "Бейнені жүктеу үшін Ойнату түймесін басыңыз.",
+  "Restored tab. Press Play to load the video.": "Қойынды қалпына келтірілді. Бейнені жүктеу үшін Ойнату түймесін басыңыз.",
+  "From playlist: {0}": "Ойнату тізімінен: {0}",
+  "Replay": "Қайта ойнату"
 }

@@ -171,6 +171,8 @@
   "Default speed": "Domyślna prędkość",
   "Remember speed per channel": "Pamiętaj prędkość dla każdego kanału",
   "Autoplay next video": "Automatycznie odtwarzaj następny film",
+  "Play videos automatically when opened": "Automatycznie odtwarzaj filmy po otwarciu",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Gdy wyłączone, nowa karta wideo pokazuje miniaturę i czeka na Odtwórz",
   "Resume where you left off": "Wznawiaj od miejsca przerwania",
   "Loop videos by default": "Domyślnie zapętlaj filmy",
   "Read further ahead": "Read further ahead",
@@ -1037,5 +1039,9 @@
   "Start with Windows": "Start with Windows",
   "Open Stream Tube in the notification area when you sign in to Windows": "Open Stream Tube in the notification area when you sign in to Windows",
   "Auto-translate": "Tłumacz automatycznie",
-  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones"
+  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones",
+  "Press Play to load the video.": "Naciśnij Odtwórz, aby wczytać film.",
+  "Restored tab. Press Play to load the video.": "Przywrócono kartę. Naciśnij Odtwórz, aby wczytać film.",
+  "From playlist: {0}": "Z playlisty: {0}",
+  "Replay": "Odtwórz ponownie"
 }

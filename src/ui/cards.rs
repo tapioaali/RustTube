@@ -557,7 +557,9 @@ pub(crate) fn middle_click_tab(route: Route) -> impl Fn(&ClickEvent, &mut Window
 fn prefetch_hover(id: &str) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     let id = id.to_string();
     move |hovered, _, cx| {
-        if *hovered {
+        // With play-on-open off, an ordinary click waits for Play: don't resolve
+        // streams speculatively just because the pointer crossed a card.
+        if *hovered && crate::store::settings_snapshot().play_videos_automatically_when_opened {
             crate::api::streams::prefetch_on_hover(&id);
         }
         crate::player::preview::hover(&id, *hovered, cx);

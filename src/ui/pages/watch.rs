@@ -182,6 +182,17 @@ impl WatchPage {
     }
 
     pub fn new(id: String, playlist_id: Option<String>, start: Option<f64>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_pause(id, playlist_id, start, false, window, cx)
+    }
+
+    pub(crate) fn new_with_pause(
+        id: String,
+        playlist_id: Option<String>,
+        start: Option<f64>,
+        initially_paused: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let pl = player(cx);
         let sub = cx.subscribe(&pl, |this: &mut Self, _, ev: &PlayerEvent, cx| {
             match ev {
@@ -223,7 +234,13 @@ impl WatchPage {
                 } else {
                     p.reset_queue();
                 }
-                p.play(stub, start, cx);
+                if initially_paused {
+                    // Passed into the first loadfile: a paused return must not
+                    // start then pause or unpause the outgoing file.
+                    p.play_paused(stub, start, cx);
+                } else {
+                    p.play(stub, start, cx);
+                }
             });
         } else if let Some(t) = start {
             pl.update(cx, |p, _| p.seek_to(t));
@@ -578,6 +595,11 @@ impl WatchPage {
         cx.spawn(async move |this, cx| {
             let info = blocking(move || innertube::watch_page(&id, pid.as_deref())).await;
             let _ = this.update(cx, |this, cx| {
+                // The page may have been left for another video, a background tab,
+                // a pending placeholder or closed while details were loading.
+                if !crate::ui::app::is_current_page(cx.entity_id(), cx) {
+                    return;
+                }
                 match info {
                     Ok(w) => {
                         let s = store::settings_snapshot();
@@ -620,7 +642,11 @@ impl WatchPage {
                             }
                         });
                         let next = autoplay_candidate(&w.related, &s);
-                        if let Some(n) = next.as_ref().filter(|_| s.autoplay_next && pl == player(cx)) {
+                        if let Some(n) = next.as_ref().filter(|_| {
+                            s.autoplay_next
+                                && pl == player(cx)
+                                && pl.read(cx).video.as_ref().is_some_and(|v| v.id == w.id)
+                        }) {
                             // warm up the autoplay candidate so the next video starts instantly
                             let id = n.id.clone();
                             std::thread::spawn(move || {
@@ -659,6 +685,9 @@ impl WatchPage {
     }
 
     fn on_ended(&mut self, cx: &mut Context<Self>) {
+        if !crate::ui::app::is_current_page(cx.entity_id(), cx) {
+            return;
+        }
         let playing = self.player.read(cx);
         if self.player != player(cx) || playing.video.as_ref().is_none_or(|video| video.id != self.id) {
             return;
@@ -677,7 +706,7 @@ impl WatchPage {
                 let _ = w.update(cx, |_, window, cx| crate::ui::app::exit_fullscreen(window, cx));
             }
         }
-        if !s.autoplay_next {
+        if crate::ui::app::ended_continuation_intent(s.autoplay_next, next.is_some()).is_none() {
             return;
         }
         if let Some(v) = next {
@@ -685,16 +714,24 @@ impl WatchPage {
             let id = v.id.clone();
             let playback = self.player.clone();
             let finished = self.id.clone();
+            let page_id = cx.entity_id();
             cx.spawn(async move |_, cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
                 let _ = cx.update(|cx| {
                     let p = playback.read(cx);
-                    let still_ended = player(cx) == playback && p.eof && p.video.as_ref().is_some_and(|video| video.id == finished);
+                    let still_ended = player(cx) == playback
+                        && p.eof
+                        && p.video.as_ref().is_some_and(|video| video.id == finished)
+                        && crate::ui::app::is_current_page(page_id, cx)
+                        && crate::ui::app::showing_watch_page(&finished, cx);
                     if still_ended {
                         // not `active_window`: that is None while the app is minimized, in the
-                        // tray or behind another window, and autoplay must still go on (#316)
+                        // tray or behind another window, and autoplay must still go on (#316).
+                        // Continuation is explicit so play-on-open never intercepts it.
                         if let Some(w) = crate::ui::pip::main_window(cx) {
-                            let _ = w.update(cx, |_, window, cx| navigate(Route::Watch { id, playlist: None, start: None }, window, cx));
+                            let _ = w.update(cx, |_, window, cx| {
+                                crate::ui::app::navigate_playing(Route::Watch { id, playlist: None, start: None }, window, cx);
+                            });
                         }
                     }
                 });
@@ -2213,19 +2250,30 @@ impl WatchPage {
     }
 }
 
-/// Lightweight inert placeholder for a restored/playlist video tab. It never
-/// constructs a WatchPage, player, or media fetch until the explicit Play action.
+/// Lightweight inert placeholder for a restored/playlist video tab or an
+/// ordinary video open waiting for explicit Play. It never constructs a
+/// WatchPage, player, stream fetch, or media load before Play.
 pub struct RestoredWatchPage {
     key: String,
     video_id: String,
     title: String,
     playlist_title: Option<String>,
     replay: bool,
+    restored: bool,
+    focus: FocusHandle,
 }
 
 impl RestoredWatchPage {
-    pub fn new(key: String, video_id: String, title: String, playlist_title: Option<String>, replay: bool) -> Self {
-        Self { key, video_id, title, playlist_title, replay }
+    pub fn new(
+        key: String,
+        video_id: String,
+        title: String,
+        playlist_title: Option<String>,
+        replay: bool,
+        restored: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self { key, video_id, title, playlist_title, replay, restored, focus: cx.focus_handle() }
     }
 }
 
@@ -2234,7 +2282,6 @@ impl Render for RestoredWatchPage {
         let p = pal(cx);
         let title = if self.title.trim().is_empty() { translate("Video").to_string() } else { self.title.clone() };
         let label = if self.replay { translate("Replay") } else { translate("Play") };
-        let key = self.key.clone();
         let thumb = crate::api::innertube::default_thumb(&self.video_id);
         let ui = *cx.global::<UiState>();
         let width = ui.viewport.width.min(px(1120.)).max(px(360.));
@@ -2273,6 +2320,10 @@ impl Render for RestoredWatchPage {
                                         .child(
                                             div()
                                                 .id(SharedString::from(format!("restored-play-{}", self.key)))
+                                                .aria_label(label.to_string())
+                                                .tab_index(0)
+                                                .track_focus(&self.focus)
+                                                .focus(move |s| s.bg(hsla(0., 0., 0., 0.86)))
                                                 .flex()
                                                 .items_center()
                                                 .gap_2()
@@ -2289,9 +2340,17 @@ impl Render for RestoredWatchPage {
                                                 .hover(|s| s.bg(hsla(0., 0., 0., 0.86)))
                                                 .child(icon("play").size_5().text_color(white()))
                                                 .child(label.to_string())
-                                                .on_click(move |_, window, cx| {
-                                                    crate::ui::app::play_restored_tab(key.clone(), window, cx);
-                                                }),
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    window.focus(&this.focus, cx);
+                                                    crate::ui::app::play_restored_tab(this.key.clone(), window, cx);
+                                                }))
+                                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                                    let k = ev.keystroke.key.as_str();
+                                                    if matches!(k, "enter" | "space" | "k") {
+                                                        cx.stop_propagation();
+                                                        crate::ui::app::play_restored_tab(this.key.clone(), window, cx);
+                                                    }
+                                                })),
                                         ),
                                 ),
                         )
@@ -2307,7 +2366,11 @@ impl Render for RestoredWatchPage {
                                 .text_sm()
                                 .text_color(p.text2)
                                 .child(icon("info").size_4().text_color(p.text2))
-                                .child(translate("Restored tab. Press Play to load the video.")),
+                                .child(translate(if self.restored {
+                                    "Restored tab. Press Play to load the video."
+                                } else {
+                                    "Press Play to load the video."
+                                })),
                         )
                         .child(div().text_xs().text_color(p.text3).child(self.video_id.clone())),
                 ),

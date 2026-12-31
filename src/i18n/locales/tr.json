@@ -171,6 +171,8 @@
   "Default speed": "Varsayılan oynatma hızı",
   "Remember speed per channel": "Kanal başına hızı hatırla",
   "Autoplay next video": "Sonraki videoyu otomatik oynat",
+  "Play videos automatically when opened": "Videoları açıldığında otomatik oynat",
+  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Kapalıyken yeni açılan bir video sekmesi küçük resmini gösterir ve Oynat'ı bekler",
   "Resume where you left off": "Kaldığım yerden devam et",
   "Loop videos by default": "Videoları varsayılan olarak döngüye al",
   "Read further ahead": "Daha ileriyi oku",
@@ -1037,5 +1039,9 @@
   "Start with Windows": "Windows açılışında başlat",
   "Open Stream Tube in the notification area when you sign in to Windows": "Windows'ta oturum açtığında Stream Tube'u bildirim alanında aç",
   "Auto-translate": "Otomatik çeviri",
-  "YouTube isn't translating captions right now, so these are the original ones": "YouTube şu anda altyazıları çevirmiyor, bu yüzden özgün altyazılar gösteriliyor"
+  "YouTube isn't translating captions right now, so these are the original ones": "YouTube şu anda altyazıları çevirmiyor, bu yüzden özgün altyazılar gösteriliyor",
+  "Press Play to load the video.": "Videoyu yüklemek için Oynat'a basın.",
+  "Restored tab. Press Play to load the video.": "Sekme geri getirildi. Videoyu yüklemek için Oynat'a basın.",
+  "From playlist: {0}": "Oynatma listesinden: {0}",
+  "Replay": "Yeniden oynat"
 }
