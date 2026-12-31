@@ -1039,5 +1039,9 @@
   "Start with Windows": "Start with Windows",
   "Open Stream Tube in the notification area when you sign in to Windows": "Open Stream Tube in the notification area when you sign in to Windows",
   "Auto-translate": "Автоперевод",
-  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones"
+  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones",
+  "Press Play to load the video.": "Нажмите «Смотреть», чтобы загрузить видео.",
+  "Restored tab. Press Play to load the video.": "Вкладка восстановлена. Нажмите «Смотреть», чтобы загрузить видео.",
+  "From playlist: {0}": "Из плейлиста: {0}",
+  "Replay": "Смотреть снова"
 }

@@ -274,6 +274,32 @@ mod tests {
     }
 
     #[test]
+    fn pending_placeholder_labels_exist_in_every_translated_catalog() {
+        let required = [
+            "Press Play to load the video.",
+            "Restored tab. Press Play to load the video.",
+            "From playlist: {0}",
+            "Replay",
+        ];
+        for &(language, _) in AppLanguage::OPTIONS {
+            let Some(catalog) = language.catalog() else {
+                continue;
+            };
+            let messages = catalog.messages();
+            for source in required {
+                let translated = messages
+                    .get(source)
+                    .unwrap_or_else(|| panic!("{}: missing {source}", language.code()));
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{}: empty translation for {source}",
+                    language.code()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn formatting_can_reorder_arguments_without_interpreting_inserted_text() {
         assert_eq!(
             format_template("{1} / {0}", &[&"title {1}", &42]),

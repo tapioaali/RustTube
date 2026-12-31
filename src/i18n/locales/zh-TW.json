@@ -1039,5 +1039,9 @@
   "Start with Windows": "Start with Windows",
   "Open Stream Tube in the notification area when you sign in to Windows": "Open Stream Tube in the notification area when you sign in to Windows",
   "Auto-translate": "自動翻譯",
-  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones"
+  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones",
+  "Press Play to load the video.": "按「播放」載入影片。",
+  "Restored tab. Press Play to load the video.": "已還原分頁。按「播放」載入影片。",
+  "From playlist: {0}": "來自播放清單：{0}",
+  "Replay": "重播"
 }

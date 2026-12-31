@@ -1039,5 +1039,9 @@
   "Start with Windows": "Start with Windows",
   "Open Stream Tube in the notification area when you sign in to Windows": "Open Stream Tube in the notification area when you sign in to Windows",
   "Auto-translate": "Автоматты аударма",
-  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones"
+  "YouTube isn't translating captions right now, so these are the original ones": "YouTube isn't translating captions right now, so these are the original ones",
+  "Press Play to load the video.": "Бейнені жүктеу үшін Ойнату түймесін басыңыз.",
+  "Restored tab. Press Play to load the video.": "Қойынды қалпына келтірілді. Бейнені жүктеу үшін Ойнату түймесін басыңыз.",
+  "From playlist: {0}": "Ойнату тізімінен: {0}",
+  "Replay": "Қайта ойнату"
 }

@@ -364,6 +364,36 @@ mod session_tab_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn startup_deep_link_inert_validates_id_and_filters_playlist() {
+        let valid = watch("dQw4w9WgXcQ", Some("PL123"), Some(37.5));
+        for (session_pending, play_automatically) in [(true, true), (true, false), (false, false)] {
+            let (route, inert) = watch_start_inert(&valid, session_pending, play_automatically)
+                .expect("valid deep link stays inert while pending or play-on-open is off");
+            assert_eq!(route, valid);
+            assert_eq!(inert.kind, InertKind::PendingOpen);
+            assert_eq!(inert.key, "pending-start-link");
+            assert_eq!(inert.route(), valid);
+            assert_eq!(inert.start, Some(37.5));
+            assert!(validated_inert_play(&inert, "pending-start-link", &route).is_some());
+        }
+        // Auto-play without a pending prompt and non-watch routes are not inert.
+        assert!(watch_start_inert(&valid, false, true).is_none());
+        assert!(watch_start_inert(&Route::Home, true, false).is_none());
+        // Invalid video ids never become inert placeholders.
+        assert!(watch_start_inert(&watch("bad id!", Some("PL123"), None), true, false).is_none());
+        assert!(watch_start_inert(&watch("", None, None), false, false).is_none());
+        // Malformed playlist ids are dropped from both route and placeholder, so
+        // the guarded Play action still matches the preserved timestamp.
+        let (route, inert) = watch_start_inert(&watch("dQw4w9WgXcQ", Some("bad list!"), Some(12.0)), true, true)
+            .expect("valid video id with malformed playlist remains an inert deep link");
+        let expected = watch("dQw4w9WgXcQ", None, Some(12.0));
+        assert_eq!(route, expected);
+        assert_eq!(inert.route(), expected);
+        assert_eq!(inert.playlist, None);
+        assert!(validated_inert_play(&inert, "pending-start-link", &route).is_some());
+    }
+
+    #[::core::prelude::v1::test]
     fn pending_tabs_with_duplicate_ids_stay_distinct_and_stale_plays_are_rejected() {
         let mut counter = 1;
         let first_key = next_pending_key(&mut counter);
@@ -1246,6 +1276,25 @@ fn watch_open_inert(
         return None;
     }
     InertTab::pending(route, key())
+}
+
+/// Validates and sanitizes a startup watch deep link before creating its inert
+/// pending placeholder. Invalid video ids are rejected and malformed playlist
+/// ids are dropped from both the route and its descriptor, matching the #150
+/// session-pending startup guards.
+fn watch_start_inert(
+    start: &Route,
+    session_pending: bool,
+    play_automatically: bool,
+) -> Option<(Route, InertTab)> {
+    let Route::Watch { id, playlist, start: timestamp } = start else { return None };
+    if !(session_pending || !play_automatically) || !crate::session::valid_video_id(id) {
+        return None;
+    }
+    let playlist = playlist.clone().filter(|p| crate::session::valid_playlist_id(p));
+    let route = Route::Watch { id: id.clone(), playlist, start: *timestamp };
+    let inert = InertTab::pending(&route, "pending-start-link".into())?;
+    Some((route, inert))
 }
 
 fn next_pending_key(counter: &mut u64) -> String {
@@ -2449,11 +2498,9 @@ impl AppView {
         // no WatchPage/player/media fetch before the user decides. With
         // play-on-open off, an ordinary startup link is pending until Play while
         // preserving its timestamp in memory.
-        let start_inert = match &start {
-            Route::Watch { .. } if session_pending.is_some() || !play_automatically => {
-                InertTab::pending(&start, "pending-start-link".into())
-            }
-            _ => None,
+        let (start, start_inert) = match watch_start_inert(&start, session_pending.is_some(), play_automatically) {
+            Some((route, inert)) => (route, Some(inert)),
+            None => (start, None),
         };
         crate::perf::mark("app shell");
         let page = match &start_inert {

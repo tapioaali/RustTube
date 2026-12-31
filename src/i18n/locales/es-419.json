@@ -1039,5 +1039,9 @@
   "Start with Windows": "Start with Windows",
   "Open Stream Tube in the notification area when you sign in to Windows": "Open Stream Tube in the notification area when you sign in to Windows",
   "Auto-translate": "Traducir automáticamente",
-  "YouTube isn't translating captions right now, so these are the original ones": "YouTube no está traduciendo los subtítulos en este momento; se muestran los originales"
+  "YouTube isn't translating captions right now, so these are the original ones": "YouTube no está traduciendo los subtítulos en este momento; se muestran los originales",
+  "Press Play to load the video.": "Presiona Reproducir para cargar el video.",
+  "Restored tab. Press Play to load the video.": "Pestaña restaurada. Presiona Reproducir para cargar el video.",
+  "From playlist: {0}": "De la lista: {0}",
+  "Replay": "Volver a reproducir"
 }
