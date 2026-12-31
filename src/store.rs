@@ -1209,23 +1209,55 @@ pub fn ledger_position(video_id: &str) -> Option<crate::session::LocalPosition> 
     crate::session::load_position_from(&db().lock(), video_id)
 }
 
+/// Best available duration metadata for clamping a restored offset. Prefers the
+/// local ledger's recorded duration, then the history projection's duration (only
+/// as a duration hint; its progress position is never used as a ledger offset).
+pub fn restored_duration_hint(video_id: &str) -> Option<f64> {
+    if crate::incognito::active() {
+        return None;
+    }
+    let conn = db().lock();
+    let ledger = crate::session::load_position_from(&conn, video_id)
+        .and_then(|position| position.duration)
+        .filter(|duration| duration.is_finite() && *duration > 0.0);
+    ledger.or_else(|| {
+        conn.query_row("SELECT duration FROM history WHERE video_id=?1", [video_id], |row| row.get::<_, f64>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+    })
+}
+
 /// Queues a checkpoint to the ordered session writer, throttled to at most one
 /// periodic sample per video every 5 wall-clock seconds. Force samples bypass it.
-pub fn session_position_queued(video_id: &str, seconds: f64, duration: f64, force: bool) {
+/// Returns the queued timestamp so the owning player can ignore its own ledger
+/// writes when deciding whether a paused resume saw an external update.
+pub fn session_position_queued(
+    video_id: &str,
+    seconds: f64,
+    duration: f64,
+    force: bool,
+    token: crate::session::CheckpointToken,
+) -> Option<i64> {
     if crate::incognito::active()
         || !settings_snapshot().history_enabled
         || !crate::session::valid_video_id(video_id)
         || !seconds.is_finite()
         || seconds < 0.0
     {
-        return;
+        return None;
+    }
+    if !crate::session::checkpoint_token_active(video_id, token) {
+        return None;
     }
     if !crate::session::checkpoint_allowed(video_id, force) {
-        return;
+        return None;
     }
     let duration = (duration.is_finite() && duration > 0.0).then_some(duration);
     let now = chrono::Utc::now().timestamp_millis();
-    crate::session::global_writer().submit_position(video_id, seconds, duration, now);
+    crate::session::global_writer().submit_owned_position(video_id, seconds, duration, now, token);
+    Some(now)
 }
 
 pub fn session_snapshot_loaded() -> crate::session::LoadedSnapshot {

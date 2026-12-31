@@ -23,10 +23,23 @@ acknowledged barriers, and a generation floor prevents stale queued snapshots
 from resurrecting discarded state. Corrupt and future-version snapshots are not
 offered and are not overwritten by an older reader.
 
+Local-ledger checkpoints (and clearing the ledger with watch history) are gated
+by the existing `history_enabled` setting and Incognito, matching the history
+projection: with history disabled or Incognito active no checkpoints are
+written, and restored descriptors fall back to starting at the beginning.
+Duplicate engines for one video ID arbitrate checkpoint ownership in memory: the
+most recently foregrounded or explicitly played engine owns writes, a stale
+background token is rejected both when queued and when the writer commits, and
+paused-resume reconciliation only accepts a newer external ledger update for the
+current owner. Restored offsets without duration metadata also use the history
+row's duration only as a clamp hint and are re-clamped when the real stream
+duration resolves.
+
 At startup a valid nonempty snapshot shows **Restore previous session** and
-**Start fresh**. Escape/close/background click is **Decide later**: the prompt
-is suppressed for that run, the snapshot stays pending, and a visible Restore
-banner remains. Restore recreates inert placeholder descriptors (including the
+**Start fresh**. The prompt and Restore banner are suppressed in Incognito,
+where restore/start-fresh are no-ops. Escape/close/background click is
+**Decide later**: the prompt is suppressed for that run, the snapshot stays
+pending, and a visible Restore banner remains. Restore recreates inert placeholder descriptors (including the
 selected tab by stable key), appends tabs opened while undecided, and never
 creates a `WatchPage`, player engine or media fetch until explicit Play. Start
 fresh atomically replaces the snapshot while retaining permanent pins. The UI

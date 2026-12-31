@@ -440,6 +440,100 @@ pub fn restore_action(position: Option<LocalPosition>, duration_hint: Option<f64
     RestoreAction::Seek(clamped)
 }
 
+/// Identifies one foreground/control ownership claim for a video's checkpoints.
+/// A later claim (another tab/engine foregrounded for the same video) invalidates
+/// older tokens so stale background samples cannot overwrite the ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointToken {
+    owner: u64,
+    epoch: u64,
+}
+
+/// Checkpoint ownership per video. The most recently foregrounded or explicitly
+/// controlled engine owns writes; another engine may only claim a video that
+/// currently has no owner (for example a background player with a unique video).
+#[derive(Default)]
+pub struct CheckpointOwners {
+    current: HashMap<String, CheckpointToken>,
+    next_epoch: u64,
+}
+
+impl CheckpointOwners {
+    pub fn foreground(&mut self, video_id: &str, owner: u64) -> Option<CheckpointToken> {
+        if !valid_video_id(video_id) {
+            return None;
+        }
+        self.next_epoch = self.next_epoch.wrapping_add(1).max(1);
+        let token = CheckpointToken { owner, epoch: self.next_epoch };
+        self.current.insert(video_id.to_string(), token);
+        Some(token)
+    }
+
+    pub fn claim_if_unowned(&mut self, video_id: &str, owner: u64) -> Option<CheckpointToken> {
+        if !valid_video_id(video_id) {
+            return None;
+        }
+        if let Some(token) = self.current.get(video_id).copied() {
+            return (token.owner == owner).then_some(token);
+        }
+        self.foreground(video_id, owner)
+    }
+
+    pub fn release(&mut self, video_id: &str, owner: u64) {
+        if self.current.get(video_id).is_some_and(|token| token.owner == owner) {
+            self.current.remove(video_id);
+        }
+    }
+
+    pub fn token(&self, video_id: &str, owner: u64) -> Option<CheckpointToken> {
+        self.current.get(video_id).copied().filter(|token| token.owner == owner)
+    }
+
+    pub fn is_active(&self, video_id: &str, token: CheckpointToken) -> bool {
+        self.current.get(video_id) == Some(&token)
+    }
+
+    /// True only when another engine has taken ownership of the video. A released
+    /// (stopped/closed/quit) owner leaves no entry, so its final queued checkpoint
+    /// may still commit unless a newer owner supersedes it first.
+    pub fn is_superseded(&self, video_id: &str, token: CheckpointToken) -> bool {
+        self.current.get(video_id).is_some_and(|current| *current != token)
+    }
+}
+
+static CHECKPOINT_OWNERS: OnceLock<Mutex<CheckpointOwners>> = OnceLock::new();
+
+fn checkpoint_owners() -> std::sync::MutexGuard<'static, CheckpointOwners> {
+    CHECKPOINT_OWNERS
+        .get_or_init(|| Mutex::new(CheckpointOwners::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn checkpoint_foreground(video_id: &str, owner: u64) -> Option<CheckpointToken> {
+    checkpoint_owners().foreground(video_id, owner)
+}
+
+pub fn checkpoint_claim_if_unowned(video_id: &str, owner: u64) -> Option<CheckpointToken> {
+    checkpoint_owners().claim_if_unowned(video_id, owner)
+}
+
+pub fn checkpoint_release(video_id: &str, owner: u64) {
+    checkpoint_owners().release(video_id, owner);
+}
+
+pub fn checkpoint_token(video_id: &str, owner: u64) -> Option<CheckpointToken> {
+    checkpoint_owners().token(video_id, owner)
+}
+
+pub fn checkpoint_token_active(video_id: &str, token: CheckpointToken) -> bool {
+    checkpoint_owners().is_active(video_id, token)
+}
+
+pub fn checkpoint_token_superseded(video_id: &str, token: CheckpointToken) -> bool {
+    checkpoint_owners().is_superseded(video_id, token)
+}
+
 /// Wall-clock throttle for periodic playback checkpoints. Force samples (pause,
 /// seek completion, end, close, eviction, quit) bypass the interval.
 #[derive(Default)]
@@ -696,6 +790,7 @@ struct PendingPosition {
     seconds: f64,
     duration: Option<f64>,
     updated_at: i64,
+    token: Option<CheckpointToken>,
 }
 
 #[derive(Default)]
@@ -845,6 +940,14 @@ fn commit_positions(conn: &mut Connection, positions: &BTreeMap<String, PendingP
         if !valid_video_id(video_id) || !pos.seconds.is_finite() || pos.seconds < 0.0 {
             continue;
         }
+        if let Some(token) = pos.token {
+            if checkpoint_token_superseded(video_id, token) {
+                // Ownership moved to another engine while this checkpoint was queued;
+                // never let a stale background sample overwrite the new owner's ledger.
+                // A released/stopped owner's final sample is still allowed to commit.
+                continue;
+            }
+        }
         let duration = pos.duration.filter(|d| d.is_finite() && *d > 0.0);
         tx.execute(
             "INSERT INTO playback_positions(video_id, position, duration, updated_at) VALUES (?1, ?2, ?3, ?4)
@@ -866,7 +969,7 @@ fn commit_positions(conn: &mut Connection, positions: &BTreeMap<String, PendingP
 
 enum WriterMsg {
     Snapshot(SessionSnapshot),
-    Position { video_id: String, seconds: f64, duration: Option<f64>, updated_at: i64 },
+    Position { video_id: String, seconds: f64, duration: Option<f64>, updated_at: i64, token: Option<CheckpointToken> },
     ClearPositions(mpsc::Sender<bool>),
     Replace { snapshot: SessionSnapshot, reply: mpsc::Sender<bool> },
     Flush(mpsc::Sender<bool>),
@@ -920,14 +1023,14 @@ fn writer_loop(path: PathBuf, config: WriterConfig, rx: mpsc::Receiver<WriterMsg
                         state.snapshot = Some(snapshot);
                     }
                 }
-                WriterMsg::Position { video_id, seconds, duration, updated_at } => {
+                WriterMsg::Position { video_id, seconds, duration, updated_at, token } => {
                     if !valid_video_id(&video_id) || !seconds.is_finite() || seconds < 0.0 {
                         continue;
                     }
                     if state.positions_first.is_none() {
                         state.positions_first = Some(Instant::now());
                     }
-                    state.positions.insert(video_id, PendingPosition { seconds, duration, updated_at });
+                    state.positions.insert(video_id, PendingPosition { seconds, duration, updated_at, token });
                 }
                 WriterMsg::ClearPositions(reply) => {
                     state.positions.clear();
@@ -975,9 +1078,9 @@ fn writer_loop(path: PathBuf, config: WriterConfig, rx: mpsc::Receiver<WriterMsg
                     state.snapshot_first.get_or_insert_with(Instant::now);
                 }
             }
-            WriterMsg::Position { video_id, seconds, duration, updated_at } => {
+            WriterMsg::Position { video_id, seconds, duration, updated_at, token } => {
                 if valid_video_id(&video_id) && seconds.is_finite() && seconds >= 0.0 {
-                    state.positions.insert(video_id, PendingPosition { seconds, duration, updated_at });
+                    state.positions.insert(video_id, PendingPosition { seconds, duration, updated_at, token });
                     state.positions_first.get_or_insert_with(Instant::now);
                 }
             }
@@ -1035,6 +1138,28 @@ impl SessionWriter {
     }
 
     pub fn submit_position(&self, video_id: &str, seconds: f64, duration: Option<f64>, updated_at: i64) -> bool {
+        self.submit_position_with_token(video_id, seconds, duration, updated_at, None)
+    }
+
+    pub fn submit_owned_position(
+        &self,
+        video_id: &str,
+        seconds: f64,
+        duration: Option<f64>,
+        updated_at: i64,
+        token: CheckpointToken,
+    ) -> bool {
+        self.submit_position_with_token(video_id, seconds, duration, updated_at, Some(token))
+    }
+
+    fn submit_position_with_token(
+        &self,
+        video_id: &str,
+        seconds: f64,
+        duration: Option<f64>,
+        updated_at: i64,
+        token: Option<CheckpointToken>,
+    ) -> bool {
         if self
             .tx
             .send(WriterMsg::Position {
@@ -1042,12 +1167,13 @@ impl SessionWriter {
                 seconds,
                 duration,
                 updated_at,
+                token,
             })
             .is_ok()
         {
             return true;
         }
-        self.fallback_position(video_id, seconds, duration, updated_at)
+        self.fallback_position(video_id, seconds, duration, updated_at, token)
     }
 
     fn fallback_snapshot(&self, snapshot: &SessionSnapshot) -> bool {
@@ -1055,7 +1181,19 @@ impl SessionWriter {
         write_snapshot_to(&mut conn, snapshot).is_ok()
     }
 
-    fn fallback_position(&self, video_id: &str, seconds: f64, duration: Option<f64>, updated_at: i64) -> bool {
+    fn fallback_position(
+        &self,
+        video_id: &str,
+        seconds: f64,
+        duration: Option<f64>,
+        updated_at: i64,
+        token: Option<CheckpointToken>,
+    ) -> bool {
+        if let Some(token) = token {
+            if checkpoint_token_superseded(video_id, token) {
+                return true;
+            }
+        }
         let Ok(mut conn) = open_writer_connection(&self.path) else { return false };
         write_position_to(&mut conn, video_id, seconds, duration, updated_at).unwrap_or(false)
     }
@@ -1291,6 +1429,84 @@ mod tests {
         assert!(!throttle.allow("v", t0 + Duration::from_secs(4), false, Duration::from_secs(5)));
         assert!(throttle.allow("v", t0 + Duration::from_secs(5), false, Duration::from_secs(5)));
         assert!(throttle.allow("v", t0 + Duration::from_millis(5100), true, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn duplicate_engine_checkpoint_ownership_follows_latest_foreground() {
+        let mut owners = CheckpointOwners::default();
+        let first = owners.foreground("videoA", 1).unwrap();
+        assert!(owners.is_active("videoA", first));
+        assert_eq!(owners.token("videoA", 1), Some(first));
+        assert_eq!(owners.token("videoA", 2), None);
+
+        // A background/unowned engine cannot steal an already-owned video.
+        assert_eq!(owners.claim_if_unowned("videoA", 2), None);
+        assert!(owners.is_active("videoA", first));
+
+        // Foregrounding the duplicate engine transfers ownership and invalidates
+        // the old token so stale background checkpoints are rejected.
+        let second = owners.foreground("videoA", 2).unwrap();
+        assert!(owners.is_active("videoA", second));
+        assert!(!owners.is_active("videoA", first));
+        assert_eq!(owners.token("videoA", 1), None);
+        assert_eq!(owners.token("videoA", 2), Some(second));
+
+        // An unowned video can be claimed by a background engine, but release of a
+        // non-owner never clears the current owner.
+        let other = owners.claim_if_unowned("videoB", 3).unwrap();
+        assert!(owners.is_active("videoB", other));
+        owners.release("videoB", 2);
+        assert!(owners.is_active("videoB", other));
+        owners.release("videoB", 3);
+        assert!(!owners.is_active("videoB", other));
+        assert!(!owners.is_superseded("videoB", other));
+        assert_eq!(owners.claim_if_unowned("videoB", 2).map(|t| t.owner), Some(2));
+    }
+
+    #[test]
+    fn writer_drops_stale_owned_checkpoint_after_ownership_transfer() {
+        let dir = std::env::temp_dir().join(format!("rt-session-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rusttube.db");
+        let video = format!("owned{}", std::process::id());
+        let config = WriterConfig {
+            min_commit: Duration::from_millis(250),
+            max_latency: Duration::from_millis(800),
+            retry_delay: Duration::from_millis(20),
+        };
+        let writer = SessionWriter::start(path.clone(), config);
+        let token_a = checkpoint_foreground(&video, 101).unwrap();
+        assert!(writer.submit_owned_position(&video, 100.0, Some(600.0), 1, token_a));
+        // Another duplicated engine foregrounds the same video before A's queued
+        // sample commits; A's token is now stale and must not overwrite the ledger.
+        let token_b = checkpoint_foreground(&video, 202).unwrap();
+        assert!(!checkpoint_token_active(&video, token_a));
+        assert!(checkpoint_token_active(&video, token_b));
+        assert!(writer.flush(Duration::from_secs(2)));
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(load_position_from(&conn, &video), None);
+        drop(conn);
+
+        assert!(writer.submit_owned_position(&video, 20.0, Some(30.0), 2, token_b));
+        assert!(writer.flush(Duration::from_secs(2)));
+        let conn = Connection::open(&path).unwrap();
+        let saved = load_position_from(&conn, &video).unwrap();
+        assert_eq!(saved.seconds, 20.0);
+        assert_eq!(saved.duration, Some(30.0));
+        drop(conn);
+
+        // A stopped/closed/quit owner releases after queuing its final forced
+        // checkpoint; that sample must still commit unless another owner supersedes it.
+        checkpoint_release(&video, 202);
+        let token_final = checkpoint_foreground(&video, 303).unwrap();
+        assert!(writer.submit_owned_position(&video, 30.0, Some(30.0), 3, token_final));
+        checkpoint_release(&video, 303);
+        assert!(writer.flush(Duration::from_secs(2)));
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(load_position_from(&conn, &video).unwrap().seconds, 30.0);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

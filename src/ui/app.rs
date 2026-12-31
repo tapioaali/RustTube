@@ -251,6 +251,56 @@ mod session_tab_tests {
         assert_eq!(pin.video_id, "abc");
         assert_eq!(pin.playlist.as_deref(), Some("PL"));
     }
+
+    #[::core::prelude::v1::test]
+    fn restored_playback_owns_active_tab_player_in_independent_mode_and_keeps_shared_player() {
+        let descriptor = crate::session::SessionTab {
+            key: "restored-play".into(),
+            video_id: "dQw4w9WgXcQ".into(),
+            playlist: None,
+            playlist_title: None,
+            title: Some("Restored".into()),
+            pinned: false,
+        };
+        let restored_tab = Tab::restored(1, &descriptor);
+        assert!(restored_tab.player.is_none());
+
+        // Independent mode: Play must activate/allocate the restored tab's own
+        // player instead of reusing the outgoing tab's still-active engine.
+        let outgoing_player = 7u64;
+        let shared_player = 11u64;
+        let mut active_slot: Option<u64> = None;
+        let played_player = match restored_playback_player(true) {
+            RestoredPlaybackPlayer::ActiveTab => *active_slot.get_or_insert(42u64),
+            RestoredPlaybackPlayer::Shared => shared_player,
+        };
+        assert_eq!(played_player, 42);
+        assert_eq!(active_slot, Some(42));
+        assert_ne!(played_player, outgoing_player);
+        assert_eq!(restored_playback_player(true), RestoredPlaybackPlayer::ActiveTab);
+
+        // Shared mode preserves the single global player; the tab keeps no own player.
+        let mut shared_slot = None;
+        let played_shared = match restored_playback_player(false) {
+            RestoredPlaybackPlayer::ActiveTab => {
+                let allocated = 99u64;
+                shared_slot = Some(allocated);
+                allocated
+            }
+            RestoredPlaybackPlayer::Shared => shared_player,
+        };
+        assert_eq!(played_shared, shared_player);
+        assert_eq!(shared_slot, None);
+        assert_eq!(restored_playback_player(false), RestoredPlaybackPlayer::Shared);
+    }
+
+    #[::core::prelude::v1::test]
+    fn restore_dialog_is_suppressed_in_incognito() {
+        assert!(restore_dialog_visible(true, false));
+        assert!(!restore_dialog_visible(true, true));
+        assert!(!restore_dialog_visible(false, false));
+        assert!(!restore_dialog_visible(false, true));
+    }
 }
 
 #[cfg(test)]
@@ -939,7 +989,11 @@ pub(crate) struct InertTab {
 
 impl InertTab {
     fn from_session(tab: &crate::session::SessionTab) -> Self {
-        let action = crate::session::restore_action(store::ledger_position(&tab.video_id), None, false);
+        let action = crate::session::restore_action(
+            store::ledger_position(&tab.video_id),
+            store::restored_duration_hint(&tab.video_id),
+            false,
+        );
         Self {
             key: tab.key.clone(),
             video_id: tab.video_id.clone(),
@@ -957,6 +1011,22 @@ impl InertTab {
     fn display_title(&self) -> String {
         self.title.clone().or_else(|| known_title(&self.video_id)).unwrap_or_else(|| t("Video").into())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoredPlaybackPlayer {
+    Shared,
+    ActiveTab,
+}
+
+/// Shared playback keeps using the one global player; independent playback must
+/// activate the active tab's own player before an explicit Play launch.
+fn restored_playback_player(independent_tab_playback: bool) -> RestoredPlaybackPlayer {
+    if independent_tab_playback { RestoredPlaybackPlayer::ActiveTab } else { RestoredPlaybackPlayer::Shared }
+}
+
+fn restore_dialog_visible(has_pending: bool, incognito: bool) -> bool {
+    has_pending && !incognito
 }
 
 #[derive(Clone)]
@@ -2075,7 +2145,8 @@ impl AppView {
         }
         tabs.push(first);
         next_tab_id += 1;
-        let dialog = session_pending.as_ref().map(|_| Dialog::RestoreSession);
+        let dialog = restore_dialog_visible(session_pending.is_some(), crate::incognito::active())
+            .then_some(Dialog::RestoreSession);
         Self {
             tabs,
             active_tab,
@@ -2479,7 +2550,14 @@ impl AppView {
         if inert.key != key {
             return;
         }
-        let action = crate::session::restore_action(store::ledger_position(&inert.video_id), None, false);
+        // In independent mode an inert tab has no player/engine yet. Activate the
+        // active tab's own player before play_restored so the restored video cannot
+        // be routed into the outgoing tab's still-active shared/previous engine.
+        if restored_playback_player(self.independent_tab_playback) == RestoredPlaybackPlayer::ActiveTab {
+            self.activate_tab_player(self.active_tab, cx);
+        }
+        let duration_hint = store::restored_duration_hint(&inert.video_id);
+        let action = crate::session::restore_action(store::ledger_position(&inert.video_id), duration_hint, false);
         let (start, replay_at_end) = match action {
             crate::session::RestoreAction::Start => (Some(0.0), false),
             crate::session::RestoreAction::Seek(t) => (Some(t), false),
@@ -2489,6 +2567,7 @@ impl AppView {
             id: inert.video_id.clone(),
             title: inert.display_title(),
             thumbnail: innertube::default_thumb(&inert.video_id),
+            duration_secs: duration_hint.map(|d| d.ceil() as u64),
             ..Default::default()
         };
         let pl = player(cx);
@@ -5419,6 +5498,11 @@ impl AppView {
     }
 
     fn render_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if matches!(self.dialog, Some(Dialog::RestoreSession))
+            && !restore_dialog_visible(self.session_pending.is_some(), crate::incognito::active())
+        {
+            return None;
+        }
         let p = pal(cx);
         let d = self.dialog.as_ref()?;
         let wide = matches!(d, Dialog::SignIn | Dialog::WebSignIn);
