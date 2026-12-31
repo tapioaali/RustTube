@@ -1043,5 +1043,13 @@
   "Press Play to load the video.": "Naciśnij Odtwórz, aby wczytać film.",
   "Restored tab. Press Play to load the video.": "Przywrócono kartę. Naciśnij Odtwórz, aby wczytać film.",
   "From playlist: {0}": "Z playlisty: {0}",
-  "Replay": "Odtwórz ponownie"
+  "Replay": "Odtwórz ponownie",
+  "Notifications": "Powiadomienia",
+  "Notifications are hidden while Incognito is on.": "Powiadomienia są ukryte, gdy tryb Incognito jest włączony.",
+  "Browser sign-in required": "Wymagane logowanie przez przeglądarkę",
+  "Connect your browser sign-in to see YouTube notifications.": "Połącz logowanie przez przeglądarkę, aby zobaczyć powiadomienia YouTube.",
+  "Browser sign-in expired": "Logowanie przez przeglądarkę wygasło",
+  "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube nie akceptuje już tej sesji przeglądarki. Połącz ją ponownie, aby zobaczyć powiadomienia.",
+  "No notifications": "Brak powiadomień",
+  "You're all caught up.": "Wszystko nadrobione."
 }

@@ -1043,5 +1043,13 @@
   "Press Play to load the video.": "Нажмите «Смотреть», чтобы загрузить видео.",
   "Restored tab. Press Play to load the video.": "Вкладка восстановлена. Нажмите «Смотреть», чтобы загрузить видео.",
   "From playlist: {0}": "Из плейлиста: {0}",
-  "Replay": "Смотреть снова"
+  "Replay": "Смотреть снова",
+  "Notifications": "Уведомления",
+  "Notifications are hidden while Incognito is on.": "Уведомления скрыты, пока включён режим инкогнито.",
+  "Browser sign-in required": "Требуется вход через браузер",
+  "Connect your browser sign-in to see YouTube notifications.": "Подключите вход через браузер, чтобы видеть уведомления YouTube.",
+  "Browser sign-in expired": "Вход через браузер истёк",
+  "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube больше не принимает этот сеанс браузера. Подключите его снова, чтобы видеть уведомления.",
+  "No notifications": "Нет уведомлений",
+  "You're all caught up.": "Вы всё просмотрели."
 }

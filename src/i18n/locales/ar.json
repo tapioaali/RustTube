@@ -1043,5 +1043,13 @@
   "Press Play to load the video.": "اضغط على «تشغيل» لتحميل الفيديو.",
   "Restored tab. Press Play to load the video.": "تمت استعادة علامة التبويب. اضغط على «تشغيل» لتحميل الفيديو.",
   "From playlist: {0}": "من قائمة التشغيل: {0}",
-  "Replay": "إعادة التشغيل"
+  "Replay": "إعادة التشغيل",
+  "Notifications": "الإشعارات",
+  "Notifications are hidden while Incognito is on.": "الإشعارات مخفية أثناء تشغيل وضع التخفي.",
+  "Browser sign-in required": "تسجيل الدخول عبر المتصفح مطلوب",
+  "Connect your browser sign-in to see YouTube notifications.": "اربط تسجيل الدخول عبر المتصفح لعرض إشعارات YouTube.",
+  "Browser sign-in expired": "انتهت صلاحية تسجيل الدخول عبر المتصفح",
+  "YouTube no longer accepts this browser session. Connect it again to see notifications.": "لم يعد YouTube يقبل جلسة المتصفح هذه. اربطها مرة أخرى لعرض الإشعارات.",
+  "No notifications": "لا توجد إشعارات",
+  "You're all caught up.": "لقد اطّلعت على كل شيء."
 }

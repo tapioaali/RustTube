@@ -19,6 +19,7 @@ pub enum Route {
     Subscriptions,
     Channels,
     History,
+    Notifications,
     Library,
     LocalPlaylist(i64),
     Playlist(String),
@@ -38,6 +39,7 @@ impl Route {
             Route::Subscriptions => t("Subscriptions").into(),
             Route::Channels => t("Channels").into(),
             Route::History => t("History").into(),
+            Route::Notifications => t("Notifications").into(),
             Route::Library => t("Playlists").into(),
             Route::LocalPlaylist(_) | Route::Playlist(_) => t("Playlist").into(),
             Route::Search(q) => q.clone(),
@@ -1016,6 +1018,7 @@ pub fn import_web_cookies(cx: &mut App) {
                 Ok(name) => {
                     toast(cx, tf!("Connected as {0}. What you watch now shows in your YouTube history.", name));
                     super::history::refresh_current(cx, false);
+                    super::notifications::sync_badge(cx, false);
                 }
                 Err(e) => toast(cx, crate::ui::friendly_error(&format!("{e:#}"))),
             }
@@ -1028,6 +1031,7 @@ pub fn import_web_cookies(cx: &mut App) {
 pub fn disconnect_web(cx: &mut App) {
     crate::api::web::disconnect();
     super::history::refresh_current(cx, false);
+    super::notifications::sync_badge(cx, false);
     toast(cx, t("Browser sign-in disconnected"));
     cx.refresh_windows();
 }
@@ -1144,6 +1148,7 @@ fn switch_account(index: usize, cx: &mut App) {
 /// subscription list follow the newly active account.
 fn after_account_change(cx: &mut App) {
     super::history::refresh_current(cx, false);
+    super::notifications::sync_badge(cx, false);
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| {
             a.reload_page = true;
@@ -2393,6 +2398,7 @@ impl AppView {
         subs.push(cx.observe_global::<crate::downloads::Downloads>(|_, cx| cx.notify()));
         subs.push(cx.observe_global::<crate::updater::Updates>(|_, cx| cx.notify()));
         subs.push(cx.observe_global::<crate::ui::pip::PipWindow>(|_, cx| cx.notify()));
+        subs.push(cx.observe_global::<crate::ui::notifications::NotificationBadge>(|_, cx| cx.notify()));
         subs.push(cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
             // persist placement at most twice a second while the user drags/resizes
             if this.last_bounds_save.elapsed() > std::time::Duration::from_millis(500) {
@@ -2508,6 +2514,7 @@ impl AppView {
             None => build_page(&start, window, cx),
         };
         super::history::refresh_current(cx, false);
+        crate::ui::notifications::sync_badge(cx, false);
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(super::history::REFRESH_INTERVAL).await;
             if this.update(cx, |_, cx| super::history::refresh_current(cx, false)).is_err() {
@@ -3255,6 +3262,7 @@ impl AppView {
                         }
                         toast(cx, tf!("Connected as {0}. What you watch now shows in your YouTube history.", name));
                         super::history::refresh_current(cx, false);
+                        super::notifications::sync_badge(cx, false);
                         cx.refresh_windows();
                     }
                     Err(e) => {
@@ -3474,6 +3482,7 @@ impl AppView {
             p.update(cx, |pl, cx| pl.stop(cx));
         }
         crate::incognito::set(on);
+        crate::ui::notifications::sync_badge(cx, false);
         self.history.clear();
         self.forward.clear();
         self.yt_playlists = None;
@@ -4043,6 +4052,7 @@ impl AppView {
             Route::Shorts(_) => "zap",
             Route::Subscriptions | Route::Channels => "tv",
             Route::History => "history",
+            Route::Notifications => "bell",
             Route::Library | Route::LocalPlaylist(_) | Route::Playlist(_) => "list-video",
             Route::Search(_) => "search",
             Route::Channel(_) => "circle-user",
@@ -5520,9 +5530,10 @@ impl AppView {
         let p = pal(cx);
         let route = self.route.clone();
         let s = store::settings_snapshot();
+        let badge = crate::ui::notifications::badge_label(cx);
         if !full {
             // compact rail
-            let rail = |id: &'static str, ic: &'static str, label: &'static str, r: Route, active: bool, cx: &mut Context<Self>| {
+            let rail = |id: &'static str, ic: &'static str, label: &'static str, r: Route, active: bool, badge: Option<String>, cx: &mut Context<Self>| {
                 Self::bind_sidebar_nav(
                     div()
                         .id(id)
@@ -5537,7 +5548,34 @@ impl AppView {
                         .cursor_pointer()
                         .when(active, |d| d.bg(p.chip))
                         .hover(move |s| s.bg(p.hover))
-                        .child(icon(ic).size_5().text_color(if active { p.accent } else { p.text }))
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(ic).size_5().text_color(if active { p.accent } else { p.text }))
+                                .when_some(badge, |d, label| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(-5.))
+                                            .right(px(-10.))
+                                            .min_w(px(16.))
+                                            .h(px(16.))
+                                            .px_1()
+                                            .rounded_full()
+                                            .bg(p.accent)
+                                            .text_color(white())
+                                            .text_size(px(9.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(label),
+                                    )
+                                }),
+                        )
                         .child(div().w_full().truncate().text_center().text_size(px(10.)).text_color(p.text).child(t(label))),
                     r,
                     None,
@@ -5552,11 +5590,12 @@ impl AppView {
                 .w(px(COLLAPSED_SIDEBAR_WIDTH))
                 .px_1()
                 .pt_1()
-                .child(rail("r-home", "house", "Home", Route::Home, route == Route::Home, cx))
-                .when(!s.hide_shorts, |d| d.child(rail("r-shorts", "zap", "Shorts", Route::Shorts(None), matches!(route, Route::Shorts(_)), cx)))
-                .child(rail("r-subs", "tv", "Subscriptions", Route::Subscriptions, route == Route::Subscriptions, cx))
-                .child(rail("r-you", "circle-user", "You", Route::Library, route == Route::Library, cx))
-                .child(rail("r-dl", "download", "Downloads", Route::Downloads, route == Route::Downloads, cx))
+                .child(rail("r-home", "house", "Home", Route::Home, route == Route::Home, None, cx))
+                .when(!s.hide_shorts, |d| d.child(rail("r-shorts", "zap", "Shorts", Route::Shorts(None), matches!(route, Route::Shorts(_)), None, cx)))
+                .child(rail("r-subs", "tv", "Subscriptions", Route::Subscriptions, route == Route::Subscriptions, None, cx))
+                .child(rail("r-notifications", "bell", "Notifications", Route::Notifications, route == Route::Notifications, badge.clone(), cx))
+                .child(rail("r-you", "circle-user", "You", Route::Library, route == Route::Library, None, cx))
+                .child(rail("r-dl", "download", "Downloads", Route::Downloads, route == Route::Downloads, None, cx))
                 .into_any_element();
         }
         // one row: icon (or avatar) + label, YouTube-like density
@@ -5613,6 +5652,31 @@ impl AppView {
             .child(entry("s-home", "house", "Home", Route::Home, route == Route::Home, cx))
             .when(!s.hide_shorts, |d| d.child(entry("s-shorts", "zap", "Shorts", Route::Shorts(None), matches!(route, Route::Shorts(_)), cx)))
             .child(entry("s-subs", "tv", "Subscriptions", Route::Subscriptions, route == Route::Subscriptions, cx))
+            .child(Self::bind_sidebar_nav(
+                row(
+                    "s-notifications".into(),
+                    ic("bell", route == Route::Notifications),
+                    t("Notifications").to_string(),
+                    route == Route::Notifications,
+                )
+                .when_some(badge.clone(), |d, label| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(p.accent)
+                            .text_color(white())
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(label),
+                    )
+                }),
+                Route::Notifications,
+                None,
+                cx,
+            ))
             .child(sep())
             .child(Self::bind_sidebar_nav(
                 heading("You").id("s-you").cursor_pointer().rounded_lg().h(rems(2.375)).hover(move |s| s.bg(p.hover)).child(icon("chevron-right").size_4().text_color(p.text)),
@@ -6535,6 +6599,7 @@ impl AppView {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::add(&crate::perf::APP_RENDERS, 1);
+        crate::ui::notifications::sync_badge(cx, false);
         CONTROL_RECTS.with(|r| r.borrow_mut().0.clear());
         // once per expiry: the browser session stopped counting towards the YouTube history (#519)
         {
@@ -6948,6 +7013,7 @@ fn build_page(route: &Route, window: &mut Window, cx: &mut App) -> AnyView {
         Route::Subscriptions => cx.new(|cx| subscriptions::FeedPage::new(window, cx)).into(),
         Route::Channels => cx.new(|cx| subscriptions::ChannelsPage::new(window, cx)).into(),
         Route::History => cx.new(|cx| library::HistoryPage::new(window, cx)).into(),
+        Route::Notifications => cx.new(|cx| notifications::NotificationsPage::new(window, cx)).into(),
         Route::Library => cx.new(|cx| library::LibraryPage::new(window, cx)).into(),
         Route::LocalPlaylist(id) => cx.new(|cx| playlist::PlaylistPage::local(*id, window, cx)).into(),
         Route::Playlist(id) => cx.new(|cx| playlist::PlaylistPage::remote(id.clone(), window, cx)).into(),

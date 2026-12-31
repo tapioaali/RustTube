@@ -1043,5 +1043,13 @@
   "Press Play to load the video.": "Videoyu yüklemek için Oynat'a basın.",
   "Restored tab. Press Play to load the video.": "Sekme geri getirildi. Videoyu yüklemek için Oynat'a basın.",
   "From playlist: {0}": "Oynatma listesinden: {0}",
-  "Replay": "Yeniden oynat"
+  "Replay": "Yeniden oynat",
+  "Notifications": "Bildirimler",
+  "Notifications are hidden while Incognito is on.": "Gizli mod açıkken bildirimler gizlenir.",
+  "Browser sign-in required": "Tarayıcı oturumu gerekli",
+  "Connect your browser sign-in to see YouTube notifications.": "YouTube bildirimlerini görmek için tarayıcı oturumunuzu bağlayın.",
+  "Browser sign-in expired": "Tarayıcı oturumunun süresi doldu",
+  "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube artık bu tarayıcı oturumunu kabul etmiyor. Bildirimleri görmek için yeniden bağlayın.",
+  "No notifications": "Bildirim yok",
+  "You're all caught up.": "Her şeyi gördünüz."
 }

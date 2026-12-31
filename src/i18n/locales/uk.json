@@ -1043,5 +1043,13 @@
   "Press Play to load the video.": "Натисніть «Відтворити», щоб завантажити відео.",
   "Restored tab. Press Play to load the video.": "Вкладку відновлено. Натисніть «Відтворити», щоб завантажити відео.",
   "From playlist: {0}": "З плейлиста: {0}",
-  "Replay": "Відтворити знову"
+  "Replay": "Відтворити знову",
+  "Notifications": "Сповіщення",
+  "Notifications are hidden while Incognito is on.": "Сповіщення приховані, поки увімкнено режим інкогніто.",
+  "Browser sign-in required": "Потрібен вхід через браузер",
+  "Connect your browser sign-in to see YouTube notifications.": "Підключіть вхід через браузер, щоб бачити сповіщення YouTube.",
+  "Browser sign-in expired": "Термін входу через браузер минув",
+  "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube більше не приймає цей сеанс браузера. Підключіть його знову, щоб бачити сповіщення.",
+  "No notifications": "Немає сповіщень",
+  "You're all caught up.": "Ви все переглянули."
 }
