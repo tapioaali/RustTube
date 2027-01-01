@@ -60,8 +60,13 @@ Agents are explicitly authorized to start Docker Desktop and the existing
 `macos` container when needed, and to wait until SSH becomes available. No
 additional owner approval is required for these routine operations:
 
-- Starting Docker Desktop and the existing `macos` container; waiting for the
-  Docker engine and `ssh rusttube-vm`.
+- Starting Docker Desktop and the existing `macos` container; allowing the
+  Docker engine and its WSL2 virtualization environment sufficient time to
+  initialize; retrying `docker start macos` after a short bounded delay when
+  startup hits a transient `/dev/kvm` device error; and waiting for
+  `ssh rusttube-vm` and build VM readiness before declaring the environment
+  operational. Prefer `tools/macos-vm/ensure-build-vm.sh` for this routine
+  startup/readiness check.
 - Fetching/checking out an owner-requested RustTube branch or commit in the
   guest clone, building, packaging, validating and transferring the artifact.
 - Deploying the artifact to a new scratch directory on the physical Big Sur Mac,
@@ -328,20 +333,58 @@ store private keys, passwords, or other credentials in the repository.
 
 ### 1. Start Docker Desktop and the existing container
 
-Start Docker Desktop if the engine is not running (on Windows, for example
-`Start-Process 'C:\Program Files\Docker\Docker\Docker Desktop.exe'`), wait for
-`docker info` to succeed, then ensure the existing container is running:
+From a shell where the existing `rusttube-vm` SSH alias works (Git Bash on
+Windows uses the Windows `~/.ssh/config`; configure the alias in WSL if needed),
+run the readiness helper:
+
+```sh
+sh tools/macos-vm/ensure-build-vm.sh
+```
+
+The helper is non-destructive and prints `BUILD_VM_STATUS=ready` only after all
+checks pass:
+
+- It waits (default up to 180s, polling every 5s) for `docker info` to succeed.
+  If the engine is unavailable and `cmd.exe` is present, it requests one start
+  of Docker Desktop (`--no-start-desktop` skips this; override the executable
+  with `RUSTTUBE_DOCKER_DESKTOP_EXE`).
+- It inspects the existing `macos` container without creating or deleting
+  containers/volumes. If stopped, it retries `docker start macos` up to 6 times
+  with a 10s delay for potentially transient KVM device errors (for example
+  `no such file or directory` for `/dev/kvm` during early VM initialization),
+  then verifies the container is running and `/dev/kvm` exists inside it.
+- It waits (default up to 180s) for SSH and build readiness over
+  `rusttube-vm`: guest `x86_64`, macOS version, SDK, pinned Rust toolchain
+  (`1.101.0` by default), `cargo`, `git`, and the persistent guest clone
+  `~/rusttube`.
+
+Key options/environment overrides: `--host`, `--engine-timeout`,
+`--start-attempts`, `--retry-delay`, `--ssh-timeout`, `--poll-interval`,
+`--toolchain`, `--no-start-desktop`; and `RUSTTUBE_BUILD_VM_HOST`,
+`RUSTTUBE_DOCKER_ENGINE_TIMEOUT`, `RUSTTUBE_CONTAINER_START_ATTEMPTS`,
+`RUSTTUBE_CONTAINER_RETRY_DELAY`, `RUSTTUBE_SSH_READY_TIMEOUT`,
+`RUSTTUBE_POLL_INTERVAL`, `RUSTTUBE_NO_START_DOCKER_DESKTOP`,
+`RUSTTUBE_DOCKER_DESKTOP_EXE`, `RUST_TOOLCHAIN`. On failure it prints
+`BUILD_VM_STATUS=not-ready` followed by bounded, read-only diagnostics
+(`DIAGNOSTICS_BEGIN`/`DIAGNOSTICS_END`). It never restarts WSL2, changes
+Docker/BIOS/Hyper-V/WSL configuration, or recreates/removes containers or
+volumes.
+
+Allow Docker Desktop and its WSL2 virtualization environment sufficient time to
+initialize: `docker info` can succeed before the VM finishes starting and
+before `/dev/kvm` is available. A single container-start failure during that
+window is not evidence of a configuration defect. Retry with a bounded delay
+and inspect diagnostics before declaring the environment blocked. The manual
+fallback remains available when the helper is unavailable:
 
 ```sh
 docker ps --filter name=^/macos$
 docker start macos       # if stopped; no approval needed for the existing container
-```
-
-Wait until SSH responds (bounded retries); then proceed:
-
-```sh
 ssh -o BatchMode=yes -o ConnectTimeout=5 rusttube-vm 'echo ready'
 ```
+
+Only proceed to build after the helper reports `BUILD_VM_STATUS=ready` (or the
+same SSH/build readiness checks succeed manually).
 
 ### 2. Synchronize the requested branch or commit in the guest
 
@@ -730,24 +773,51 @@ process afterward unless the owner asks to leave it open.
 
 ## Troubleshooting
 
-- **Docker engine unavailable:** start Docker Desktop and wait for `docker info`.
-  If Docker Desktop/WSL fails to start, stop and ask the owner; do not change
-  WSL/BIOS/Hyper-V/Docker settings yourself.
-- **Container not running or missing:** `docker ps -a --filter name=macos`; start
-  an existing stopped container with `docker start macos` and wait for SSH. If the
-  container or `macos-data` is missing, treat it as owner-approved recovery and
-  check `docker logs macos` first; do not delete volumes to fix startup.
-- **KVM missing:** container logs showing `/dev/kvm` missing/exit 88 mean the
-  container lacks `--device=/dev/kvm` (or Docker Desktop/KVM is unavailable).
-  Inspect `docker inspect macos`; creating a replacement container needs owner
-  approval.
+- **Docker engine unavailable:** allow sufficient time for Docker Desktop and
+  its WSL2 virtualization environment to initialize; a cold start or VM restart
+  can take minutes, and `docker info` may respond before virtualization devices
+  are ready. Use `sh tools/macos-vm/ensure-build-vm.sh` for a bounded wait and
+  retries. If it still reports `BUILD_VM_STATUS=not-ready`, collect
+  non-destructive diagnostics before declaring a blocker: `docker info`,
+  `docker ps -a --filter name=macos`, `docker inspect macos`, `docker logs macos`,
+  `wsl -l -v`, whether `/dev/kvm` exists in the `docker-desktop` distro
+  (`wsl -d docker-desktop -e sh -c 'ls -l /dev/kvm'` when the engine is
+  running), and Docker Desktop log/VM init-log timestamps. Do not restart the
+  entire WSL2 environment or change BIOS/Hyper-V/WSL/Docker settings yourself;
+  stop and ask the owner only after bounded retries and diagnostics show a
+  persistent problem, and do not assume a root cause from a single error.
+- **Container not running or missing:** `docker ps -a --filter name=macos`; use
+  `ensure-build-vm.sh` or start an existing stopped container with
+  `docker start macos` and wait for SSH/build readiness. A startup error such as
+  `error gathering device information while adding custom device "/dev/kvm":
+  no such file or directory` can be a transient initialization race: during an
+  observed Docker Desktop WSL2 VM boot, the engine accepted a start request
+  before the VM initialized `kvm_amd` and the `/dev/kvm` device node (~20s after
+  boot); the same existing container started normally after the device appeared
+  without any configuration change. Wait and retry with a bounded policy,
+  inspect diagnostics, and do not recreate the container or run WSL restarts.
+  If the container or `macos-data` is missing, treat it as owner-approved
+  recovery and check `docker logs macos` first; do not delete volumes to fix
+  startup.
+- **KVM missing:** distinguish startup-time host device unavailability from a
+  container configuration problem. If `docker start` fails with the host
+  `/dev/kvm` device error while the VM is initializing, wait and retry bounded;
+  inspect `wsl -l -v` and `/dev/kvm` in the `docker-desktop` distro, and check
+  whether `kvm_amd` initialized in the Docker Desktop VM log. If the container
+  is running but logs show `/dev/kvm` missing/exit 88, or
+  `docker inspect macos` shows the container lacks `--device=/dev/kvm`, that is a
+  container configuration problem; creating a replacement container needs owner
+  approval. Do not restart WSL2 or change BIOS/Hyper-V/WSL/Docker settings as a
+  diagnostic shortcut.
 - **SSH unavailable:** verify Docker Desktop and `macos` are running, the proxy
   script exists at `/storage/stdio_proxy.py`, and Docker CLI is on Windows
-  `PATH`. Test guest port 22 from the container with
+  `PATH`. Use `ensure-build-vm.sh` to wait for guest boot and SSH/build
+  readiness with bounded retries. Test guest port 22 from the container with
   `docker exec macos python3 -c "import socket; s=socket.create_connection(('172.30.0.2',22),3); print(s.recv(64))"`.
   For key failures, check guest `~/.ssh` mode 700 and `authorized_keys` mode 600,
   the configured `IdentityFile`, and the pinned known-host entry. Wait for guest
-  boot after a container restart.
+  boot after a container restart and gather these diagnostics before declaring
+  SSH blocked.
 - **Insufficient memory:** the guest is allocated 4 GiB inside a Docker Desktop
   VM with about 8 GiB total. Check `docker stats --no-stream macos`, guest
   `vm_stat`/`sysctl vm.swapusage`, and avoid concurrent heavy host workloads. Do

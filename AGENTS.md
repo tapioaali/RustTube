@@ -28,6 +28,16 @@ GitHub-hosted runners. Preserve the VM storage and Cargo build cache, and follow
 the routine authorization boundaries documented in `DOCKER-BUILD.md`. Keep
 GitHub Actions available as a fallback and for upstream compatibility checks.
 
+Before building, run `sh tools/macos-vm/ensure-build-vm.sh` (or follow
+`DOCKER-BUILD.md`) to let Docker Desktop and its WSL2 virtualization environment
+initialize, retry a transient `/dev/kvm` container-start error with a bounded
+delay, and verify SSH plus Intel macOS/SDK/toolchain/guest-clone readiness. Do
+not declare the build VM blocked after a single startup error or assume a root
+cause without non-destructive diagnostics (`docker info`/`inspect`/`logs`,
+`wsl -l -v`, `/dev/kvm` presence, Docker Desktop VM log). Never restart the
+entire WSL2 environment or change WSL/BIOS/Hyper-V/Docker/container/volume
+settings without a demonstrated need and owner approval.
+
 Routine deployment to the physical Big Sur Mac is authorized only for the
 stable development app at `~/Applications/RustTube Dev.app` when the Mac is
 reachable, using `sh tools/macos-vm/deploy-bigsur.sh --commit <exact-40-hex>
