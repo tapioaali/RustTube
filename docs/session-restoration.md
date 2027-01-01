@@ -97,7 +97,12 @@ remain separately bounded.
   prepared-origin state and restored Replay policy instead of reusing the
   outgoing tab's engine state. A fresh paused same-video tab taking over the
   shared engine initializes its own dormant prepared launch state, clearing the
-  previous tab's EOF/Replay and progress policy. Restored offsets whose first
+  previous tab's EOF/Replay and progress policy, retires the outgoing tab's
+  remote playback report (finishing an already-started report) and attaches a
+  fresh reporter that stays dormant through takeover pause/seek until the new
+  page plays. A metadata lookup still pending from the outgoing tab resolves the
+  latest authoritative takeover/seek position instead of the outgoing tab's
+  captured start. Restored offsets whose first
   metadata lookup still has an unusable duration remain pending across
   displacement/eviction so a later known duration can still clamp them and hold
   Replay, but an explicit seek supersedes any still-pending restored offset and
@@ -111,7 +116,10 @@ remain separately bounded.
   ready, unpaused, non-buffering playback in paused-page mode, counts only active
   playback time toward the eight-second delay, stops polling on error/eof/unload
   or a cached/inactive page, rechecks active playback after the delay, and still
-  computes and honors the candidate at end. History side effects are deliberate: preparing a paused page
+  computes and honors the candidate at end. An unavailable playlist entry on an
+  unplayed prepared paused page keeps its error visible and does not schedule or
+  run the delayed next-entry continuation while the prepared pause remains
+  unreleased; that continuation is gated on explicit playback intent. History side effects are deliberate: preparing a paused page
   records/refreshes the watch-history metadata entry, but progress/ledger writes,
   remote playback reports and SponsorBlock actions stay dormant until explicit
   Play, so an existing resume position cannot be overwritten during preparation.

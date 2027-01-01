@@ -454,6 +454,11 @@ impl PlaybackReport {
         })
     }
 
+    /// Whether this report has begun a watch session (and may emit updates).
+    pub(crate) fn is_started(&self) -> bool {
+        self.started
+    }
+
     pub fn progress(&self, position: f64, playing: bool, force: bool) {
         if self.started
             && enabled(self.recording_revision)
