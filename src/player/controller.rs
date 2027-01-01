@@ -1841,6 +1841,30 @@ impl Player {
         self.play_with_options(video, start, initial_pause, prepared_paused, restored, cx);
     }
 
+    /// Takes over an already-loaded same-video shared engine for a fresh paused
+    /// page (#159). The incoming page gets its own dormant prepared launch state
+    /// instead of inheriting the outgoing tab's EOF/Replay and progress policy.
+    pub(crate) fn prepare_reused_paused_page(&mut self, start: Option<f64>, cx: &mut Context<Self>) {
+        initialize_reused_paused_page(
+            &mut self.eof,
+            &mut self.prepared_load,
+            &mut self.prepared_position,
+            &mut self.prepared_paused,
+            &mut self.restored_start,
+            &mut self.restored_replay_at_end,
+            &mut self.restored_launch,
+            start,
+        );
+        if !self.paused {
+            self.set_paused(true, cx);
+        }
+        if let Some(t) = start {
+            self.seek_to(t);
+        }
+        self.sync_idle(cx);
+        cx.notify();
+    }
+
     pub fn play(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
         self.play_with_options(video, start, false, false, None, cx);
     }
@@ -2729,6 +2753,13 @@ impl Player {
         if self.prepared_load {
             self.prepared_position = Some(t);
         }
+        // An explicit position change supersedes any still-pending restored launch
+        // offset and its near-end Replay intent (#159).
+        supersede_restored_on_seek(
+            &mut self.restored_start,
+            &mut self.restored_replay_at_end,
+            &mut self.restored_launch,
+        );
         if let Some(report) = &self.history_report {
             report.seek(t);
         }
@@ -3937,6 +3968,42 @@ fn restored_policy_for(
     restored_launch.then_some(RestoredLaunchPolicy { restored_start, replay_at_end })
 }
 
+/// Initializes launch state for a fresh paused page taking over an already-loaded
+/// same-video shared engine (#159). It starts with its own dormant prepared state
+/// and clears the outgoing tab's inherited EOF/Replay and progress policy.
+#[allow(clippy::too_many_arguments)]
+fn initialize_reused_paused_page(
+    eof: &mut bool,
+    prepared_load: &mut bool,
+    prepared_position: &mut Option<f64>,
+    prepared_paused: &mut bool,
+    restored_start: &mut Option<f64>,
+    restored_replay_at_end: &mut bool,
+    restored_launch: &mut bool,
+    start: Option<f64>,
+) {
+    let launch = LaunchState::for_load(start, true, true, None);
+    *eof = false;
+    *prepared_load = launch.prepared_load;
+    *prepared_position = launch.prepared_position;
+    *prepared_paused = launch.prepared_paused;
+    *restored_start = launch.restored_start;
+    *restored_replay_at_end = launch.restored_replay_at_end;
+    *restored_launch = launch.restored_launch;
+}
+
+/// An explicit seek supersedes a still-pending restored launch offset and its
+/// near-end Replay intent so displacement/eviction cannot resurrect them (#159).
+fn supersede_restored_on_seek(
+    restored_start: &mut Option<f64>,
+    restored_replay_at_end: &mut bool,
+    restored_launch: &mut bool,
+) {
+    *restored_start = None;
+    *restored_replay_at_end = false;
+    *restored_launch = false;
+}
+
 /// Whether a progress save may write history/ledger data. Unplayed prepared pages
 /// stay dormant until explicit Play, while an ordinary already-played paused tab
 /// reloaded after displacement/eviction must persist paused seeks (including zero).
@@ -4610,7 +4677,8 @@ mod queue_and_caption_tests {
 #[cfg(test)]
 mod paused_page_restore_tests {
     use super::{
-        LaunchState, RestoredLaunchPolicy, progress_write_allowed, resolve_metadata_resume,
+        LaunchState, RestoredLaunchPolicy, initialize_reused_paused_page, progress_write_allowed,
+        resolve_metadata_resume, supersede_restored_on_seek,
     };
 
     #[test]
@@ -4797,6 +4865,171 @@ mod paused_page_restore_tests {
             zero.restored_policy(),
             Some(RestoredLaunchPolicy { restored_start: Some(0.0), replay_at_end: false })
         );
+    }
+
+    #[test]
+    fn fresh_same_video_paused_page_does_not_inherit_previous_tabs_replay_or_progress_policy() {
+        use crate::ui::pages::watch::{WatchInitAction, watch_resume_init_action};
+
+        let take_over = |a: &LaunchState, mut eof: bool, start: Option<f64>| {
+            let mut b = a.clone();
+            initialize_reused_paused_page(
+                &mut eof,
+                &mut b.prepared_load,
+                &mut b.prepared_position,
+                &mut b.prepared_paused,
+                &mut b.restored_start,
+                &mut b.restored_replay_at_end,
+                &mut b.restored_launch,
+                start,
+            );
+            (b, eof)
+        };
+        let mid = Some(48.0);
+
+        // Tab B starts with NO saved state: only its fresh paused route timestamp
+        // selects EnsurePausedAndSeek even though shared tab A owns the video.
+        assert_eq!(
+            watch_resume_init_action(true, true, true, false),
+            WatchInitAction::EnsurePausedAndSeek
+        );
+        assert_eq!(watch_resume_init_action(true, true, false, false), WatchInitAction::EnsurePaused);
+
+        // Tab A was held at Replay: its EOF branch and restored near-end policy
+        // must not leak into fresh paused tab B.
+        let a_replay = LaunchState::for_load(
+            Some(30.0),
+            true,
+            false,
+            Some(RestoredLaunchPolicy { restored_start: None, replay_at_end: true }),
+        );
+        assert!(a_replay.restored_replay_at_end);
+        let (b, b_eof) = take_over(&a_replay, true, mid);
+        assert!(!b_eof, "fresh paused B must not inherit A's EOF Replay branch");
+        assert!(!b.restored_replay_at_end, "fresh paused B must not inherit A's held Replay policy");
+        assert_eq!(b.restored_policy(), None);
+        assert_eq!(b.prepared_position, mid);
+        assert!(b.prepared_load);
+        assert!(b.prepared_paused);
+        // Before first Play, B stays dormant even at its mid-video timestamp.
+        assert!(!progress_write_allowed(
+            b.prepared_paused,
+            48.0,
+            true,
+            false,
+            0.0,
+            false,
+            b.prepared_load,
+        ));
+        // Explicit Play (but no EOF Replay branch) starts at B's timestamp.
+        let mut after_play = b.clone();
+        after_play.prepared_paused = false;
+        assert_eq!(after_play.prepared_position, mid);
+        assert!(!after_play.restored_replay_at_end);
+        assert!(progress_write_allowed(
+            after_play.prepared_paused,
+            48.0,
+            true,
+            false,
+            0.0,
+            false,
+            after_play.prepared_load,
+        ));
+
+        // Tab A was ordinary playback without prepared_paused: fresh paused B
+        // must enable its own progress-dormant prepared policy.
+        let a_ordinary = LaunchState::for_load(None, false, false, None);
+        assert!(!a_ordinary.prepared_load);
+        assert!(!a_ordinary.prepared_paused);
+        let (b, b_eof) = take_over(&a_ordinary, false, mid);
+        assert!(!b_eof);
+        assert!(b.prepared_load);
+        assert!(b.prepared_paused);
+        assert_eq!(b.prepared_position, mid);
+        assert_eq!(b.restored_policy(), None);
+        assert!(!progress_write_allowed(
+            b.prepared_paused,
+            48.0,
+            true,
+            true,
+            0.0,
+            false,
+            b.prepared_load,
+        ));
+        // Switching away/back saves B's own state, not A's policy.
+        let saved_policy = b.restored_policy();
+        let saved_position = if b.prepared_load { b.prepared_position } else { Some(48.0) };
+        assert_eq!(saved_policy, None);
+        assert_eq!(saved_position, mid);
+        let reloaded = LaunchState::for_load(saved_position, true, true, saved_policy);
+        assert!(reloaded.prepared_paused);
+        assert_eq!(reloaded.prepared_position, mid);
+        assert_eq!(reloaded.restored_policy(), None);
+    }
+
+    #[test]
+    fn explicit_seek_supersedes_pending_restored_offset_and_replay_intent_across_displacement() {
+        // First metadata pass has no usable duration, leaving the raw restored
+        // offset and its Replay intent pending.
+        let mut initial = LaunchState::for_load(
+            Some(123.0),
+            true,
+            true,
+            Some(RestoredLaunchPolicy { restored_start: Some(123.0), replay_at_end: true }),
+        );
+        let resume = resolve_metadata_resume(
+            false,
+            Some(123.0),
+            0.0,
+            &mut initial.restored_start,
+            &mut initial.restored_replay_at_end,
+            &mut initial.restored_launch,
+        );
+        assert_eq!(resume, Some(123.0));
+        initial.prepared_position = Some(resume.unwrap().max(0.0));
+        assert_eq!(initial.restored_start, Some(123.0));
+        assert!(initial.restored_replay_at_end);
+        assert_eq!(
+            initial.restored_policy(),
+            Some(RestoredLaunchPolicy { restored_start: Some(123.0), replay_at_end: true })
+        );
+
+        // A later explicit seek updates prepared_position and supersedes the stale
+        // raw offset and Replay intent, as Player::seek does.
+        let seeked = 18.0;
+        initial.prepared_position = Some(seeked);
+        supersede_restored_on_seek(
+            &mut initial.restored_start,
+            &mut initial.restored_replay_at_end,
+            &mut initial.restored_launch,
+        );
+        assert_eq!(initial.restored_start, None);
+        assert!(!initial.restored_replay_at_end);
+        assert_eq!(initial.restored_policy(), None);
+
+        // Displacement/eviction carries the seeked prepared position and no policy.
+        let carried = initial.restored_policy();
+        let carried_start = if initial.prepared_load { initial.prepared_position } else { None };
+        assert_eq!(carried_start, Some(seeked));
+        assert_eq!(carried, None);
+
+        // Reload with a now-known shorter duration: the stale 123s offset would
+        // clamp to 30s and become held Replay, but the explicit seek wins with no
+        // Replay intent.
+        let mut returned = LaunchState::for_load(carried_start, true, true, carried);
+        let resume = resolve_metadata_resume(
+            false,
+            carried_start,
+            30.0,
+            &mut returned.restored_start,
+            &mut returned.restored_replay_at_end,
+            &mut returned.restored_launch,
+        );
+        assert_eq!(resume, Some(seeked));
+        assert_eq!((returned.restored_start, returned.restored_replay_at_end), (None, false));
+        assert_eq!(returned.restored_policy(), None);
+        returned.prepared_position = Some(resume.unwrap().max(0.0));
+        assert_eq!(returned.prepared_position, Some(seeked));
     }
 }
 

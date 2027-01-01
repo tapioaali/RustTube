@@ -146,9 +146,11 @@ pub(crate) enum WatchInitAction {
     Play,
     /// Different video, prepared paused open: one `play_paused` preparation.
     PlayPaused,
-    /// Same video already loaded, paused construction: pause without reloading.
+    /// Same video already loaded, fresh paused construction: take over with its
+    /// own prepared launch state without reloading.
     EnsurePaused,
-    /// Same video already loaded, paused construction at an explicit timestamp.
+    /// Same video already loaded, fresh paused construction at an explicit
+    /// timestamp: take over with its own prepared launch state and seek there.
     EnsurePausedAndSeek,
     /// Same video already loaded, ordinary open at an explicit timestamp.
     Seek,
@@ -492,13 +494,17 @@ impl WatchPage {
                     }
                 });
             }
-            WatchInitAction::EnsurePausedAndSeek | WatchInitAction::EnsurePaused | WatchInitAction::Seek => {
+            WatchInitAction::EnsurePausedAndSeek | WatchInitAction::EnsurePaused => {
                 pl.update(cx, |p, cx| {
-                    if initially_paused && !p.paused {
-                        // Duplicate video ID in a fresh paused tab: reuse the
-                        // loaded media but hold it paused without reloading.
-                        p.set_paused(true, cx);
-                    }
+                    // Duplicate video ID in a fresh paused tab: reuse the loaded
+                    // media but give this page its own dormant prepared launch
+                    // state instead of inheriting the previous tab's EOF/Replay
+                    // and progress policy (#159).
+                    p.prepare_reused_paused_page(start, cx);
+                });
+            }
+            WatchInitAction::Seek => {
+                pl.update(cx, |p, cx| {
                     if let Some(t) = start {
                         p.seek_to(t);
                     }
@@ -3059,8 +3065,9 @@ mod paused_page_tests {
         // construct the normal page: same-ID construction must not play_paused again.
         assert_eq!(watch_init_action(true, false, false), WatchInitAction::Reuse);
         assert_eq!(watch_init_action(true, false, true), WatchInitAction::Seek);
-        // A fresh paused tab for a video already loaded in a shared engine pauses it
-        // in place instead of reloading/preparing a second time.
+        // A fresh paused tab for a video already loaded in a shared engine takes
+        // over with its own prepared launch state while pausing/seeking in place
+        // instead of reloading/preparing a second time.
         assert_eq!(watch_init_action(true, true, false), WatchInitAction::EnsurePaused);
         assert_eq!(watch_init_action(true, true, true), WatchInitAction::EnsurePausedAndSeek);
     }
@@ -3079,9 +3086,10 @@ mod paused_page_tests {
         assert_eq!(watch_resume_init_action(true, true, false, true), WatchInitAction::Resume);
         assert_eq!(watch_resume_init_action(true, true, true, true), WatchInitAction::Resume);
         assert_eq!(watch_resume_init_action(true, false, true, true), WatchInitAction::Resume);
-        // Without saved state, same-ID reuse still pauses/seeks in place.
-        assert_eq!(watch_init_action(true, true, false), WatchInitAction::EnsurePaused);
-        assert_eq!(watch_init_action(true, true, true), WatchInitAction::EnsurePausedAndSeek);
+        // Without saved state for the fresh tab, same-ID takeover still
+        // pauses/seeks in place with its own prepared launch state.
+        assert_eq!(watch_resume_init_action(true, true, false, false), WatchInitAction::EnsurePaused);
+        assert_eq!(watch_resume_init_action(true, true, true, false), WatchInitAction::EnsurePausedAndSeek);
     }
 
     #[::core::prelude::v1::test]

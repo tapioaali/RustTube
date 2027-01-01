@@ -95,9 +95,13 @@ remain separately bounded.
   Shared-player ownership is tracked per tab, so switching between tabs that show
   the same video ID restores the destination's own position, pause state,
   prepared-origin state and restored Replay policy instead of reusing the
-  outgoing tab's engine state. Restored offsets whose first metadata lookup still
-  has an unusable duration remain pending across displacement/eviction so a later
-  known duration can still clamp them and hold Replay.
+  outgoing tab's engine state. A fresh paused same-video tab taking over the
+  shared engine initializes its own dormant prepared launch state, clearing the
+  previous tab's EOF/Replay and progress policy. Restored offsets whose first
+  metadata lookup still has an unusable duration remain pending across
+  displacement/eviction so a later known duration can still clamp them and hold
+  Replay, but an explicit seek supersedes any still-pending restored offset and
+  Replay intent so stale restored policy cannot override the seek on reload.
   Explicit Play, playlist Play All/Shuffle and ended/queue continuations still
   play normally. Prepared loads pass `pause=yes` into the first `loadfile`, keep
   the pause through retry/fallback/stale-stream/renderer recovery and ignore
