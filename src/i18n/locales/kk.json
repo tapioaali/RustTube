@@ -171,8 +171,6 @@
   "Default speed": "Әдетті жылдамдығы",
   "Remember speed per channel": "Әр арнаның жылдамдығын есте сақтау",
   "Autoplay next video": "Келесі бейнені автоматты түрде ойнату",
-  "Play videos automatically when opened": "Бейнелерді ашқанда автоматты түрде ойнату",
-  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Өшірулі болса, жаңа бейне қойындысы кіші суретті көрсетіп, Ойнатуды күтеді",
   "Resume where you left off": "Тоқтаған жерден жалғастыру",
   "Loop videos by default": "Бейнелерді әдепкіде қайталау",
   "Read further ahead": "Read further ahead",
@@ -1053,5 +1051,10 @@
   "Couldn't load more notifications.": "Қосымша хабарламаларды жүктеу мүмкін болмады.",
   "The inbox changed. Refresh to continue.": "Кіріс жәшігі өзгерді. Жалғастыру үшін бетті жаңартыңыз.",
   "No notifications": "Хабарламалар жоқ",
-  "You're all caught up.": "Барлығын қарап шықтыңыз."
+  "You're all caught up.": "Барлығын қарап шықтыңыз.",
+  "When opening a video": "Бейне ашылғанда",
+  "Play right away, load the page paused, or wait until you press Play": "Дереу ойнату, бетті кідіртілген күйде жүктеу немесе Ойнатуды басқанша күту",
+  "Play automatically": "Автоматты түрде ойнату",
+  "Load video page without playing": "Бейне бетін ойнатпай жүктеу",
+  "Load only when Play is pressed": "Тек Ойнату басылғанда жүктеу"
 }

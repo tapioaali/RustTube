@@ -171,8 +171,6 @@
   "Default speed": "Varsayılan oynatma hızı",
   "Remember speed per channel": "Kanal başına hızı hatırla",
   "Autoplay next video": "Sonraki videoyu otomatik oynat",
-  "Play videos automatically when opened": "Videoları açıldığında otomatik oynat",
-  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Kapalıyken yeni açılan bir video sekmesi küçük resmini gösterir ve Oynat'ı bekler",
   "Resume where you left off": "Kaldığım yerden devam et",
   "Loop videos by default": "Videoları varsayılan olarak döngüye al",
   "Read further ahead": "Daha ileriyi oku",
@@ -1053,5 +1051,10 @@
   "Couldn't load more notifications.": "Daha fazla bildirim yüklenemedi.",
   "The inbox changed. Refresh to continue.": "Gelen kutusu değişti. Devam etmek için sayfayı yenile.",
   "No notifications": "Bildirim yok",
-  "You're all caught up.": "Her şeyi gördünüz."
+  "You're all caught up.": "Her şeyi gördünüz.",
+  "When opening a video": "Bir video açıldığında",
+  "Play right away, load the page paused, or wait until you press Play": "Hemen oynat, sayfayı duraklatılmış yükle veya Oynat'a basana kadar bekle",
+  "Play automatically": "Otomatik oynat",
+  "Load video page without playing": "Video sayfasını oynatmadan yükle",
+  "Load only when Play is pressed": "Yalnızca Oynat'a basıldığında yükle"
 }

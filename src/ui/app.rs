@@ -336,24 +336,29 @@ mod session_tab_tests {
     }
 
     #[::core::prelude::v1::test]
-    fn ordinary_open_waits_for_play_only_when_preference_off_and_never_for_continuations() {
-        // All four combinations of play-on-open and autoplay-next: opening obeys
-        // only play-on-open, while continuation obeys only autoplay-next and is
-        // never intercepted by play-on-open.
-        for play_automatically in [false, true] {
+    fn all_modes_and_autoplay_next_are_independent_and_never_intercept_continuations() {
+        use crate::store::VideoOpenMode::{Automatic, Deferred, PausedPage};
+        use OrdinaryOpenMode::{PausedPage as OpensPaused, Placeholder, Play};
+        // All three opening modes x autoplay-next: opening obeys only the mode,
+        // while continuation obeys only autoplay-next and is never intercepted.
+        for mode in [Automatic, PausedPage, Deferred] {
+            let expected = match mode {
+                Automatic => Play,
+                PausedPage => OpensPaused,
+                Deferred => Placeholder,
+            };
             for autoplay_next in [false, true] {
                 for route in [watch("v1", None, None), watch("v2", Some("PL1"), Some(42.0))] {
-                    let ordinary = watch_open_waits(play_automatically, PlaybackIntent::Ordinary);
-                    assert_eq!(ordinary, !play_automatically, "play_open={play_automatically}");
-                    let inert = watch_open_inert(&route, play_automatically, PlaybackIntent::Ordinary, || "pending-x".into());
-                    assert_eq!(inert.is_some(), ordinary);
+                    assert_eq!(route_open_mode(&route, mode, PlaybackIntent::Ordinary), expected, "{mode:?}");
+                    let inert = watch_open_inert(&route, mode, false, PlaybackIntent::Ordinary, || "pending-x".into());
+                    assert_eq!(inert.is_some(), expected == Placeholder, "{mode:?}");
                     // Explicit Play / next-video / Next / Previous never wait.
-                    assert!(!watch_open_waits(play_automatically, PlaybackIntent::ExplicitPlay));
-                    assert!(watch_open_inert(&route, play_automatically, PlaybackIntent::ExplicitPlay, || "pending-x".into()).is_none());
+                    assert_eq!(route_open_mode(&route, mode, PlaybackIntent::ExplicitPlay), Play);
+                    assert!(watch_open_inert(&route, mode, false, PlaybackIntent::ExplicitPlay, || "pending-x".into()).is_none());
                     let ended = ended_continuation_intent(autoplay_next, true);
                     if autoplay_next {
                         assert_eq!(ended, Some(PlaybackIntent::ExplicitPlay));
-                        assert!(!watch_open_waits(play_automatically, ended.unwrap()));
+                        assert_eq!(route_open_mode(&route, mode, ended.unwrap()), Play);
                     } else {
                         assert_eq!(ended, None);
                     }
@@ -361,7 +366,8 @@ mod session_tab_tests {
                 }
             }
         }
-        assert!(watch_open_inert(&Route::Home, false, PlaybackIntent::Ordinary, || "pending-x".into()).is_none());
+        assert_eq!(route_open_mode(&Route::Home, Deferred, PlaybackIntent::Ordinary), Play);
+        assert!(watch_open_inert(&Route::Home, Deferred, false, PlaybackIntent::Ordinary, || "pending-x".into()).is_none());
     }
 
     #[::core::prelude::v1::test]
@@ -394,10 +400,16 @@ mod session_tab_tests {
 
     #[::core::prelude::v1::test]
     fn startup_deep_link_inert_validates_id_and_filters_playlist() {
+        use crate::store::VideoOpenMode::{Automatic, Deferred, PausedPage};
         let valid = watch("dQw4w9WgXcQ", Some("PL123"), Some(37.5));
-        for (session_pending, play_automatically) in [(true, true), (true, false), (false, false)] {
-            let (route, inert) = watch_start_inert(&valid, session_pending, play_automatically)
-                .expect("valid deep link stays inert while pending or play-on-open is off");
+        for (session_pending, mode) in [
+            (true, Automatic),
+            (true, PausedPage),
+            (true, Deferred),
+            (false, Deferred),
+        ] {
+            let (route, inert) = watch_start_inert(&valid, session_pending, mode)
+                .expect("valid deep link stays inert while pending or in deferred mode");
             assert_eq!(route, valid);
             assert_eq!(inert.kind, InertKind::PendingOpen);
             assert_eq!(inert.key, "pending-start-link");
@@ -405,15 +417,16 @@ mod session_tab_tests {
             assert_eq!(inert.start, Some(37.5));
             assert!(validated_inert_play(&inert, "pending-start-link", &route).is_some());
         }
-        // Auto-play without a pending prompt and non-watch routes are not inert.
-        assert!(watch_start_inert(&valid, false, true).is_none());
-        assert!(watch_start_inert(&Route::Home, true, false).is_none());
+        // Automatic/paused without a pending prompt are not inert; non-watch routes never are.
+        assert!(watch_start_inert(&valid, false, Automatic).is_none());
+        assert!(watch_start_inert(&valid, false, PausedPage).is_none());
+        assert!(watch_start_inert(&Route::Home, true, Deferred).is_none());
         // Invalid video ids never become inert placeholders.
-        assert!(watch_start_inert(&watch("bad id!", Some("PL123"), None), true, false).is_none());
-        assert!(watch_start_inert(&watch("", None, None), false, false).is_none());
+        assert!(watch_start_inert(&watch("bad id!", Some("PL123"), None), true, Deferred).is_none());
+        assert!(watch_start_inert(&watch("", None, None), false, Deferred).is_none());
         // Malformed playlist ids are dropped from both route and placeholder, so
         // the guarded Play action still matches the preserved timestamp.
-        let (route, inert) = watch_start_inert(&watch("dQw4w9WgXcQ", Some("bad list!"), Some(12.0)), true, true)
+        let (route, inert) = watch_start_inert(&watch("dQw4w9WgXcQ", Some("bad list!"), Some(12.0)), true, Automatic)
             .expect("valid video id with malformed playlist remains an inert deep link");
         let expected = watch("dQw4w9WgXcQ", None, Some(12.0));
         assert_eq!(route, expected);
@@ -466,10 +479,11 @@ mod session_tab_tests {
 
     #[::core::prelude::v1::test]
     fn playback_boundary_starts_nothing_before_pending_play_and_only_once_after() {
+        use crate::store::VideoOpenMode::{Automatic, Deferred, PausedPage};
         let route = watch("boundary", None, None);
-        // Opening with play-on-open off creates only an inert placeholder: the
-        // caller has no WatchPage/player start to perform (zero engine/stream/load work).
-        let mut active_inert = watch_open_inert(&route, false, PlaybackIntent::Ordinary, || "pending-boundary".into());
+        // Deferred mode creates only an inert placeholder: the caller has no
+        // WatchPage/player start to perform (zero engine/stream/load work).
+        let mut active_inert = watch_open_inert(&route, Deferred, false, PlaybackIntent::Ordinary, || "pending-boundary".into());
         assert!(active_inert.is_some());
         let starts = 0;
         if let Some(inert) = active_inert.as_ref() {
@@ -488,10 +502,11 @@ mod session_tab_tests {
         // A repeated delayed Play after consumption has no placeholder left.
         assert!(active_inert.take().is_none());
         assert_eq!(starts, 1);
-        // With play-on-open on, or for an explicit continuation, the ordinary
-        // single start path applies instead of a placeholder.
-        assert!(watch_open_inert(&route, true, PlaybackIntent::Ordinary, || "pending-boundary".into()).is_none());
-        assert!(watch_open_inert(&route, false, PlaybackIntent::ExplicitPlay, || "pending-boundary".into()).is_none());
+        // Automatic/paused ordinary opens and explicit continuations apply the
+        // ordinary single start path instead of a placeholder.
+        assert!(watch_open_inert(&route, Automatic, false, PlaybackIntent::Ordinary, || "pending-boundary".into()).is_none());
+        assert!(watch_open_inert(&route, PausedPage, false, PlaybackIntent::Ordinary, || "pending-boundary".into()).is_none());
+        assert!(watch_open_inert(&route, Deferred, false, PlaybackIntent::ExplicitPlay, || "pending-boundary".into()).is_none());
     }
 
     #[::core::prelude::v1::test]
@@ -518,31 +533,157 @@ mod session_tab_tests {
             id: "v1".into(),
             queue: vec![item("v0"), item("v1")],
             queue_pos: Some(1),
-            time: 0.0,
+            time: Some(0.0),
             paused: true,
         };
         let restore = displaced_tab_restore(&route, Some(&paused_at_zero)).expect("matching tab restores");
         assert_eq!(restore.queue, paused_at_zero.queue);
         assert_eq!(restore.queue_pos, Some(1));
-        assert_eq!(restore.start, 0.0, "raw zero is preserved, not treated as missing");
+        assert_eq!(restore.start, Some(0.0), "raw zero is preserved, not treated as missing");
         assert!(restore.paused);
 
         let playing_mid = TabPlayback {
             id: "v1".into(),
             queue: Vec::new(),
             queue_pos: None,
-            time: 12.5,
+            time: Some(12.5),
             paused: false,
         };
         let restore = displaced_tab_restore(&route, Some(&playing_mid)).unwrap();
         assert!(restore.queue.is_empty());
         assert_eq!(restore.queue_pos, None);
-        assert_eq!(restore.start, 12.5);
+        assert_eq!(restore.start, Some(12.5));
         assert!(!restore.paused);
+
+        // An unresolved prepared page omits the start so the route timestamp or
+        // restored ledger policy is preserved instead of forcing zero.
+        let unresolved = TabPlayback { time: None, paused: true, ..playing_mid.clone() };
+        let restore = displaced_tab_restore(&route, Some(&unresolved)).unwrap();
+        assert_eq!(restore.start, None);
+        assert!(restore.paused);
+        let mut deep_link = watch("v1", Some("PL1"), Some(37.5));
+        apply_displaced_start(&mut deep_link, &restore);
+        assert_eq!(deep_link, watch("v1", Some("PL1"), Some(37.5)));
+        let mut explicit_zero = watch("v1", Some("PL1"), Some(37.5));
+        apply_displaced_start(&mut explicit_zero, &displaced_tab_restore(&route, Some(&paused_at_zero)).unwrap());
+        assert_eq!(explicit_zero, watch("v1", Some("PL1"), Some(0.0)));
 
         assert!(displaced_tab_restore(&route, None).is_none());
         assert!(displaced_tab_restore(&route, Some(&TabPlayback { id: "other".into(), ..playing_mid })).is_none());
         assert!(displaced_tab_restore(&Route::Home, Some(&TabPlayback { id: "v1".into(), ..paused_at_zero })).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn notification_background_tabs_stay_lightweight_in_paused_page_mode() {
+        use crate::store::VideoOpenMode::{Automatic, Deferred, PausedPage};
+        let video = watch("notifyvid01", Some("PL1"), Some(42.0));
+        let short = Route::Shorts(Some("notifyshor1".into()));
+        for route in [&video, &short] {
+            // Paused-page mode never creates a placeholder for a notification
+            // background tab; it stays unbuilt and #157's no-switch rule holds.
+            assert!(new_tab_pending_inert(route, PausedPage, false, true, || "k".into()).is_none());
+            // Automatic behaves the same as before (#157).
+            assert!(new_tab_pending_inert(route, Automatic, false, true, || "k".into()).is_none());
+            // Deferred keeps its existing placeholder behavior (including the
+            // notification-background Shorts special case from #148/#157).
+            let deferred = new_tab_pending_inert(route, Deferred, false, true, || "k".into());
+            assert!(deferred.is_some(), "{route:?}");
+            // Pending restore keeps the inert guard for arriving links/tabs.
+            assert!(new_tab_pending_inert(route, PausedPage, true, true, || "k".into()).is_some());
+        }
+        // Non-notification backgrounds in paused mode also stay unbuilt lightweight tabs.
+        assert!(new_tab_pending_inert(&video, PausedPage, false, false, || "k".into()).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn inactive_placeholders_stay_inert_until_activated_in_paused_page_mode() {
+        use crate::store::VideoOpenMode::{Automatic, Deferred, PausedPage};
+        let video = watch("restoredvid", Some("PL1"), None);
+        let short = Route::Shorts(Some("shortvid".into()));
+        // Restored descriptors are lightweight until selected/activated.
+        let descriptor = crate::session::SessionTab {
+            key: "restored-key".into(),
+            video_id: "restoredvid".into(),
+            playlist: Some("PL1".into()),
+            playlist_title: Some("Saved playlist".into()),
+            title: Some("Saved".into()),
+            pinned: false,
+        };
+        let tab = Tab::restored(9, &descriptor);
+        assert!(tab.page.is_none());
+        assert!(tab.player.is_none());
+        assert!(tab.inert.as_ref().is_some_and(|i| i.kind == InertKind::Restored));
+
+        // Paused-page mode materializes the selected Watch placeholder with its
+        // separate restored ledger path; pending guards wait for the prompt.
+        assert_eq!(inert_activation(PausedPage, false, &video, InertKind::Restored), InertActivation::MaterializeRestoredPaused);
+        assert_eq!(inert_activation(PausedPage, false, &video, InertKind::PendingOpen), InertActivation::MaterializePaused);
+        assert_eq!(inert_activation(PausedPage, true, &video, InertKind::Restored), InertActivation::KeepPlaceholder);
+        assert_eq!(inert_activation(PausedPage, true, &video, InertKind::PendingOpen), InertActivation::KeepPlaceholder);
+        // Automatic keeps #150 restored placeholders; deferred always keeps them.
+        for mode in [Automatic, Deferred] {
+            for kind in [InertKind::Restored, InertKind::PendingOpen] {
+                assert_eq!(inert_activation(mode, false, &video, kind), InertActivation::KeepPlaceholder);
+            }
+        }
+        assert_eq!(inert_activation(PausedPage, false, &short, InertKind::PendingOpen), InertActivation::KeepPlaceholder);
+    }
+
+    #[::core::prelude::v1::test]
+    fn history_rebuilds_follow_modes_and_materialize_placeholders() {
+        use crate::store::VideoOpenMode::{Automatic, Deferred, PausedPage};
+        use HistoryTargetAction::{ConvertToPlaceholder, Keep, KeepInert, MaterializeInert, RebuildPaused, RebuildPlay};
+        let video = watch("histvid0001", Some("PL1"), Some(12.0));
+        assert_eq!(history_entry_action(&video, None, false, false, Automatic, false), RebuildPlay);
+        assert_eq!(history_entry_action(&video, None, false, false, PausedPage, false), RebuildPaused);
+        assert_eq!(history_entry_action(&video, None, false, false, Deferred, false), ConvertToPlaceholder);
+        // Restore prompt unresolved keeps the inert guard regardless of mode.
+        assert_eq!(history_entry_action(&video, None, false, false, Automatic, true), ConvertToPlaceholder);
+        assert_eq!(history_entry_action(&video, None, false, false, PausedPage, true), ConvertToPlaceholder);
+        // Same video already playing preserves its page/state.
+        assert_eq!(history_entry_action(&video, None, false, true, PausedPage, false), Keep);
+        // Invalid inert metadata on a non-watch page rebuilds normally.
+        assert_eq!(history_entry_action(&Route::Home, None, true, false, PausedPage, false), RebuildPlay);
+        // Valid placeholders: deferred/automatic keep them; paused materializes Watch ones.
+        assert_eq!(history_entry_action(&video, Some(InertKind::PendingOpen), true, false, Deferred, false), KeepInert);
+        assert_eq!(history_entry_action(&video, Some(InertKind::Restored), true, false, Automatic, false), KeepInert);
+        assert_eq!(
+            history_entry_action(&video, Some(InertKind::Restored), true, false, PausedPage, false),
+            MaterializeInert(InertKind::Restored)
+        );
+        assert_eq!(
+            history_entry_action(&video, Some(InertKind::PendingOpen), true, false, PausedPage, false),
+            MaterializeInert(InertKind::PendingOpen)
+        );
+        assert_eq!(history_entry_action(&video, Some(InertKind::Restored), true, false, PausedPage, true), KeepInert);
+        assert_eq!(history_entry_action(&Route::Shorts(Some("short".into())), Some(InertKind::PendingOpen), true, false, PausedPage, false), KeepInert);
+    }
+
+    #[::core::prelude::v1::test]
+    fn first_activation_and_displaced_restore_pause_policy() {
+        use crate::store::VideoOpenMode::{Automatic, Deferred, PausedPage};
+        let video = watch("videoid1234", Some("PL1"), Some(42.0));
+        // First activation of an unbuilt Watch tab prepares paused only in paused mode.
+        assert!(activation_prepares_paused(PausedPage, &video, None, false, true));
+        assert!(!activation_prepares_paused(Automatic, &video, None, false, true));
+        assert!(!activation_prepares_paused(Deferred, &video, None, false, true));
+        // Reusing an already loaded page never prepares again.
+        assert!(!activation_prepares_paused(PausedPage, &video, None, false, false));
+        // A stale shared/independent rebuild follows the saved pause state; an
+        // evicted paused tab reloads paused, a playing tab reloads playing.
+        assert!(activation_prepares_paused(Automatic, &video, Some(true), true, false));
+        assert!(!activation_prepares_paused(PausedPage, &video, Some(false), true, false));
+        assert!(activation_prepares_paused(PausedPage, &video, None, true, false));
+        // Shorts and non-Watch routes never become paused watch pages.
+        assert!(!activation_prepares_paused(PausedPage, &Route::Shorts(None), None, true, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn explicit_play_on_duplicate_video_ids_releases_or_restarts_the_shared_engine() {
+        assert_eq!(same_video_play_action(false, false, true), SameVideoPlayAction::Unpause);
+        assert_eq!(same_video_play_action(false, false, false), SameVideoPlayAction::KeepPlaying);
+        assert_eq!(same_video_play_action(true, false, true), SameVideoPlayAction::Restart);
+        assert_eq!(same_video_play_action(false, true, true), SameVideoPlayAction::Restart);
     }
 
     #[::core::prelude::v1::test]
@@ -1310,12 +1451,39 @@ pub fn confirm(title: &str, body: &str, confirm: &str, window: &mut Window, cx: 
 // ───────────────────────── AppView ─────────────────────────
 
 /// Why a video route is being opened. Ordinary opens respect the
-/// "Play videos automatically when opened" preference; explicit playback and
-/// next-video / Next / Previous continuation never wait on that preference.
+/// "When opening a video" preference; explicit playback and next-video / Next /
+/// Previous / playlist Play All continuation never wait on that preference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlaybackIntent {
     Ordinary,
     ExplicitPlay,
+}
+
+/// What an ordinary Watch route open should do under the `#159` preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrdinaryOpenMode {
+    Play,
+    PausedPage,
+    Placeholder,
+}
+
+/// What activating an inert Watch placeholder should do (#159).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InertActivation {
+    KeepPlaceholder,
+    MaterializePaused,
+    MaterializeRestoredPaused,
+}
+
+/// What a back/forward Watch history entry should do under the current mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryTargetAction {
+    Keep,
+    ConvertToPlaceholder,
+    RebuildPlay,
+    RebuildPaused,
+    KeepInert,
+    MaterializeInert(InertKind),
 }
 
 /// What an inert video placeholder represents. Both kinds are indistinguishable
@@ -1328,20 +1496,63 @@ pub(crate) enum InertKind {
     PendingOpen,
 }
 
-fn watch_open_waits(play_automatically: bool, intent: PlaybackIntent) -> bool {
-    !play_automatically && intent == PlaybackIntent::Ordinary
+fn ordinary_open_mode(mode: store::VideoOpenMode, intent: PlaybackIntent) -> OrdinaryOpenMode {
+    if intent == PlaybackIntent::ExplicitPlay {
+        return OrdinaryOpenMode::Play;
+    }
+    match mode {
+        store::VideoOpenMode::Automatic => OrdinaryOpenMode::Play,
+        store::VideoOpenMode::PausedPage => OrdinaryOpenMode::PausedPage,
+        store::VideoOpenMode::Deferred => OrdinaryOpenMode::Placeholder,
+    }
+}
+
+fn route_open_mode(route: &Route, mode: store::VideoOpenMode, intent: PlaybackIntent) -> OrdinaryOpenMode {
+    if !matches!(route, Route::Watch { .. }) {
+        return OrdinaryOpenMode::Play;
+    }
+    ordinary_open_mode(mode, intent)
 }
 
 fn watch_open_inert(
     route: &Route,
-    play_automatically: bool,
+    mode: store::VideoOpenMode,
+    session_pending: bool,
     intent: PlaybackIntent,
     key: impl FnOnce() -> String,
 ) -> Option<InertTab> {
-    if !matches!(route, Route::Watch { .. }) || !watch_open_waits(play_automatically, intent) {
+    if !matches!(route, Route::Watch { .. }) || intent == PlaybackIntent::ExplicitPlay {
         return None;
     }
-    InertTab::pending(route, key())
+    // While the restore prompt is unresolved every mode keeps the #148/#150 inert
+    // guard; deferred mode keeps the placeholder after the prompt is answered too.
+    if session_pending || mode == store::VideoOpenMode::Deferred {
+        InertTab::pending(route, key())
+    } else {
+        None
+    }
+}
+
+/// Whether opening a new tab starts as an inert placeholder. Shared with the
+/// notification background-tab path so #157 tabs stay unbuilt until activated.
+fn new_tab_pending_inert(
+    route: &Route,
+    mode: store::VideoOpenMode,
+    session_pending: bool,
+    from_notification: bool,
+    key: impl FnOnce() -> String,
+) -> Option<InertTab> {
+    match route {
+        Route::Watch { .. } if session_pending || mode == store::VideoOpenMode::Deferred => {
+            InertTab::pending(route, key())
+        }
+        Route::Shorts(Some(_))
+            if from_notification && (session_pending || mode == store::VideoOpenMode::Deferred) =>
+        {
+            InertTab::pending(route, key())
+        }
+        _ => None,
+    }
 }
 
 /// Validates and sanitizes a startup watch deep link before creating its inert
@@ -1351,16 +1562,109 @@ fn watch_open_inert(
 fn watch_start_inert(
     start: &Route,
     session_pending: bool,
-    play_automatically: bool,
+    mode: store::VideoOpenMode,
 ) -> Option<(Route, InertTab)> {
     let Route::Watch { id, playlist, start: timestamp } = start else { return None };
-    if !(session_pending || !play_automatically) || !crate::session::valid_video_id(id) {
+    if !(session_pending || mode == store::VideoOpenMode::Deferred)
+        || !crate::session::valid_video_id(id)
+    {
         return None;
     }
     let playlist = playlist.clone().filter(|p| crate::session::valid_playlist_id(p));
     let route = Route::Watch { id: id.clone(), playlist, start: *timestamp };
     let inert = InertTab::pending(&route, "pending-start-link".into())?;
     Some((route, inert))
+}
+
+/// Activation of an inert tab materializes it only in paused-page mode, for a
+/// Watch route, and only after a pending restore prompt is resolved. Automatic
+/// keeps the existing restored/#150 placeholder behavior; deferred always keeps it.
+fn inert_activation(
+    mode: store::VideoOpenMode,
+    session_pending: bool,
+    route: &Route,
+    kind: InertKind,
+) -> InertActivation {
+    if session_pending
+        || mode != store::VideoOpenMode::PausedPage
+        || !matches!(route, Route::Watch { .. })
+    {
+        return InertActivation::KeepPlaceholder;
+    }
+    match kind {
+        InertKind::Restored => InertActivation::MaterializeRestoredPaused,
+        InertKind::PendingOpen => InertActivation::MaterializePaused,
+    }
+}
+
+/// Whether activating/reloading a Watch tab should prepare the page paused.
+/// Saved displaced/evicted pause intent wins; otherwise only a first activation
+/// (missing page/unbuilt tab) or a stale rebuild in paused-page mode prepares paused.
+fn activation_prepares_paused(
+    mode: store::VideoOpenMode,
+    route: &Route,
+    saved_paused: Option<bool>,
+    rebuilding: bool,
+    missing_page: bool,
+) -> bool {
+    if !matches!(route, Route::Watch { .. }) {
+        return false;
+    }
+    if let Some(paused) = saved_paused {
+        return paused;
+    }
+    mode == store::VideoOpenMode::PausedPage && (rebuilding || missing_page)
+}
+
+fn history_entry_action(
+    route: &Route,
+    inert: Option<InertKind>,
+    entry_had_inert: bool,
+    cur_playing_matches: bool,
+    mode: store::VideoOpenMode,
+    session_pending: bool,
+) -> HistoryTargetAction {
+    let invalid_inert = entry_had_inert && inert.is_none();
+    if let Some(kind) = inert {
+        if !session_pending && mode == store::VideoOpenMode::PausedPage && matches!(route, Route::Watch { .. }) {
+            return HistoryTargetAction::MaterializeInert(kind);
+        }
+        return HistoryTargetAction::KeepInert;
+    }
+    if matches!(route, Route::Watch { .. }) && (!cur_playing_matches || invalid_inert) {
+        if session_pending || mode == store::VideoOpenMode::Deferred {
+            return HistoryTargetAction::ConvertToPlaceholder;
+        }
+        return match mode {
+            store::VideoOpenMode::Automatic => HistoryTargetAction::RebuildPlay,
+            store::VideoOpenMode::PausedPage => HistoryTargetAction::RebuildPaused,
+            store::VideoOpenMode::Deferred => HistoryTargetAction::ConvertToPlaceholder,
+        };
+    }
+    if invalid_inert {
+        HistoryTargetAction::RebuildPlay
+    } else {
+        HistoryTargetAction::Keep
+    }
+}
+
+/// Explicit Play on a placeholder whose video is already loaded in the shared
+/// engine must release/restart it even when the ID matches another tab's page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SameVideoPlayAction {
+    KeepPlaying,
+    Unpause,
+    Restart,
+}
+
+fn same_video_play_action(eof: bool, has_error: bool, paused: bool) -> SameVideoPlayAction {
+    if eof || has_error {
+        SameVideoPlayAction::Restart
+    } else if paused {
+        SameVideoPlayAction::Unpause
+    } else {
+        SameVideoPlayAction::KeepPlaying
+    }
 }
 
 fn next_pending_key(counter: &mut u64) -> String {
@@ -1456,6 +1760,26 @@ impl InertTab {
     }
 }
 
+/// Restored descriptor launch state shared by explicit Play and paused-page
+/// materialization: ledger position, duration clamp and near-end Replay flag.
+fn restored_launch(inert: &InertTab) -> (VideoItem, Option<f64>, bool) {
+    let duration_hint = store::restored_duration_hint(&inert.video_id);
+    let action = crate::session::restore_action(store::ledger_position(&inert.video_id), duration_hint, false);
+    let (start, replay_at_end) = match action {
+        crate::session::RestoreAction::Start => (Some(0.0), false),
+        crate::session::RestoreAction::Seek(t) => (Some(t), false),
+        crate::session::RestoreAction::ReplayAtEnd(t) => (Some(t), true),
+    };
+    let video = VideoItem {
+        id: inert.video_id.clone(),
+        title: inert.display_title(),
+        thumbnail: innertube::default_thumb(&inert.video_id),
+        duration_secs: duration_hint.map(|d| d.ceil() as u64),
+        ..Default::default()
+    };
+    (video, start, replay_at_end)
+}
+
 /// A page in a tab's back/forward history, including whether it was an inert
 /// pending/restored placeholder so returning to it never infers pending state
 /// from the player or starts a video unexpectedly.
@@ -1501,7 +1825,9 @@ struct TabPlayback {
     id: String,
     queue: Vec<crate::api::types::VideoItem>,
     queue_pos: Option<usize>,
-    time: f64,
+    /// Known position, including explicit zero. `None` keeps the tab's route
+    /// timestamp or restored ledger position policy on reactivation.
+    time: Option<f64>,
     paused: bool,
 }
 
@@ -1511,8 +1837,8 @@ struct DisplacedRestore {
     queue: Vec<crate::api::types::VideoItem>,
     queue_pos: Option<usize>,
     /// Raw position including zero; passed explicitly so near-start resume
-    /// filtering is not reapplied.
-    start: f64,
+    /// filtering is not reapplied. `None` leaves the route timestamp/ledger alone.
+    start: Option<f64>,
     paused: bool,
 }
 
@@ -1524,9 +1850,17 @@ fn displaced_tab_restore(route: &Route, playback: Option<&TabPlayback>) -> Optio
     Some(DisplacedRestore {
         queue: pb.queue.clone(),
         queue_pos: pb.queue_pos,
-        start: pb.time.max(0.0),
+        start: pb.time.map(|time| time.max(0.0)),
         paused: pb.paused,
     })
+}
+
+/// Applies a displaced tab's saved position to its route. A known raw zero/deep
+/// position overrides the route timestamp; an unknown position preserves it.
+fn apply_displaced_start(route: &mut Route, restore: &DisplacedRestore) {
+    if let (Route::Watch { start, .. }, Some(saved)) = (route, restore.start) {
+        *start = Some(saved);
+    }
 }
 
 /// Whether leaving a watch page for an inert pending destination must stop the
@@ -2304,7 +2638,7 @@ impl AppView {
             id: v.id.clone(),
             queue: pl.queue.clone(),
             queue_pos: pl.queue_pos,
-            time: pl.time,
+            time: pl.tab_playback_position(),
             paused: pl.paused,
         });
         self.tabs[self.active_tab].playback = playback;
@@ -2583,19 +2917,19 @@ impl AppView {
         let session_pending = loaded_session.offerable().cloned();
         let session_generation = loaded_session.snapshot().map(|s| s.generation).unwrap_or(0);
         let settings = store::settings_snapshot();
-        let play_automatically = settings.play_videos_automatically_when_opened;
+        let open_mode = settings.video_open_mode;
         // A startup deep link is staged inert alongside a pending session:
-        // no WatchPage/player/media fetch during restoration. With
-        // play-on-open off, an ordinary startup link is pending until Play while
-        // preserving its timestamp in memory.
-        let (start, start_inert) = match watch_start_inert(&start, session_pending.is_some(), play_automatically) {
+        // no WatchPage/player/media fetch during restoration. With deferred mode,
+        // an ordinary startup link is pending until Play while preserving its
+        // timestamp in memory; paused-page mode builds the normal page paused.
+        let (start, start_inert) = match watch_start_inert(&start, session_pending.is_some(), open_mode) {
             Some((route, inert)) => (route, Some(inert)),
             None => (start, None),
         };
         crate::perf::mark("app shell");
         let page = match &start_inert {
             Some(inert) => Self::inert_page(inert, cx),
-            None => build_page(&start, window, cx),
+            None => build_page_for_open(&start, open_mode, PlaybackIntent::Ordinary, window, cx),
         };
         super::history::refresh_current(cx, false);
         crate::ui::notifications::sync_badge(cx, false);
@@ -2992,16 +3326,35 @@ impl AppView {
         self.history = selected.history;
         self.forward = selected.forward;
         self.inert = selected.inert.clone();
-        self.page = if let Some(inert) = &self.inert {
-            Self::inert_page(inert, cx)
-        } else if let Some(page) = selected.page {
-            page
-        } else {
-            build_page(&self.route, window, cx)
-        };
-        if self.independent_tab_playback && self.inert.is_none() {
-            if self.tabs[active_tab].player.is_some() {
+        let mode = store::settings_snapshot().video_open_mode;
+        let activation = self
+            .inert
+            .as_ref()
+            .map(|inert| inert_activation(mode, false, &inert.route(), inert.kind))
+            .unwrap_or(InertActivation::KeepPlaceholder);
+        if activation != InertActivation::KeepPlaceholder {
+            let inert = self.inert.take().expect("inert activation has a descriptor");
+            if self.independent_tab_playback {
                 self.activate_tab_player(active_tab, cx);
+            }
+            self.materialize_active_inert(&inert, activation, window, cx);
+        } else {
+            self.page = if let Some(inert) = &self.inert {
+                Self::inert_page(inert, cx)
+            } else if let Some(page) = selected.page {
+                if let Ok(watch) = page.clone().downcast::<watch::WatchPage>() {
+                    watch.update(cx, |page, cx| page.ensure_loaded(cx));
+                }
+                page
+            } else if matches!(self.route, Route::Watch { .. }) && mode == store::VideoOpenMode::PausedPage {
+                build_page_with_pause(&self.route, true, window, cx)
+            } else {
+                build_page(&self.route, window, cx)
+            };
+            if self.independent_tab_playback && self.inert.is_none() {
+                if self.tabs[active_tab].player.is_some() {
+                    self.activate_tab_player(active_tab, cx);
+                }
             }
         }
         if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
@@ -3082,17 +3435,81 @@ impl AppView {
         self.history = selected.history;
         self.forward = selected.forward;
         self.inert = selected.inert.clone();
-        self.page = if let Some(inert) = &self.inert {
-            Self::inert_page(inert, cx)
-        } else if let Some(page) = selected.page {
-            page
+        let mode = store::settings_snapshot().video_open_mode;
+        let activation = self
+            .inert
+            .as_ref()
+            .map(|inert| inert_activation(mode, false, &inert.route(), inert.kind))
+            .unwrap_or(InertActivation::KeepPlaceholder);
+        if activation != InertActivation::KeepPlaceholder {
+            let inert = self.inert.take().expect("inert activation has a descriptor");
+            if self.independent_tab_playback {
+                self.activate_tab_player(self.active_tab, cx);
+            }
+            self.materialize_active_inert(&inert, activation, window, cx);
         } else {
-            build_page(&self.route, window, cx)
-        };
+            self.page = if let Some(inert) = &self.inert {
+                Self::inert_page(inert, cx)
+            } else if let Some(page) = selected.page {
+                if let Ok(watch) = page.clone().downcast::<watch::WatchPage>() {
+                    watch.update(cx, |page, cx| page.ensure_loaded(cx));
+                }
+                page
+            } else if matches!(self.route, Route::Watch { .. }) && mode == store::VideoOpenMode::PausedPage {
+                build_page_with_pause(&self.route, true, window, cx)
+            } else {
+                build_page(&self.route, window, cx)
+            };
+        }
         window.set_window_title(&format!("{} - RustTube", self.route.title()));
         window.focus(&self.focus, cx);
         self.publish_pending_media(cx);
         cx.notify();
+    }
+
+    /// Pre-initializes the active player for a restored paused page exactly once.
+    /// The following normal page construction sees the same video loaded and
+    /// reuses it without a second preparation.
+    fn prepare_restored_paused(&mut self, inert: &InertTab, cx: &mut Context<Self>) {
+        let (video, start, replay_at_end) = restored_launch(inert);
+        let pl = player(cx);
+        pl.update(cx, |p, cx| {
+            p.reset_queue();
+            p.play_restored_paused(video, start, replay_at_end, cx);
+        });
+    }
+
+    /// Turns the active inert placeholder into a prepared paused page. The caller
+    /// has already selected the tab and bound its independent player when needed.
+    fn materialize_active_inert(
+        &mut self,
+        inert: &InertTab,
+        activation: InertActivation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let route = match activation {
+            InertActivation::MaterializeRestoredPaused => {
+                self.prepare_restored_paused(inert, cx);
+                Route::Watch { id: inert.video_id.clone(), playlist: inert.playlist.clone(), start: None }
+            }
+            InertActivation::MaterializePaused => inert.route(),
+            InertActivation::KeepPlaceholder => return,
+        };
+        self.route = route.clone();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.route = route.clone();
+            tab.inert = None;
+            tab.playback = None;
+        }
+        self.inert = None;
+        crate::ui::slot::clear_slot(cx);
+        self.page = match activation {
+            InertActivation::MaterializeRestoredPaused => build_page(&route, window, cx),
+            InertActivation::MaterializePaused => build_page_with_pause(&route, true, window, cx),
+            InertActivation::KeepPlaceholder => unreachable!(),
+        };
+        self.note_video_page();
     }
 
     /// Explicit Play launch path shared by placeholder click, keyboard, and media controls.
@@ -3118,20 +3535,7 @@ impl AppView {
     }
 
     fn play_restored_inert(&mut self, inert: InertTab, window: &mut Window, cx: &mut Context<Self>) {
-        let duration_hint = store::restored_duration_hint(&inert.video_id);
-        let action = crate::session::restore_action(store::ledger_position(&inert.video_id), duration_hint, false);
-        let (start, replay_at_end) = match action {
-            crate::session::RestoreAction::Start => (Some(0.0), false),
-            crate::session::RestoreAction::Seek(t) => (Some(t), false),
-            crate::session::RestoreAction::ReplayAtEnd(t) => (Some(t), true),
-        };
-        let video = VideoItem {
-            id: inert.video_id.clone(),
-            title: inert.display_title(),
-            thumbnail: innertube::default_thumb(&inert.video_id),
-            duration_secs: duration_hint.map(|d| d.ceil() as u64),
-            ..Default::default()
-        };
+        let (video, start, replay_at_end) = restored_launch(&inert);
         let pl = player(cx);
         pl.update(cx, |p, cx| {
             p.reset_queue();
@@ -3161,6 +3565,33 @@ impl AppView {
         // WatchPage::new decides whether to call Player::play or seek the same
         // video, with the original history preserved for Back/Forward.
         let route = inert.route();
+        if let Route::Watch { id, start, .. } = &route {
+            let pl = player(cx);
+            let same_video = pl.read(cx).video.as_ref().is_some_and(|v| v.id == *id);
+            if same_video {
+                // Duplicate video ID across tabs: explicit Play must release a
+                // prepared paused engine, restart an ended/errored one, or keep a
+                // playing engine going rather than looking like a no-op.
+                let p = pl.read(cx);
+                let action = same_video_play_action(p.eof, p.error.is_some(), p.paused);
+                let current = p.video.clone();
+                pl.update(cx, |p, cx| {
+                    match action {
+                        SameVideoPlayAction::KeepPlaying => {}
+                        SameVideoPlayAction::Unpause => {
+                            p.set_paused(false, cx);
+                        }
+                        SameVideoPlayAction::Restart => {
+                            if let Some(video) = current {
+                                p.reset_queue();
+                                p.play(video, *start, cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        }
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.route = route.clone();
             tab.inert = None;
@@ -3719,19 +4150,26 @@ impl AppView {
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
         }
         // While a restore prompt is still pending, an arriving link also stays
-        // inert until the user decides (#150), even with play-on-open enabled.
-        let play_automatic = store::settings_snapshot().play_videos_automatically_when_opened && self.session_pending.is_none();
+        // inert until the user decides (#150). Deferred mode keeps the placeholder
+        // until Play; paused-page mode prepares the page paused when current.
+        let open_mode = store::settings_snapshot().video_open_mode;
         let was_explicit_miniplayer = self.explicit_miniplayer;
         let pending_inert = {
             let next_key = &mut self.next_inert_key;
-            watch_open_inert(&route, play_automatic, intent, || next_pending_key(next_key))
+            watch_open_inert(
+                &route,
+                open_mode,
+                self.session_pending.is_some(),
+                intent,
+                || next_pending_key(next_key),
+            )
         };
         let destination_pending = pending_inert.as_ref().is_some_and(|i| i.kind == InertKind::PendingOpen);
-        // Ordinary opens with play-on-open off build only the inert placeholder:
-        // no WatchPage, player, stream resolution or loadfile.
+        // Deferred opens build only the inert placeholder: no WatchPage, player,
+        // stream resolution or loadfile. Paused-page opens prepare the normal page.
         let page = match &pending_inert {
             Some(inert) => Self::inert_page(inert, cx),
-            None => build_page(&route, window, cx),
+            None => build_page_for_open(&route, open_mode, intent, window, cx),
         };
         let old_route = std::mem::replace(&mut self.route, route);
         let old_page = std::mem::replace(&mut self.page, page);
@@ -3821,14 +4259,16 @@ impl AppView {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let play_automatic = store::settings_snapshot().play_videos_automatically_when_opened && self.session_pending.is_none();
+        let open_mode = store::settings_snapshot().video_open_mode;
         let pending_inert = {
             let next_key = &mut self.next_inert_key;
-            if from_notification && !play_automatic && matches!(&route, Route::Shorts(Some(_))) {
-                InertTab::pending(&route, next_pending_key(next_key))
-            } else {
-                watch_open_inert(&route, play_automatic, PlaybackIntent::Ordinary, || next_pending_key(next_key))
-            }
+            new_tab_pending_inert(
+                &route,
+                open_mode,
+                self.session_pending.is_some(),
+                from_notification,
+                || next_pending_key(next_key),
+            )
         };
         let mut tab = Tab::new(id, route, false);
         tab.inert = pending_inert;
@@ -3862,11 +4302,18 @@ impl AppView {
         if index >= self.tabs.len() || index == self.active_tab {
             return;
         }
+        let open_mode = store::settings_snapshot().video_open_mode;
         let old_route = self.route.clone();
         let old_was_inert = self.inert.is_some();
         let was_explicit_miniplayer = self.explicit_miniplayer;
         let next = self.tabs[index].clone();
-        let next_pending = next.inert.as_ref().is_some_and(|i| i.kind == InertKind::PendingOpen);
+        let activation = next
+            .inert
+            .as_ref()
+            .map(|inert| inert_activation(open_mode, self.session_pending.is_some(), &inert.route(), inert.kind))
+            .unwrap_or(InertActivation::KeepPlaceholder);
+        let will_materialize = activation != InertActivation::KeepPlaceholder;
+        let next_pending = !will_materialize && next.inert.as_ref().is_some_and(|i| i.kind == InertKind::PendingOpen);
         cx.set_global(OpenMenu(None));
         crate::player::preview::stop(cx);
         crate::ui::image_cache::on_navigate(cx);
@@ -3896,7 +4343,7 @@ impl AppView {
                     id: v.id.clone(),
                     queue: pl.queue.clone(),
                     queue_pos: pl.queue_pos,
-                    time: pl.time,
+                    time: pl.tab_playback_position(),
                     paused: pl.paused,
                 });
             }
@@ -3927,23 +4374,47 @@ impl AppView {
         // and show the other one
         self.active_tab = index;
         if let Some(inert) = next.inert.clone() {
-            // Restored/playlist/pending placeholder: no player allocation or media fetch.
-            self.inert = Some(inert.clone());
-            self.route = next.route;
+            if !will_materialize {
+                // Restored/playlist/pending placeholder: no player allocation or media fetch.
+                self.inert = Some(inert.clone());
+                self.route = next.route;
+                self.history = next.history;
+                self.forward = next.forward;
+                if inert.kind == InertKind::PendingOpen {
+                    self.tabs[index].playback = None;
+                }
+                self.page = match next.page.clone() {
+                    Some(page) => page,
+                    None => {
+                        let page = Self::inert_page(&inert, cx);
+                        self.tabs[index].page = Some(page.clone());
+                        page
+                    }
+                };
+                crate::ui::slot::clear_slot(cx);
+                window.set_window_title(&format!("{} - RustTube", self.route.title()));
+                window.focus(&self.focus, cx);
+                self.publish_pending_media(cx);
+                self.capture_session_snapshot(cx);
+                cx.notify();
+                return;
+            }
+            // Paused-page mode activates the selected restored/pending Watch tab
+            // lazily: bind its independent player first, then materialize paused.
+            if self.independent_tab_playback {
+                self.activate_tab_player(index, cx);
+            }
+            self.route = next.route.clone();
             self.history = next.history;
             self.forward = next.forward;
-            if inert.kind == InertKind::PendingOpen {
-                self.tabs[index].playback = None;
+            self.materialize_active_inert(&inert, activation, window, cx);
+            if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+                exit_fullscreen(window, cx);
             }
-            self.page = match next.page.clone() {
-                Some(page) => page,
-                None => {
-                    let page = Self::inert_page(&inert, cx);
-                    self.tabs[index].page = Some(page.clone());
-                    page
-                }
-            };
-            crate::ui::slot::clear_slot(cx);
+            if !self.independent_tab_playback && !old_was_inert {
+                let new_route = self.route.clone();
+                self.stop_on_leave(&old_route, &new_route, cx);
+            }
             window.set_window_title(&format!("{} - RustTube", self.route.title()));
             window.focus(&self.focus, cx);
             self.publish_pending_media(cx);
@@ -3970,22 +4441,32 @@ impl AppView {
             }
             stale |= matches!(&self.route, Route::Shorts(_)) && playing.is_none();
         }
-        let mut restore_paused = false;
+        let mut saved_paused = None;
         if stale {
             // put back this displaced tab's queue and raw saved position
             // (including zero), carrying its intended pause state into the first load
             if let Some(restore) = displaced_tab_restore(&self.route, next.playback.as_ref()) {
-                player(cx).update(cx, |p, _| p.replace_queue(restore.queue, restore.queue_pos));
-                if let Route::Watch { start, .. } = &mut self.route {
-                    *start = Some(restore.start);
-                }
-                restore_paused = restore.paused;
+                player(cx).update(cx, |p, _| p.replace_queue(restore.queue.clone(), restore.queue_pos));
+                apply_displaced_start(&mut self.route, &restore);
+                saved_paused = Some(restore.paused);
             }
         }
+        let prepare_paused = activation_prepares_paused(
+            open_mode,
+            &self.route,
+            saved_paused,
+            stale,
+            next.page.is_none(),
+        );
         self.page = match next.page {
-            Some(p) if !stale => p,
+            Some(p) if !stale => {
+                if let Ok(watch_page) = p.clone().downcast::<watch::WatchPage>() {
+                    watch_page.update(cx, |page, cx| page.ensure_loaded(cx));
+                }
+                p
+            }
             _ => {
-                if restore_paused {
+                if prepare_paused {
                     build_page_with_pause(&self.route.clone(), true, window, cx)
                 } else {
                     build_page(&self.route.clone(), window, cx)
@@ -4045,7 +4526,7 @@ impl AppView {
                     id: video.id.clone(),
                     queue: playback.queue.clone(),
                     queue_pos: playback.queue_pos,
-                    time: playback.time,
+                    time: playback.tab_playback_position(),
                     paused: playback.paused,
                 });
             }
@@ -4370,8 +4851,8 @@ impl AppView {
     }
 
     /// Restores a back/forward entry, preserving pending/restored placeholder
-    /// metadata and never auto-starting a watch page when play-on-open is off.
-    /// Returns the entry to push onto the opposite history stack.
+    /// metadata and applying the current opening mode when rebuilding a Watch
+    /// page. Returns the entry to push onto the opposite history stack.
     fn restore_history_entry(
         &mut self,
         entry: HistoryEntry,
@@ -4381,6 +4862,7 @@ impl AppView {
     ) -> HistoryEntry {
         crate::ui::slot::clear_slot(cx);
         crate::player::preview::stop(cx);
+        let mode = store::settings_snapshot().video_open_mode;
         let old_route = self.route.clone();
         let old_inert = self.inert.clone();
         let was_explicit_miniplayer = self.explicit_miniplayer;
@@ -4388,18 +4870,33 @@ impl AppView {
         let entry_had_inert = raw_inert.is_some();
         let mut dest_inert = validate_history_inert(raw_inert, &dest_route);
         let invalid_inert_metadata = entry_had_inert && dest_inert.is_none();
-        let play_automatic = store::settings_snapshot().play_videos_automatically_when_opened && self.session_pending.is_none();
         let cur_playing = player(cx).read(cx).video.as_ref().map(|v| v.id.clone());
-        let mut convert_to_pending = false;
-        let mut rebuild = invalid_inert_metadata && !matches!(dest_route, Route::Watch { .. });
-        if dest_inert.is_none() {
-            if let Route::Watch { id, .. } = &dest_route {
-                if cur_playing.as_deref() != Some(id.as_str()) || invalid_inert_metadata {
-                    if play_automatic {
-                        rebuild = true;
-                    } else {
-                        convert_to_pending = true;
-                    }
+        let cur_matches = matches!(&dest_route, Route::Watch { id, .. } if cur_playing.as_deref() == Some(id.as_str()));
+        let action = history_entry_action(
+            &dest_route,
+            dest_inert.as_ref().map(|i| i.kind),
+            entry_had_inert,
+            cur_matches,
+            mode,
+            self.session_pending.is_some(),
+        );
+        let (mut convert_to_pending, mut rebuild, mut rebuild_paused, mut materialize) =
+            (false, false, false, None);
+        match action {
+            HistoryTargetAction::Keep | HistoryTargetAction::KeepInert => {}
+            HistoryTargetAction::ConvertToPlaceholder => convert_to_pending = true,
+            HistoryTargetAction::RebuildPlay => rebuild = true,
+            HistoryTargetAction::RebuildPaused => {
+                rebuild = true;
+                rebuild_paused = true;
+            }
+            HistoryTargetAction::MaterializeInert(kind) => {
+                if let Some(inert) = dest_inert.take() {
+                    let activation = match kind {
+                        InertKind::Restored => InertActivation::MaterializeRestoredPaused,
+                        InertKind::PendingOpen => InertActivation::MaterializePaused,
+                    };
+                    materialize = Some((inert, activation));
                 }
             }
         }
@@ -4415,7 +4912,7 @@ impl AppView {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.route = self.route.clone();
             tab.inert = self.inert.clone();
-            if self.inert.is_some() {
+            if self.inert.is_some() || materialize.is_some() {
                 tab.playback = None;
             }
         }
@@ -4452,13 +4949,21 @@ impl AppView {
                 self.stop_shared_video(cx);
             }
         }
-        if let Some(inert) = self.inert.clone() {
+        if let Some((inert, activation)) = materialize {
+            self.materialize_active_inert(&inert, activation, window, cx);
+        } else if let Some(inert) = self.inert.clone() {
             if convert_to_pending || invalid_inert_metadata {
                 self.page = Self::inert_page(&inert, cx);
                 self.tabs[self.active_tab].page = Some(self.page.clone());
             }
         } else if rebuild {
-            self.page = build_page(&self.route.clone(), window, cx);
+            self.page = if rebuild_paused {
+                build_page_with_pause(&self.route.clone(), true, window, cx)
+            } else {
+                build_page(&self.route.clone(), window, cx)
+            };
+        } else if let Ok(watch_page) = self.page.clone().downcast::<watch::WatchPage>() {
+            watch_page.update(cx, |page, cx| page.ensure_loaded(cx));
         }
         if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
             toggle_fullscreen(window, cx);
@@ -7064,6 +7569,24 @@ fn build_page_with_pause(route: &Route, initially_paused: bool, window: &mut Win
             .new(|cx| watch::WatchPage::new_with_pause(id.clone(), playlist.clone(), *start, initially_paused, window, cx))
             .into(),
         _ => build_page(route, window, cx),
+    }
+}
+
+/// Builds an ordinary route open according to the "When opening a video"
+/// preference: paused-page mode prepares a normal Watch page paused; automatic
+/// and explicit playback build the ordinary playing page. Deferred placeholders
+/// are handled by the caller before this.
+fn build_page_for_open(
+    route: &Route,
+    mode: store::VideoOpenMode,
+    intent: PlaybackIntent,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    if route_open_mode(route, mode, intent) == OrdinaryOpenMode::PausedPage {
+        build_page_with_pause(route, true, window, cx)
+    } else {
+        build_page(route, window, cx)
     }
 }
 

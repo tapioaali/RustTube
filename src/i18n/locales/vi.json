@@ -171,8 +171,6 @@
   "Default speed": "Tốc độ mặc định",
   "Remember speed per channel": "Nhớ tốc độ theo từng kênh",
   "Autoplay next video": "Tự động phát video tiếp theo",
-  "Play videos automatically when opened": "Tự động phát video khi mở",
-  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Khi tắt, tab video mới mở sẽ hiển thị ảnh thu nhỏ và chờ nhấn Phát",
   "Resume where you left off": "Xem tiếp từ chỗ đã dừng",
   "Loop videos by default": "Mặc định lặp lại video",
   "Read further ahead": "Read further ahead",
@@ -1053,5 +1051,10 @@
   "Couldn't load more notifications.": "Không thể tải thêm thông báo.",
   "The inbox changed. Refresh to continue.": "Hộp thư đến đã thay đổi. Hãy làm mới trang để tiếp tục.",
   "No notifications": "Không có thông báo",
-  "You're all caught up.": "Bạn đã xem hết."
+  "You're all caught up.": "Bạn đã xem hết.",
+  "When opening a video": "Khi mở video",
+  "Play right away, load the page paused, or wait until you press Play": "Phát ngay, tải trang ở trạng thái tạm dừng hoặc chờ đến khi bạn nhấn Phát",
+  "Play automatically": "Tự động phát",
+  "Load video page without playing": "Tải trang video mà không phát",
+  "Load only when Play is pressed": "Chỉ tải khi nhấn Phát"
 }

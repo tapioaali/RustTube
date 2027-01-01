@@ -171,8 +171,6 @@
   "Default speed": "Velocidad predeterminada",
   "Remember speed per channel": "Recordar la velocidad por canal",
   "Autoplay next video": "Reproducir automáticamente el siguiente video",
-  "Play videos automatically when opened": "Reproducir videos automáticamente al abrirlos",
-  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Si está desactivado, una pestaña de video recién abierta muestra su miniatura y espera a Reproducir",
   "Resume where you left off": "Reanudar donde lo dejaste",
   "Loop videos by default": "Repetir videos de forma predeterminada",
   "Read further ahead": "Read further ahead",
@@ -1053,5 +1051,10 @@
   "Couldn't load more notifications.": "No se pudieron cargar más notificaciones.",
   "The inbox changed. Refresh to continue.": "La bandeja de entrada cambió. Actualiza la página para continuar.",
   "No notifications": "No hay notificaciones",
-  "You're all caught up.": "Estás al día."
+  "You're all caught up.": "Estás al día.",
+  "When opening a video": "Al abrir un video",
+  "Play right away, load the page paused, or wait until you press Play": "Reproducir de inmediato, cargar la página en pausa o esperar a que presiones Reproducir",
+  "Play automatically": "Reproducir automáticamente",
+  "Load video page without playing": "Cargar la página del video sin reproducir",
+  "Load only when Play is pressed": "Cargar solo al presionar Reproducir"
 }

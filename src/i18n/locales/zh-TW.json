@@ -171,8 +171,6 @@
   "Default speed": "默認速度",
   "Remember speed per channel": "記住各頻道的播放速度",
   "Autoplay next video": "自動播放下一段影片",
-  "Play videos automatically when opened": "開啟時自動播放影片",
-  "When off, a newly opened video tab shows its thumbnail and waits for Play": "關閉時，新開啟的影片分頁會顯示縮圖並等待按下播放",
   "Resume where you left off": "從上次停止的位置繼續播放",
   "Loop videos by default": "預設循環播放影片",
   "Read further ahead": "Read further ahead",
@@ -1053,5 +1051,10 @@
   "Couldn't load more notifications.": "無法載入更多通知。",
   "The inbox changed. Refresh to continue.": "收件匣已變更。請重新整理後繼續。",
   "No notifications": "沒有通知",
-  "You're all caught up.": "全部看完了。"
+  "You're all caught up.": "全部看完了。",
+  "When opening a video": "開啟影片時",
+  "Play right away, load the page paused, or wait until you press Play": "立即播放、以暫停狀態載入頁面，或等到按下播放",
+  "Play automatically": "自動播放",
+  "Load video page without playing": "載入影片頁面但不播放",
+  "Load only when Play is pressed": "僅在按下播放時載入"
 }

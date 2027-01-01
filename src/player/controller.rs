@@ -347,6 +347,17 @@ pub struct Player {
     restored_replay_at_end: bool,
     /// Raw restored launch offset awaiting duration resolution/clamping.
     restored_start: Option<f64>,
+    /// This load started paused for a prepared page or restored/evicted tab (#159);
+    /// its authoritative position stays in `prepared_position` until playback runs.
+    prepared_load: bool,
+    /// Launch/resume position of a prepared load, including an explicit zero.
+    /// `None` means the route/ledger policy still decides (for example while an
+    /// ordinary resume has not resolved yet or a live stream has no position).
+    prepared_position: Option<f64>,
+    /// The prepared load is still sitting where it was prepared and no explicit
+    /// Play has released it. Progress, ledger checkpoints, remote reporting and
+    /// SponsorBlock side effects stay dormant while this is true.
+    prepared_paused: bool,
     /// Stable identity for local-ledger checkpoint ownership arbitration.
     checkpoint_owner: u64,
     /// Ledger updated_at baseline/reference from this owner's last claim or write;
@@ -609,6 +620,9 @@ impl Player {
             show_stats: false,
             restored_replay_at_end: false,
             restored_start: None,
+            prepared_load: false,
+            prepared_position: None,
+            prepared_paused: false,
             checkpoint_owner: NEXT_CHECKPOINT_OWNER.fetch_add(1, AtomicOrdering::Relaxed),
             checkpoint_baseline: None,
         }
@@ -942,7 +956,12 @@ impl Player {
             m.set_flag("mute", self.muted || self.muted_by_sb);
             m.set_f64("speed", self.speed);
             if self.video.is_some() {
-                self.load_current(Some(self.time), true, cx);
+                let position = if self.prepared_load {
+                    self.prepared_position
+                } else {
+                    Some(self.time)
+                };
+                self.load_current(position, true, cx);
             }
         }
         toast(
@@ -1053,7 +1072,12 @@ impl Player {
                 self.frame_progress = None;
                 self.stale_recovery_tried = false;
                 let seek_completed = self.seeking;
-                if !self.loading && !self.buffering && self.error.is_none() && self.streams.is_some() {
+                if !self.loading
+                    && !self.buffering
+                    && self.error.is_none()
+                    && self.streams.is_some()
+                    && !self.prepared_paused
+                {
                     if let Some((action, started)) = self.playback_timing.take() {
                         eprintln!("[player] {action} to playback restart: {} ms", started.elapsed().as_millis());
                     }
@@ -1130,7 +1154,9 @@ impl Player {
                         // A pause property event from the outgoing file can still be
                         // queued while the next load is starting. The new load's
                         // initial pause was already chosen by play/play_paused.
-                        if !self.loading {
+                        // A stale unpause event must also not release a prepared page
+                        // before explicit Play.
+                        if !self.loading && !(self.prepared_paused && !b) {
                             self.update_paused(b);
                             self.frame_progress = None;
                         }
@@ -1219,6 +1245,16 @@ impl Player {
         let position = self.mpv.as_ref().and_then(|mpv| mpv.get_f64("time-pos")).unwrap_or(self.time);
         // a live stream has no start to loop back to (youtube.com offers no Loop there)
         let looping = self.loop_video && !live;
+        if self.prepared_paused {
+            // A prepared paused page that reaches its end (for example a restored
+            // near-end Replay) holds there without auto-advancing, reporting or
+            // releasing playback until explicit Play.
+            self.eof = true;
+            self.time = position;
+            self.sync_idle(cx);
+            cx.notify();
+            return;
+        }
         if live && self.live_rejoins < 5 {
             // A live HLS playlist can stop refreshing mid-stream (the URL
             // expired, a reload failed) and mpv reports the end. Ask YouTube
@@ -1510,6 +1546,11 @@ impl Player {
     }
 
     fn on_time(&mut self, cx: &mut Context<Self>) {
+        // A prepared paused page is open, but the viewer has not pressed Play yet:
+        // do not advance history/ledger checkpoints, remote reports or SponsorBlock.
+        if self.prepared_paused {
+            return;
+        }
         let t = self.time;
         if !self.loading && !self.paused && !self.buffering && !self.eof {
             if self.live_rejoins > 0 && self.streams_fetched_at.is_some_and(|st| st.elapsed() >= Duration::from_secs(30)) {
@@ -1617,6 +1658,12 @@ impl Player {
     }
 
     pub(crate) fn save_progress(&mut self, force: bool) {
+        // Opening a paused page records the watch-history entry in `history_add`,
+        // but must not write playback progress or the ledger before explicit Play:
+        // doing so could replace an existing resume position with 0 or a timestamp.
+        if self.prepared_paused {
+            return;
+        }
         if let Some(v) = &self.video {
             if self.time > 0.0 || (force && (self.playback_ready || self.last_progress_save > 0.0 || self.eof)) {
                 // the periodic save goes to a background thread; a forced one (switching
@@ -1688,6 +1735,11 @@ impl Player {
 
     /// Starts playing a video. Fetches streams, SponsorBlock segments and resumes progress.
     fn set_playback_ready(&mut self, ready: bool, cx: &mut Context<Self>) {
+        if ready {
+            // Playback has actually started; the live clock is now authoritative.
+            self.prepared_load = false;
+            self.prepared_position = None;
+        }
         if self.playback_ready != ready {
             self.playback_ready = ready;
             if !ready && self.foreground {
@@ -1695,6 +1747,14 @@ impl Player {
             }
             cx.emit(PlayerEvent::PlaybackReadyChanged);
         }
+    }
+
+    /// Position a displaced/evicted tab should restore. Prepared paused pages keep
+    /// their launch/resume position (including an explicit zero) while unresolved
+    /// ones return `None` so the route timestamp or restored ledger policy applies;
+    /// ordinary playback keeps its historical raw clock value.
+    pub(crate) fn tab_playback_position(&self) -> Option<f64> {
+        tab_position_for(self.video.is_some(), self.prepared_load, self.prepared_position, self.time)
     }
 
     /// Explicit Play from a restored/playlist descriptor. `start` is always passed
@@ -1707,9 +1767,25 @@ impl Player {
         self.restored_replay_at_end = replay_at_end;
     }
 
-    /// Ordinary resume of a displaced tab that was paused when it was left: the
-    /// initial pause is passed into the first loadfile so the outgoing file is
-    /// never unpaused and the returned video never starts and then pauses.
+    /// Restored-tab launch into the prepared paused state (#159): keeps ledger
+    /// clamping/near-end Replay semantics while passing `pause=yes` to the first
+    /// loadfile and never starting playback.
+    pub(crate) fn play_restored_paused(
+        &mut self,
+        video: VideoItem,
+        start: Option<f64>,
+        replay_at_end: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.play_with_pause(video, start, true, cx);
+        self.restored_start = start;
+        self.restored_replay_at_end = replay_at_end;
+    }
+
+    /// Ordinary resume of a displaced tab that was paused when it was left, or a
+    /// paused-page open (#159): the initial pause is passed into the first loadfile
+    /// so the outgoing file is never unpaused and the returned video never starts
+    /// and then pauses.
     pub(crate) fn play_paused(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
         self.play_with_pause(video, start, true, cx);
     }
@@ -1731,6 +1807,10 @@ impl Player {
         self.save_progress(true);
         self.finish_playback_history();
         self.release_checkpoint_owner();
+        let pause_plan = PausePlan::for_load(initial_pause);
+        self.prepared_load = initial_pause;
+        self.prepared_paused = initial_pause;
+        self.prepared_position = if initial_pause { start } else { None };
         let Some(mpv) = self.ensure_mpv(cx) else {
             self.video = Some(video);
             self.claim_checkpoint_owner(self.foreground);
@@ -1753,14 +1833,14 @@ impl Player {
         self.video = Some(video.clone());
         self.claim_checkpoint_owner(self.foreground);
         self.loading = true;
-        if initial_pause {
-            // A paused return must not clear the outgoing file's pause flag; the
-            // new file gets `pause=yes` in its loadfile options as well.
-            self.update_paused(true);
-        } else {
+        if pause_plan.unpause_before_stop {
             // a new video starts playing; pausing it while it loads is kept
             mpv.set_flag("pause", false);
             self.update_paused(false);
+        } else {
+            // A paused return must not clear the outgoing file's pause flag; the
+            // new file gets `pause=yes` in its loadfile options as well.
+            self.update_paused(true);
         }
         self.error = None;
         self.time = 0.0;
@@ -1786,7 +1866,7 @@ impl Player {
             cx.drop_image(old, None);
         }
         let _ = mpv.command(&["stop"]);
-        if initial_pause {
+        if pause_plan.pause_after_stop {
             mpv.set_flag("pause", true);
         }
         self.apply_ab_loop();
@@ -1904,6 +1984,13 @@ impl Player {
                             resume = clamped;
                             p.restored_replay_at_end = replay;
                         }
+                        if p.prepared_load {
+                            p.prepared_position = if live {
+                                None
+                            } else {
+                                Some(resume.unwrap_or(0.0).max(0.0))
+                            };
+                        }
                         p.caption = if s.captions_enabled {
                             p.streams.as_ref().and_then(|i| pick_caption(i, &s.captions_lang))
                         } else {
@@ -1986,7 +2073,7 @@ impl Player {
                     Ok(info) if info.is_live && info.hls_url.is_some() => {
                         p.streams = Some(Arc::new(info));
                         p.streams_fetched_at = Some(Instant::now());
-                        p.load_current(resume, false, cx);
+                        p.load_current(resume, true, cx);
                     }
                     _ => {
                         // the broadcast ended: carry on as a finished video
@@ -2009,7 +2096,7 @@ impl Player {
         let Some(id) = self.video.as_ref().map(|v| v.id.clone()) else { return };
         streams::invalidate(&id);
         let serial = self.load_serial;
-        let resume = (self.time > 1.0).then_some(self.time);
+        let resume = retry_start_position(self.prepared_load, self.prepared_position, self.time, 1.0);
         cx.spawn(async move |this, cx| {
             let res = blocking(move || streams::ytdlp_streams(&id)).await;
             let _ = this.update(cx, |p, cx| {
@@ -2022,7 +2109,7 @@ impl Player {
                             p.storyboard = info.storyboard.clone();
                         }
                         p.streams = Some(Arc::new(info));
-                        p.load_current(resume, false, cx);
+                        p.load_current(resume, true, cx);
                     }
                     Err(e) => {
                         p.loading = false;
@@ -2048,6 +2135,11 @@ impl Player {
         self.frame_progress = None;
         self.fps = 0.0;
         self.set_playback_ready(false, cx);
+        if self.prepared_load {
+            if let Some(t) = start {
+                self.prepared_position = Some(t.max(0.0));
+            }
+        }
         let (Some(mpv), Some(info)) = (self.mpv.clone(), self.streams.clone()) else { return };
         if let Some(("open", started)) = self.playback_timing {
             eprintln!("[player] open to stream selection: {} ms ({})", started.elapsed().as_millis(), info.source);
@@ -2321,7 +2413,7 @@ impl Player {
             store::update_settings(|s| s.default_quality = q);
         }
         self.quality = q;
-        let t = self.time;
+        let t = self.prepared_position.unwrap_or(self.time);
         self.load_current(Some(t), true, cx);
     }
 
@@ -2330,7 +2422,7 @@ impl Player {
             return;
         }
         self.audio_track = lang;
-        let t = self.time;
+        let t = self.prepared_position.unwrap_or(self.time);
         self.load_current(Some(t), true, cx);
     }
 
@@ -2340,7 +2432,7 @@ impl Player {
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
-        let t = self.time;
+        let t = self.prepared_position.unwrap_or(self.time);
         self.load_current(Some(t), true, cx);
     }
 
@@ -2516,6 +2608,10 @@ impl Player {
     }
 
     fn update_paused(&mut self, paused: bool) {
+        if !paused {
+            // Explicit Play (or mpv reporting playback) releases the prepared pause.
+            self.prepared_paused = false;
+        }
         if self.paused == paused {
             return;
         }
@@ -2569,6 +2665,9 @@ impl Player {
             self.set_seek_cache_target((t < end).then_some((t, end)));
         }
         self.time = t;
+        if self.prepared_load {
+            self.prepared_position = Some(t);
+        }
         if let Some(report) = &self.history_report {
             report.seek(t);
         }
@@ -2847,9 +2946,13 @@ impl Player {
         self.stale_recovery_tried = true;
         let is_live = self.streams.as_ref().is_some_and(|s| s.is_live);
         let resume = if is_live {
-            (self.duration > 0.0 && self.duration - self.time > 20.0).then_some(self.time)
+            if self.prepared_load {
+                self.prepared_position
+            } else {
+                (self.duration > 0.0 && self.duration - self.time > 20.0).then_some(self.time)
+            }
         } else {
-            (self.time > 0.5).then_some(self.time)
+            retry_start_position(self.prepared_load, self.prepared_position, self.time, 0.5)
         };
         let serial = self.load_serial;
         streams::invalidate(&id);
@@ -2866,7 +2969,7 @@ impl Player {
                     Ok(info) => {
                         p.streams = Some(Arc::new(info));
                         p.streams_fetched_at = Some(Instant::now());
-                        p.load_current(resume, false, cx);
+                        p.load_current(resume, true, cx);
                     }
                     Err(e) => {
                         p.loading = false;
@@ -3044,6 +3147,9 @@ impl Player {
         self.restored_replay_at_end = false;
         self.restored_start = None;
         self.finish_playback_history();
+        self.prepared_load = false;
+        self.prepared_position = None;
+        self.prepared_paused = false;
         self.release_checkpoint_owner();
         self.load_serial += 1;
         if let Some(m) = &self.mpv {
@@ -3681,6 +3787,51 @@ fn mpv_media_title_option(title: &str) -> String {
     format!("force-media-title=%{}%{title}", title.len())
 }
 
+/// Command ordering around the outgoing file's stop for the first load of a video.
+/// Paused opens leave the outgoing pause state untouched until after `stop`, then
+/// set it before `loadfile` (which also carries `pause=yes`); playing opens clear
+/// it before `stop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PausePlan {
+    unpause_before_stop: bool,
+    pause_after_stop: bool,
+}
+
+impl PausePlan {
+    fn for_load(initial_pause: bool) -> Self {
+        if initial_pause {
+            Self { unpause_before_stop: false, pause_after_stop: true }
+        } else {
+            Self { unpause_before_stop: true, pause_after_stop: false }
+        }
+    }
+}
+
+/// Start position to retry/recover a prepared load with: preserve the prepared
+/// position (including explicit zero) instead of deriving it from a clock that
+/// may not have moved yet.
+fn retry_start_position(prepared_load: bool, prepared_position: Option<f64>, time: f64, threshold: f64) -> Option<f64> {
+    if prepared_load {
+        prepared_position
+    } else {
+        (time > threshold).then_some(time)
+    }
+}
+
+/// Position a displaced/evicted tab should save. A prepared paused load uses its
+/// launch/resume position and stays `None` while unresolved so the route
+/// timestamp or ledger policy still decides; ordinary playback keeps its clock.
+fn tab_position_for(has_video: bool, prepared_load: bool, prepared_position: Option<f64>, time: f64) -> Option<f64> {
+    if !has_video {
+        return None;
+    }
+    if prepared_load {
+        prepared_position
+    } else {
+        Some(time)
+    }
+}
+
 /// Options passed to mpv's `loadfile`. `paused` is the initial pause state of
 /// this load, including paused tab returns, so a paused load never starts playing.
 fn loadfile_options(
@@ -3868,7 +4019,7 @@ mod media_title_tests {
 
 #[cfg(test)]
 mod loadfile_option_tests {
-    use super::loadfile_options;
+    use super::{PausePlan, loadfile_options, retry_start_position, tab_position_for};
 
     #[::core::prelude::v1::test]
     fn paused_first_load_passes_pause_yes_and_playing_load_passes_pause_no() {
@@ -3884,6 +4035,50 @@ mod loadfile_option_tests {
         assert!(playing.iter().any(|o| o == "pause=no"), "{playing:?}");
         assert!(playing.iter().any(|o| o == "start=12.5"), "{playing:?}");
         assert!(!playing.iter().any(|o| o == "pause=yes"), "{playing:?}");
+    }
+
+    #[::core::prelude::v1::test]
+    fn command_order_keeps_paused_loads_paused_and_playing_loads_unpaused() {
+        let paused = PausePlan::for_load(true);
+        assert!(!paused.unpause_before_stop, "paused open must not unpause the outgoing file first");
+        assert!(paused.pause_after_stop, "paused pause flag is set after stop and before loadfile");
+
+        let playing = PausePlan::for_load(false);
+        assert!(playing.unpause_before_stop);
+        assert!(!playing.pause_after_stop);
+    }
+
+    #[::core::prelude::v1::test]
+    fn retry_preserves_prepared_pause_and_position() {
+        // While a paused prepare is still loading/retrying, the start position is
+        // the chosen resume/deep-link position, including explicit zero.
+        let retry = retry_start_position(true, Some(42.0), 0.0, 1.0);
+        assert_eq!(retry, Some(42.0));
+        assert_eq!(retry_start_position(true, Some(0.0), 0.0, 1.0), Some(0.0));
+        assert_eq!(retry_start_position(true, None, 30.0, 1.0), None);
+        // Ordinary playback keeps the existing threshold behavior.
+        assert_eq!(retry_start_position(false, Some(99.0), 12.5, 1.0), Some(12.5));
+        assert_eq!(retry_start_position(false, None, 0.5, 1.0), None);
+        // The loadfile retry itself carries pause=yes and the preserved start.
+        let opts = loadfile_options(1.0, false, false, false, retry, true, None);
+        assert!(opts.iter().any(|o| o == "pause=yes"), "{opts:?}");
+        assert!(opts.iter().any(|o| o == "start=42"), "{opts:?}");
+        // An explicit Play pressed while loading clears self.paused, so the same
+        // retry path passes pause=no once the viewer asks for playback.
+        let playing = loadfile_options(1.0, false, false, false, retry, false, None);
+        assert!(playing.iter().any(|o| o == "pause=no"), "{playing:?}");
+    }
+
+    #[::core::prelude::v1::test]
+    fn displaced_tab_positions_keep_prepared_zero_and_unresolved_policy() {
+        assert_eq!(tab_position_for(false, true, Some(10.0), 0.0), None);
+        // Prepared page still resolving ordinary resume: leave the route/ledger policy.
+        assert_eq!(tab_position_for(true, true, None, 0.0), None);
+        // Prepared page with explicit zero/deep-link keeps that raw value.
+        assert_eq!(tab_position_for(true, true, Some(0.0), 0.0), Some(0.0));
+        assert_eq!(tab_position_for(true, true, Some(37.5), 0.0), Some(37.5));
+        // Ordinary playback keeps its historical raw clock including zero.
+        assert_eq!(tab_position_for(true, false, None, 0.0), Some(0.0));
     }
 }
 

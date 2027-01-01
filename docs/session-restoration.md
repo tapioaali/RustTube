@@ -57,12 +57,44 @@ remain separately bounded.
   a future reconciliation must verify session identity/playlist generation,
   preserve server order and duplicates, treat failures as failures rather than
   empty playlists, and keep manual opens from mutating membership.
-- **#148 play-on-open** adds `Settings::play_videos_automatically_when_opened`
-  (default on). When off, ordinary video opens create inert pending placeholders
-  (thumbnail, Play control, retained video ID/playlist/launch timestamp) without
-  constructing a `WatchPage`, resolving streams or loading mpv until explicit
-  Play. Pending state is tab/history metadata, not inferred from `Player.video`.
-  Restored descriptors keep the dedicated explicit Play path
-  (`play_restored_tab`, ledger/clamp/replay rules) regardless of the ordinary
-  open policy; next-video, queue, Next/Previous and explicit playlist playback
-  remain explicit continuations and are not intercepted.
+- **#148 play-on-open** originally added the binary
+  `Settings::play_videos_automatically_when_opened` preference. Deferred opens
+  create inert pending placeholders (thumbnail, Play control, retained video
+  ID/playlist/launch timestamp) without constructing a `WatchPage`, resolving
+  streams or loading mpv until explicit Play. Pending state is tab/history
+  metadata, not inferred from `Player.video`. Pending Play paths keep the
+  dedicated restored ledger/clamp/replay rules (`play_restored_tab`) and
+  ordinary pending resume rules; next-video, queue, Next/Previous and explicit
+  playlist playback remain explicit continuations and are not intercepted.
+- **#159 paused-page loading** replaces the binary preference with
+  `Settings::video_open_mode`: `automatic` (play immediately, the default for a
+  missing preference), `paused-page` (load the normal watch page, metadata,
+  description, recommendations and lazy comments with a usable paused player and
+  prepared media where supported), or `deferred` (the #148 thumbnail-only
+  placeholder). Loading migrates the legacy boolean without changing current
+  behavior: `true -> automatic`, `false -> deferred`; paused-page is opt-in. The
+  new enum value wins over a conflicting legacy boolean, malformed neighboring
+  fields are still salvaged one by one, and serialization writes only
+  `video_open_mode`. Both the JSON settings file and legacy database settings go
+  through `settings_from_value`. `autoplay_next` remains independent.
+  Ordinary foreground/startup Watch opens obey the mode. In paused-page mode,
+  background, playlist, restored and notification tabs stay lightweight until
+  first activated (notification background video/Shorts tabs still never switch
+  or activate, #157). Activating a restored/pending Watch placeholder after the
+  restore prompt is resolved materializes only that tab paused, preserving
+  playlist context, deep-link timestamps, restored ledger position/clamp and
+  near-end Replay semantics; inactive placeholders remain inert. Shared
+  displacement and independent engine eviction/restore carry pause intent and
+  the explicit prepared position (including raw zero; unresolved positions keep
+  the route timestamp/ledger policy) without double preparation. Explicit Play,
+  playlist Play All/Shuffle and ended/queue continuations still play normally.
+  Prepared loads pass `pause=yes` into the first `loadfile`, keep the pause
+  through retry/fallback/stale-stream/renderer recovery and ignore stale unpause
+  events until explicit Play. Pending media-session metadata is cleared when a
+  paused page takes over the selected tab. Hover stream prefetch remains
+  automatic-only; autoplay-next prefetch warming waits for actual playback in
+  paused-page mode while the candidate is still computed and honored at end.
+  History side effects are deliberate: preparing a paused page records/refreshes
+  the watch-history metadata entry, but progress/ledger writes, remote playback
+  reports and SponsorBlock actions stay dormant until explicit Play, so an
+  existing resume position cannot be overwritten during preparation.
