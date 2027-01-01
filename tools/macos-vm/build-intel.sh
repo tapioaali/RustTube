@@ -127,7 +127,8 @@ awk '
 verify_source_sha
 cd dist
 archive=RustTube-macos-x86_64.tar.gz
-tar -czf "$archive" RustTube.app
+printf '%s\n' "$SOURCE_SHA" > RustTube.app/Contents/Resources/SOURCE_SHA
+COPYFILE_DISABLE=1 tar --format ustar -czf "$archive" RustTube.app
 shasum -a 256 "$archive" > "$archive.sha256"
 shasum -a 256 -c "$archive.sha256"
 verify_source_sha
