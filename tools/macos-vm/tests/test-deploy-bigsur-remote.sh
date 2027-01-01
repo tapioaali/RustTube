@@ -88,6 +88,10 @@ make_bundle() {
   } > "$notice_dir/MANIFEST.tsv"
 }
 
+remove_notice_bundle() {
+  rm -rf "$1/Contents/Resources/THIRD-PARTY-NOTICES"
+}
+
 write_mock_commands() {
   scen="$1"
   mkdir -p "$scen/bin"
@@ -1012,6 +1016,95 @@ test_notice_bundle_tamper_and_missing_rejected() {
   assert_out_contains "$scen2" "DEPLOY_STATUS=deploy_failed"
 }
 
+test_legacy_existing_without_notice_bundle_accepted_on_deploy() {
+  scen="$TEST_ROOT/legacy-existing-deploy"
+  setup_scenario "$scen"
+  remove_notice_bundle "$scen/home/Applications/RustTube Dev.app"
+  run_remote "$scen" deploy 1 1
+  assert_successful_deploy "$scen"
+  [ ! -e "$scen/home/Library/Application Support/RustTube Deploy/previous/RustTube Dev.app/Contents/Resources/THIRD-PARTY-NOTICES" ] || exit 1
+}
+
+test_candidate_without_notice_bundle_rejected() {
+  scen="$TEST_ROOT/candidate-notice-missing-dir"
+  setup_scenario "$scen"
+  remove_notice_bundle "$scen/candidate-build/RustTube.app"
+  rebuild_candidate_archive "$scen"
+  snapshot_state "$scen" "$scen/snapshot"
+  run_remote "$scen" deploy 1 1
+  assert_rc "$scen" 1
+  assert_err_contains "$scen" "VERIFY_ERROR[candidate]: missing or linked third-party notice directory"
+  assert_out_contains "$scen" "DEPLOY_STATUS=deploy_failed"
+  assert_marker "$scen/home/Applications/RustTube Dev.app" "current-old"
+  assert_no_signals "$scen"
+  assert_state_unchanged "$scen" "$scen/snapshot"
+}
+
+test_rollback_to_legacy_previous_without_notice_bundle() {
+  scen="$TEST_ROOT/rollback-legacy-previous"
+  setup_scenario "$scen"
+  remove_notice_bundle "$scen/home/Library/Application Support/RustTube Deploy/previous/RustTube Dev.app"
+  run_remote "$scen" rollback 1 1
+  assert_rc "$scen" 0
+  assert_out_contains "$scen" "DEPLOY_STATUS=rolled_back"
+  assert_marker "$scen/home/Applications/RustTube Dev.app" "previous-old"
+  assert_marker "$scen/home/Library/Application Support/RustTube Deploy/previous/RustTube Dev.app" "current-old"
+  assert_meta "$scen/home/Library/Application Support/RustTube Deploy/current.meta" COMMIT "$PREVIOUS_COMMIT"
+  assert_meta "$scen/home/Library/Application Support/RustTube Deploy/previous.meta" COMMIT "$CURRENT_COMMIT"
+  [ ! -e "$scen/home/Applications/RustTube Dev.app/Contents/Resources/THIRD-PARTY-NOTICES" ] || exit 1
+}
+
+test_legacy_existing_launch_failure_rolls_back_to_legacy_previous() {
+  scen="$TEST_ROOT/legacy-launch-failure"
+  setup_scenario "$scen"
+  remove_notice_bundle "$scen/home/Applications/RustTube Dev.app"
+  run_remote "$scen" deploy 1 1 TEST_EXPECT_CURRENT="$CURRENT_COMMIT" TEST_LAUNCH=1 TEST_OPEN=permanent
+  assert_rc "$scen" 1
+  assert_out_contains "$scen" "DEPLOY_STATUS=launch_failed_restored"
+  assert_marker "$scen/home/Applications/RustTube Dev.app" "current-old"
+  assert_meta "$scen/home/Library/Application Support/RustTube Deploy/current.meta" COMMIT "$CURRENT_COMMIT"
+  assert_marker "$scen/home/Library/Application Support/RustTube Deploy/previous/RustTube Dev.app" "candidate-new"
+  [ ! -e "$scen/home/Applications/RustTube Dev.app/Contents/Resources/THIRD-PARTY-NOTICES" ] || exit 1
+}
+
+test_legacy_tolerance_still_rejects_invalid_notice_bundles() {
+  scen="$TEST_ROOT/existing-notice-tamper"
+  setup_scenario "$scen"
+  notice_dir="$scen/home/Applications/RustTube Dev.app/Contents/Resources/THIRD-PARTY-NOTICES"
+  printf 'tampered\n' > "$notice_dir/COMPONENTS.tsv"
+  snapshot_state "$scen" "$scen/snapshot"
+  run_remote "$scen" deploy 1 1
+  assert_rc "$scen" 1
+  assert_err_contains "$scen" "existing development app failed verification"
+  assert_err_contains "$scen" "third-party notice does not match manifest"
+  assert_out_contains "$scen" "DEPLOY_STATUS=deploy_failed"
+  assert_state_unchanged "$scen" "$scen/snapshot"
+
+  scen2="$TEST_ROOT/existing-notice-file-not-dir"
+  setup_scenario "$scen2"
+  notice_dir2="$scen2/home/Applications/RustTube Dev.app/Contents/Resources/THIRD-PARTY-NOTICES"
+  rm -rf "$notice_dir2"
+  printf 'not a directory\n' > "$notice_dir2"
+  snapshot_state "$scen2" "$scen2/snapshot"
+  run_remote "$scen2" deploy 1 1
+  assert_rc "$scen2" 1
+  assert_err_contains "$scen2" "VERIFY_ERROR[existing]: missing or linked third-party notice directory"
+  assert_out_contains "$scen2" "DEPLOY_STATUS=deploy_failed"
+  assert_state_unchanged "$scen2" "$scen2/snapshot"
+
+  scen3="$TEST_ROOT/previous-notice-tamper"
+  setup_scenario "$scen3"
+  previous_notice="$scen3/home/Library/Application Support/RustTube Deploy/previous/RustTube Dev.app/Contents/Resources/THIRD-PARTY-NOTICES"
+  printf 'tampered\n' > "$previous_notice/COMPONENTS.tsv"
+  snapshot_state "$scen3" "$scen3/snapshot"
+  run_remote "$scen3" rollback 1 1
+  assert_rc "$scen3" 1
+  assert_err_contains "$scen3" "retained previous deployment failed verification"
+  assert_err_contains "$scen3" "third-party notice does not match manifest"
+  assert_out_contains "$scen3" "DEPLOY_STATUS=rollback_failed"
+  assert_state_unchanged "$scen3" "$scen3/snapshot"
+}
+
 run_test "no Dev app running" test_no_dev_app
 run_test "graceful exit sends only SIGTERM" test_graceful_exit_no_sigkill
 run_test "TERM-resistant Dev exits via SIGKILL after bounded wait" test_forced_termination_after_graceful_timeout
@@ -1033,6 +1126,11 @@ run_test "cross-device, unsafe layout and concurrent requests are refused" test_
 run_test "launch retries transient errors and preserves committed bundles on failure" test_launch_outcomes
 run_test "owner update rechecks revision and restores previous app on launch failure" test_owner_update
 run_test "tampered or missing notice bundle rejects candidate deployment" test_notice_bundle_tamper_and_missing_rejected
+run_test "legacy existing bundle without notices accepted for deploy" test_legacy_existing_without_notice_bundle_accepted_on_deploy
+run_test "candidate bundle without notice directory is rejected" test_candidate_without_notice_bundle_rejected
+run_test "rollback to legacy previous bundle without notices succeeds" test_rollback_to_legacy_previous_without_notice_bundle
+run_test "legacy launch failure restores legacy previous bundle" test_legacy_existing_launch_failure_rolls_back_to_legacy_previous
+run_test "legacy tolerance still fully validates present notice bundles" test_legacy_tolerance_still_rejects_invalid_notice_bundles
 
 echo "Tests run: $TESTS_RUN, failed: $TESTS_FAILED"
 if [ "$TESTS_FAILED" -ne 0 ]; then

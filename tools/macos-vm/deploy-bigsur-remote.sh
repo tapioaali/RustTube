@@ -129,8 +129,16 @@ plist_get() {
 verify_notice_bundle() {
   app="$1"
   label="$2"
+  legacy_notices="${3:-0}"
   notice_dir="$app/Contents/Resources/THIRD-PARTY-NOTICES"
   manifest="$notice_dir/MANIFEST.tsv"
+  if [ ! -e "$notice_dir" ] && [ ! -L "$notice_dir" ]; then
+    if [ "$legacy_notices" = 1 ]; then
+      return 0
+    fi
+    echo "VERIFY_ERROR[$label]: missing or linked third-party notice directory" >&2
+    return 1
+  fi
   if [ ! -d "$notice_dir" ] || [ -L "$notice_dir" ]; then
     echo "VERIFY_ERROR[$label]: missing or linked third-party notice directory" >&2
     return 1
@@ -222,6 +230,7 @@ verify_notice_bundle() {
 verify_bundle() {
   app="$1"
   label="$2"
+  legacy_notices="${3:-0}"
   if [ ! -d "$app" ] || [ -L "$app" ]; then
     echo "VERIFY_ERROR[$label]: missing or linked bundle directory: $app" >&2
     return 1
@@ -240,7 +249,7 @@ verify_bundle() {
       return 1
     fi
   done
-  verify_notice_bundle "$app" "$label" || return 1
+  verify_notice_bundle "$app" "$label" "$legacy_notices" || return 1
   if [ ! -x "$exe" ]; then
     echo "VERIFY_ERROR[$label]: executable is missing execute permission" >&2
     return 1
@@ -935,7 +944,9 @@ verify_recoverable_current() {
       fi ;;
   esac
   if exists "$path"; then
-    verify_bundle "$path" existing || die "existing development app failed verification"
+    # Existing/previous deployments may predate the notice bundle; validate it
+    # fully whenever present, but tolerate absence only in legacy recovery paths.
+    verify_bundle "$path" existing 1 || die "existing development app failed verification"
   fi
 }
 
@@ -971,9 +982,12 @@ swap_bundles() {
     to="${MOVE_TO[step]}"
     live_rename "${TXN_PATHS[from]}" "${TXN_PATHS[to]}"
   done
-  local label=installed
-  if [ "$mode" = rollback ]; then label=rolled-back; fi
-  if ! verify_bundle "$DEV_APP" "$label"; then
+  local label=installed legacy_notices=0
+  if [ "$mode" = rollback ]; then
+    label=rolled-back
+    legacy_notices=1
+  fi
+  if ! verify_bundle "$DEV_APP" "$label" "$legacy_notices"; then
     inspect_layout
     rescan_before_mutation
     recover_transaction
@@ -994,7 +1008,7 @@ report_mutation_result() {
     if [ -n "$EXPECT_CURRENT" ] && [ "$outcome" = deployed ]; then
       inspect_layout
       if [ "$RECOVERY" = none ] && [ -d "$PREV_APP" ] &&
-        verify_bundle "$PREV_APP" previous; then
+        verify_bundle "$PREV_APP" previous 1; then
         # A late process appearance defers the rollback without signaling it.
         rescan_before_mutation
         live_rename "$WORK_DIR/completed-$RECOVERED" "$WORK_DIR/completed-deploy"
@@ -1198,7 +1212,7 @@ action_rollback() {
   if [ "$RECOVERY" = none ]; then
     [ -d "$DEV_APP" ] || die "no current deployment to roll back at $DEV_APP"
     [ -d "$PREV_APP" ] || die "no previous deployment retained at $PREV_APP"
-    verify_bundle "$PREV_APP" previous || die "retained previous deployment failed verification; refusing rollback"
+    verify_bundle "$PREV_APP" previous 1 || die "retained previous deployment failed verification; refusing rollback"
     mkdir "$WORK_DIR/draft" || die "could not create transaction draft"
   fi
   shutdown_for_mutation
