@@ -69,20 +69,10 @@ additional owner approval is required for these routine operations:
   startup/readiness check.
 - Fetching/checking out an owner-requested RustTube branch or commit in the
   guest clone, building, packaging, validating and transferring the artifact.
-- Deploying the artifact to a new scratch directory on the physical Big Sur Mac,
-  launching it with the existing IINA stack, checking its logs/process, and
-  stopping it after verification.
-- Routine deployment of a verified Intel artifact to the dedicated development
-  app at `~/Applications/RustTube Dev.app` on the physical Big Sur Mac with
-  [tools/macos-vm/deploy-bigsur.sh](tools/macos-vm/deploy-bigsur.sh) when the
-  Mac is reachable, and manual rollback to the one retained previous development
-  build. This includes permanent authorization to gracefully terminate
-  (`SIGTERM`) and, after a bounded wait, force-terminate (`SIGKILL`) only
-  verified instances of `~/Applications/RustTube Dev.app/Contents/MacOS/rusttube`
-  during deployment or rollback without additional owner approval. This
-  authorization is limited to that development app path: never use `sudo`, and
-  never modify `/Applications/RustTube.app`, IINA, other processes, user data
-  or user settings.
+- Attempting a verified Intel Dev prerelease after integration. Routine
+  integration does not access the physical Mac. Installing the updater,
+  deploying, terminating apps, and testing there require explicit owner
+  authorization. The owner can run the local updater directly.
 - Preserving and reusing the existing Cargo cache (`~/rusttube/target`,
   `~/.cargo`); do not perform unnecessary clean builds or reinstall the toolchain.
 - Use the existing MacPorts installation for ordinary build-time dependencies
@@ -329,7 +319,83 @@ volume, extract the archive into it, then recreate the container against that
 volume with the same configuration. Do not overwrite a live volume, and never
 store private keys, passwords, or other credentials in the repository.
 
-## Routine build, package and deployment workflow
+## Post-integration Dev channel
+
+Use [Windows Dev](WINDOWS-BUILD.md) for primary functional verification. Before
+the Testing handoff, run the exact-SHA Intel publication entry point from a
+clean checkout at the merged fork `main` SHA, using Python 3, Git, Git Bash,
+Windows OpenSSH with the `rusttube-vm` alias, and authenticated `gh`:
+
+```powershell
+$sha = git rev-parse HEAD
+$staging = "$env:LOCALAPPDATA\RustTube Intel Dev"
+python tools/macos-vm/publish-dev.py $sha --staging $staging --bash 'C:\Program Files\Git\bin\bash.exe'
+```
+
+The readiness helper checks the Intel build VM; the guest lock covers checkout,
+build and artifact transfer. Output is staged separately per SHA. A busy guest
+lock times out; inspect for an active job before clearing a stale lock.
+The host SHA lock prevents simultaneous writes in the same staging root.
+Use one persistent staging root and keep its verified output for retries.
+
+The build is application-only. It allowlists archive members, verifies included
+license files against the source revision, and excludes the IINA libraries,
+credentials and local settings. The existing macOS dependency checks allow
+system dylibs only; playback still requires the separate
+[supported libmpv setup](docs/macos-libmpv-discovery.md). Before public
+distribution an owner must review rights and notices for the exact locked
+dependency inventory (including statically linked and vendored components) and
+embedded assets. If any required notice is missing or rights are unclear, stop
+and preserve the local artifact. The included license files alone do not
+establish redistribution rights.
+
+Once that review establishes compliance, keep a local JSON record with `sha`,
+`archive_sha256`, and a nonempty `inventory_review` identifying the review
+evidence. Retry with the same exact SHA and staging root, adding
+`--redistribution-approval <review.json>` to the command above. A blocked review,
+build or upload is reported separately from integration; record the exact SHA,
+checksum, release URL if verified, and outstanding Mac testing in the handoff.
+
+Publication uses `tapioaali/RustTube` only, with tags
+`dev-macos-intel-<full-sha>`. It reconciles the draft, validates names, sizes and
+GitHub digests before promotion, and checks anonymous read-back. If an
+inconsistent upload cannot be reconciled, inspect that draft before retrying;
+never overwrite a conflicting asset or delete a release automatically.
+Keep at least ten successful builds available; any deletion needs owner
+approval. Schema 1 uses the first-parent sequence of fork `main` (sequence 1
+at `48082f11181aca65732020c22e7ab56b6fdd7056`), independent of upload order.
+
+### Owner updater on Intel Big Sur
+
+With explicit owner authorization, copy `Update RustTube.command`,
+`update-dev.rb` and `deploy-bigsur-remote.sh` from `tools/macos-vm` into a
+directory such as `~/Applications/RustTube Dev Updater/`. Keep these trusted
+scripts together and run `chmod +x` on the `.command` file. Big Sur system
+Ruby, Perl, curl and standard shell tools are used; Apple's Command Line Tools
+must already supply working `lipo`, `vtool` and `otool`. The updater requires
+public HTTPS access to GitHub.
+
+Double-click `Update RustTube.command`. It discovers the highest-sequence
+complete public Intel Dev release and quits without touching a running copy if
+its SHA is current. Existing instances installed with the SSH tool migrate
+using their recorded `CURRENT_COMMIT`; a bundle without recognized deployment
+metadata requires manual identification and preservation before installation.
+An update validates the exact archive before the local transaction and
+retains the previous bundle and user data. If launch fails it attempts to
+restore the previous bundle when no process is running at the stable path;
+otherwise inspect the retained state.
+
+From Terminal, use the same command with `--status` to inspect installed and
+retained commits, `--recover` if a journal requires recovery, or `--rollback`
+to swap in the retained version (then launch manually). Do not remove a
+journal or overwrite either bundle during recovery. See the transaction details
+below for deferred shutdown, lock and recovery behavior.
+
+These are Dev artifacts without Developer ID signing or notarization. A
+download may be quarantined and Gatekeeper may reject launch. Preserve
+quarantine and security settings; stop and report any Gatekeeper block.
+
+## Manual Intel VM build and artifact retrieval
 
 ### 1. Start Docker Desktop and the existing container
 
@@ -521,14 +587,14 @@ ssh rusttube-vm 'rmdir ~/.rusttube-build.lock'
 Only after releasing the lock may the checkout be changed or another build
 started.
 
-### 5. Deploy to the physical Big Sur Mac
+### Explicitly authorized physical Big Sur Mac deployment
 
 Use the existing strict SSH access documented locally in
 [tapioaali/random#131](https://github.com/tapioaali/random/issues/131) (keep the
 physical Mac's hostname, user and key path in the local environment or local SSH
-configuration; do not commit them). Routine deployment is authorized only to
-the stable development app path `~/Applications/RustTube Dev.app` when the Mac
-is reachable. It uses no `sudo` and does not touch `/Applications/RustTube.app`,
+configuration; do not commit them). Obtain explicit authorization before
+deployment to `~/Applications/RustTube Dev.app` or rollback. The helper uses no
+`sudo` and does not touch `/Applications/RustTube.app`,
 IINA, user data or user settings.
 
 The deployment CLI is
@@ -589,8 +655,8 @@ values and `LSMinimumSystemVersion 11.0`), `x86_64`-only architecture, macOS
 the replacement on the same volume, transactionally replaces the stable app and
 retains one previous working deployment under
 `~/Library/Application Support/RustTube Deploy/`. If the development app is
-running, deployment and rollback are permanently authorized to stop it without
-additional owner approval: verified instances are sent `SIGTERM` first with a
+running, an explicitly authorized deployment or rollback can stop it:
+verified instances are sent `SIGTERM` first with a
 bounded graceful wait (default 10 seconds, allowed 1..60,
 `RUSTTUBE_DEPLOY_CLOSE_TIMEOUT`), then remaining verified instances are sent
 `SIGKILL` with a bounded termination-verification wait (default 5 seconds,
@@ -620,7 +686,7 @@ If replacement verification fails, the helper restores the original bundle
 layout when it can confirm the stable app is stopped. Otherwise it leaves the
 transaction for recovery.
 
-The script does not launch or relaunch the app after routine deployment.
+The SSH script does not launch or relaunch the app by default.
 `--launch` is an explicit opt-in test/launch flag (used after deployment or
 rollback) that opens the stable dev app and reports a verified `LAUNCHED_PID`.
 LaunchServices `-10827` (`kLSNoExecutableErr`) failures are retried within the
@@ -698,7 +764,7 @@ Rollback swaps the retained previous app into `~/Applications/RustTube Dev.app`
 and keeps the former current app as the new previous deployment. It uses the
 same authorized graceful-then-forced Dev-instance shutdown and safe-defer
 behavior as deployment. The stable app path is suitable for a persistent
-Finder/Dock shortcut; routine updates replace it in place without changing
+Finder/Dock shortcut; updates replace it in place without changing
 bundle identity or deleting user settings.
 
 Prerequisites and limits: runtime libmpv discovery for normal Finder launches
@@ -716,7 +782,7 @@ do not bypass any Gatekeeper warning. Keep the existing
 
 The earlier scratch-deployment flow below is an explicit test-only workaround
 for launching with the IINA stack and pre-#143 `DYLD_LIBRARY_PATH`; it is not
-the routine deployment workflow. Do not use it to replace the stable dev app,
+the owner updater workflow. Do not use it to replace the stable dev app,
 and never overwrite existing installations or the IINA stack. Set local
 variables for the existing host and key, create a new scratch directory for the
 build, and choose a shell-readable POSIX path for `MAC_KNOWN_HOSTS` and

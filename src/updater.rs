@@ -132,8 +132,20 @@ pub(crate) fn file_sha256(path: &std::path::Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+pub(crate) fn is_dev_build() -> bool {
+    std::env::current_exe().ok().is_some_and(|exe| {
+        exe.parent().is_some_and(|dir| {
+            dir.join("rusttube.dev").is_file()
+                || dir.join("../Resources/SOURCE_SHA").is_file()
+        })
+    })
+}
+
 /// The newest published release, if it is newer than this build.
 pub fn check() -> Result<Option<Release>> {
+    if is_dev_build() {
+        anyhow::bail!("RustTube Dev uses its own build and update workflow");
+    }
     let v = http::get_json(&format!("https://api.github.com/repos/{REPO}/releases?per_page=15"))?;
     let list = v.as_array().ok_or_else(|| anyhow!("unexpected reply from GitHub"))?;
     let newest = list
@@ -198,7 +210,7 @@ pub fn check_now(manual: bool, cx: &mut App) {
 
 /// Startup check, a few seconds after launch.
 pub fn check_on_startup(cx: &mut App) {
-    if !store::settings_snapshot().check_updates {
+    if is_dev_build() || !store::settings_snapshot().check_updates {
         return;
     }
     cx.spawn(async move |cx| {
@@ -223,6 +235,9 @@ pub fn skip(cx: &mut App) {
 /// Downloads the new version and starts installing it. On Windows the installer
 /// runs silently, replaces the app and opens it again.
 pub fn install(cx: &mut App) {
+    if is_dev_build() {
+        return;
+    }
     let rel = match &cx.default_global::<Updates>().status {
         Status::Available(r) => r.clone(),
         _ => return,

@@ -249,6 +249,8 @@ setup_scenario() {
   mkdir -p "$stage"
   build_dir="$scen/candidate-build"
   make_bundle "$build_dir/RustTube.app" "candidate-new"
+  mkdir -p "$build_dir/RustTube.app/Contents/Resources"
+  printf '%s\n' "$REPO_COMMIT" > "$build_dir/RustTube.app/Contents/Resources/SOURCE_SHA"
   tar -czf "$stage/RustTube-macos-x86_64.tar.gz" -C "$build_dir" RustTube.app
   archive_sha=$(sha256_of "$stage/RustTube-macos-x86_64.tar.gz")
   printf '%s  %s\n' "$archive_sha" "RustTube-macos-x86_64.tar.gz" > "$stage/RustTube-macos-x86_64.tar.gz.sha256"
@@ -288,6 +290,7 @@ COMMIT="$REPO_COMMIT"
 STAGE="$stage"
 ARCHIVE_NAME="RustTube-macos-x86_64.tar.gz"
 LAUNCH="\${TEST_LAUNCH:-0}"
+EXPECT_CURRENT="\${TEST_EXPECT_CURRENT:-}"
 action_$action
 EOF
 }
@@ -947,6 +950,25 @@ test_launch_outcomes() {
   done
 }
 
+test_owner_update() {
+  scen="$TEST_ROOT/owner-race"
+  setup_scenario "$scen"
+  run_remote "$scen" deploy 1 1 TEST_EXPECT_CURRENT="$PREVIOUS_COMMIT"
+  assert_rc "$scen" 1
+  assert_err_contains "$scen" "installed revision changed"
+  assert_marker "$SCENARIO_HOME/Applications/RustTube Dev.app" current-old
+  assert_no_open "$scen"
+
+  scen="$TEST_ROOT/owner-launch-failure"
+  setup_scenario "$scen"
+  run_remote "$scen" deploy 1 1 TEST_EXPECT_CURRENT="$CURRENT_COMMIT" TEST_LAUNCH=1 TEST_OPEN=permanent
+  assert_rc "$scen" 1
+  assert_out_contains "$scen" "DEPLOY_STATUS=launch_failed_restored"
+  assert_marker "$SCENARIO_HOME/Applications/RustTube Dev.app" current-old
+  assert_meta "$SCENARIO_HOME/Library/Application Support/RustTube Deploy/current.meta" COMMIT "$CURRENT_COMMIT"
+  assert_marker "$SCENARIO_HOME/Library/Application Support/RustTube Deploy/previous/RustTube Dev.app" candidate-new
+}
+
 run_test "no Dev app running" test_no_dev_app
 run_test "graceful exit sends only SIGTERM" test_graceful_exit_no_sigkill
 run_test "TERM-resistant Dev exits via SIGKILL after bounded wait" test_forced_termination_after_graceful_timeout
@@ -966,6 +988,7 @@ run_test "rollback recovery is repeatable and deferral preserves state" test_int
 run_test "legacy missing current preserves ambiguous evidence" test_legacy_missing_current
 run_test "cross-device, unsafe layout and concurrent requests are refused" test_cross_device_and_lock
 run_test "launch retries transient errors and preserves committed bundles on failure" test_launch_outcomes
+run_test "owner update rechecks revision and restores previous app on launch failure" test_owner_update
 
 echo "Tests run: $TESTS_RUN, failed: $TESTS_FAILED"
 if [ "$TESTS_FAILED" -ne 0 ]; then

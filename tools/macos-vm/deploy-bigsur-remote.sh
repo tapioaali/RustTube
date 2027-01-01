@@ -35,6 +35,7 @@ ACTIVE_STATUS="error-remote"
 STAGE_TO_CLEAN=""
 WORK_DIR=""
 RECOVERED=no
+EXPECT_CURRENT=""
 
 die() {
   echo "ERROR: $*" >&2
@@ -896,6 +897,19 @@ swap_bundles() {
 report_mutation_result() {
   local outcome="$1"
   if [ "$LAUNCH" = 1 ] && ! launch_dev_app; then
+    if [ -n "$EXPECT_CURRENT" ] && [ "$outcome" = deployed ]; then
+      inspect_layout
+      if [ "$RECOVERY" = none ] && [ -d "$PREV_APP" ] &&
+        verify_bundle "$PREV_APP" previous; then
+        # A late process appearance defers the rollback without signaling it.
+        rescan_before_mutation
+        live_rename "$WORK_DIR/completed-$RECOVERED" "$WORK_DIR/completed-deploy"
+        mkdir "$WORK_DIR/draft" || die "could not stage launch-failure rollback"
+        swap_bundles rollback
+        fail launch_failed_restored "new app did not launch; previous app restored"
+      fi
+      fail launch_failed_retained "new app did not launch; inspect status and retained bundles"
+    fi
     echo "DEPLOY_STATUS=${outcome}_launch_failed"
     exit 1
   fi
@@ -1039,6 +1053,24 @@ action_deploy() {
   fi
 
   prepare_mutation
+  if [ -n "$EXPECT_CURRENT" ]; then
+    [ "$RECOVERY" = none ] || die "interrupted transaction; run the local updater with --recover"
+    if [ "$EXPECT_CURRENT" = none ]; then
+      [ "$CURRENT_ID" = - ] && [ ! -e "$CURRENT_META" ] ||
+        die "an app appeared during update; rerun discovery"
+    else
+      [ "$CURRENT_ID" != - ] && [ "$(meta_get "$CURRENT_META" COMMIT)" = "$EXPECT_CURRENT" ] ||
+        die "installed revision changed during update; rerun discovery"
+      installed_marker="$DEV_APP/Contents/Resources/SOURCE_SHA"
+      if exists "$installed_marker"; then
+        [ -f "$installed_marker" ] && [ ! -L "$installed_marker" ] &&
+          [ "$(cat "$installed_marker")" = "$EXPECT_CURRENT" ] ||
+          die "installed revision marker and deployment metadata disagree"
+      fi
+    fi
+    [ "$(cat "$candidate/Contents/Resources/SOURCE_SHA")" = "$COMMIT" ] ||
+      die "embedded revision mismatch"
+  fi
   verify_recoverable_current
   mkdir "$WORK_DIR/draft" || die "could not create transaction draft"
   cp -pR "$candidate" "$WORK_DIR/draft/incoming.app" || die "could not stage incoming bundle on the deployment volume"
@@ -1123,6 +1155,12 @@ while [ "$#" -gt 0 ]; do
       LAUNCH="$2"
       shift 2
       ;;
+    --expect-current)
+      [ "$#" -ge 2 ] || fail error-remote "--expect-current requires a commit or none"
+      if [ "$2" != none ]; then validate_commit "$2"; fi
+      EXPECT_CURRENT="$2"
+      shift 2
+      ;;
     *)
       fail error-remote "unknown remote argument: $1"
       ;;
@@ -1135,6 +1173,15 @@ case "$ACTION" in
   cleanup) action_cleanup ;;
   deploy) action_deploy ;;
   rollback) action_rollback ;;
+  recover)
+    prepare_mutation
+    [ "$RECOVERY" != none ] || die "no interrupted transaction"
+    verify_recoverable_current
+    shutdown_for_mutation
+    rescan_before_mutation
+    recover_transaction
+    echo "DEPLOY_STATUS=recovery_completed"
+    ;;
   status) action_status ;;
   *)
     fail error-remote "unknown remote action '$ACTION'"

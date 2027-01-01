@@ -86,6 +86,9 @@ pub fn register_scheme() {
     #[cfg(windows)]
     std::thread::spawn(|| {
         use std::process::Command;
+        if crate::updater::is_dev_build() {
+            return;
+        }
         let Ok(exe) = std::env::current_exe() else { return };
         let key = r"HKCU\Software\Classes\streamtube";
         let reg = |args: &[&str]| {
