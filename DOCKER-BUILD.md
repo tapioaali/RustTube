@@ -496,9 +496,15 @@ discovers the highest-sequence complete public Intel Dev prerelease and:
   installed with the SSH tool migrate using their recorded `CURRENT_COMMIT`; a
   bundle without recognized deployment metadata requires manual identification
   and preservation before installation. An update retains the previous bundle
-  and user data. If launch fails it attempts to restore the previous bundle
-  when no process is running at the stable path; otherwise inspect the
-  retained state.
+  and user data. Existing/retained bundles from before
+  `THIRD-PARTY-NOTICES` was introduced may lack that directory; legacy
+  existing/previous/rollback verification tolerates only its absence, while
+  any present notice directory is validated fully and candidate, incoming and
+  newly installed bundles must be notice-complete. If launch fails it attempts
+  to restore the previous bundle when no process is running at the stable path;
+  otherwise inspect the retained state. If the local deploy fails after
+  removing its stage directory, the updater reports the original failure
+  without an `ENOENT` cleanup error.
 
 From Terminal, use the same command with `--status` to inspect installed and
 retained commits, `--recover` if a journal requires recovery, or `--rollback`

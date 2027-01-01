@@ -119,6 +119,20 @@ module RustTubeDev
     path
   end
 
+  def self.remove_work_dir(work)
+    return unless File.exist?(work)
+    FileUtils.remove_entry(work)
+  rescue Errno::ENOENT
+    nil
+  end
+
+  def self.with_work_dir(cache)
+    work = Dir.mktmpdir('rusttube-deploy.', cache)
+    yield work
+  ensure
+    remove_work_dir(work) if work
+  end
+
   def self.parse_notice_manifest(raw)
     text = raw.dup.force_encoding(Encoding::UTF_8)
     raise 'invalid third-party notice manifest encoding' unless text.valid_encoding?
@@ -271,7 +285,7 @@ module RustTubeDev
     end
     cache = File.expand_path('~/Library/Caches')
     FileUtils.mkdir_p(cache)
-    Dir.mktmpdir('rusttube-deploy.', cache) do |work|
+    with_work_dir(cache) do |work|
       (manifest, assets), known = discover(work)
       sha = manifest.fetch('sha')
       unless update_needed?(installed, manifest, known, work)

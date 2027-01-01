@@ -204,4 +204,29 @@ class UpdateDevTest < Minitest::Test
       assert_raises(RuntimeError) { DEV.update_needed?(legacy, latest, known, nil) }
     end
   end
+
+  def test_work_dir_cleanup_tolerates_deploy_removing_stage
+    Dir.mktmpdir do |cache|
+      error = assert_raises(RuntimeError) do
+        DEV.with_work_dir(cache) do |work|
+          FileUtils.remove_entry(work)
+          raise 'local update failed; inspect --status'
+        end
+      end
+      assert_equal 'local update failed; inspect --status', error.message
+      assert_empty Dir.children(cache)
+    end
+  end
+
+  def test_work_dir_cleanup_removes_normal_work_dir
+    Dir.mktmpdir do |cache|
+      removed = nil
+      DEV.with_work_dir(cache) do |work|
+        removed = work
+        File.write(File.join(work, 'staged'), 'data')
+      end
+      refute File.exist?(removed)
+      assert_empty Dir.children(cache)
+    end
+  end
 end

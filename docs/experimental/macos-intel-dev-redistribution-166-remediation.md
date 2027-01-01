@@ -86,7 +86,13 @@ Verification is layered:
   tampered or malformed notices.
 - `deploy-bigsur-remote.sh` additionally validates the notice bundle directory,
   manifest rows, file sizes/hashes and exact file inventory before accepting a
-  staged/candidate/previous bundle.
+  staged/candidate/previous bundle. For migration from pre-notice deployments
+  (for example `48082f1` / `e3a1c64`), a completely absent
+  `THIRD-PARTY-NOTICES` directory is tolerated only while verifying existing,
+  retained-previous, rollback-installed or launch-failure rollback bundles.
+  Candidate, incoming and newly installed deploy bundles remain strictly
+  verified, and any existing/previous notice directory that is present
+  (including a linked or non-directory path) is still validated fully.
 
 Focused tests cover valid archives plus missing notice files, same-size payload
 tampering, tampered manifests, extra members, malformed manifests and the
@@ -106,5 +112,7 @@ contract. After merge and owner approval of the new release, the three Desktop
 updater files on the physical Intel Big Sur Mac must be synchronized from the
 new trusted source revision under the existing one-time authorization before
 testing the new archive, because the previously installed updater rejects the
-new notice bundle members. No physical Mac changes were made by this
-remediation branch.
+new notice bundle members. The deploy helper's exit cleanup removes the shared
+stage directory on failure, so `update-dev.rb` now tolerates the stage already
+being gone (no masking `ENOENT`) and reports the original local-update failure.
+No physical Mac changes were made by this remediation branch.
