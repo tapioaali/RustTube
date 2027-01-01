@@ -573,12 +573,19 @@ applicable). Process inspection errors (`ps` failure, empty/malformed scans or
 ambiguous path whitespace), identity verification failures and invalid timeout
 values fail hard with exit 1 (`DEPLOY_STATUS=deploy_failed` or `error-*`)
 without changing bundles or metadata. User data and settings are never deleted.
-If replacement verification fails, the previous deployment is restored.
+If replacement verification fails, the helper restores the original bundle
+layout when it can confirm the stable app is stopped. Otherwise it leaves the
+transaction for recovery.
 
 The script does not launch or relaunch the app after routine deployment.
 `--launch` is an explicit opt-in test/launch flag (used after deployment or
-rollback) that opens the stable dev app and reports `LAUNCHED_PID`; use it only
-for an explicit test request.
+rollback) that opens the stable dev app and reports a verified `LAUNCHED_PID`.
+LaunchServices `-10827` (`kLSNoExecutableErr`) failures are retried within the
+same budget used to wait for the exact Dev process (remote
+`RUSTTUBE_DEPLOY_LAUNCH_TIMEOUT`, default 15 seconds, allowed 1..60). After
+`open` accepts the request, the helper polls for the process without opening
+the app again. `deployed_launch_failed` or `rolled_back_launch_failed` exits 1
+with the verified bundle and its metadata still committed.
 
 Status and exit semantics:
 
@@ -588,6 +595,7 @@ Status and exit semantics:
 | `2` | `DEPLOY_STATUS=deferred-running` | A verified Dev instance remained running or was relaunched at shutdown or the pre-transaction rescan, survived the bounded graceful-then-forced shutdown, or termination was not confirmed within the bounded force wait; current/previous bundles and metadata unchanged. |
 | `3` | `DEPLOY_STATUS=skipped-unreachable` | Physical Mac asleep/offline/unreachable, including dropping out during prepare or artifact transfer; artifact preserved and no deployment applied. Build success is separate from deployment status. |
 | `1` | `DEPLOY_STATUS=error-*`, `deploy_failed*` or `*_failed` | Hard error: input/artifact/config, SSH auth or host-key, non-unreachable transfer, remote verification/replacement or explicit launch failure, or process scan/identity/timeout validation error (`ps` failure, empty/malformed/ambiguous scan, invalid timeout, unconfirmed identity), including `--status` inspection failure. Auth, host-key and configuration errors are hard errors and are never reported as skipped-unreachable. |
+| `1` | `DEPLOY_STATUS=recovery_completed` | The rollback invocation repaired an interrupted transaction. No new rollback or launch was performed. |
 
 Deploying an existing artifact later is the same command: keep the verified
 artifact directory (or archive plus `.sha256`) and run
@@ -602,6 +610,39 @@ sh tools/macos-vm/deploy-bigsur.sh --status
 read-only; if `ps` process inspection fails or returns empty/malformed output it
 hard-fails with exit 1 and `DEPLOY_STATUS=error-status` instead of reporting an
 empty running list.
+
+`CURRENT_DEPLOYED_AT` and `PREVIOUS_DEPLOYED_AT` follow their bundles across
+deployments and rollbacks. Each timestamp records the original deployment of
+that artifact; a legacy record with no timestamp stays blank.
+
+After an SSH disconnect or interrupted deploy/rollback:
+
+1. Run `--status`. `RECOVERY_REQUIRED=yes` and `RECOVERY_LAYOUT` show the
+   observed current, previous, parked and staged bundle identities (`-`
+   indicates absence). Until recovery, metadata can describe the pre-swap
+   bundle rather than the observed slot. Status and its preflight never write
+   deployment state or signal the app.
+2. If the reported layout is recoverable, rerun deploy with the verified
+   artifact, or run `--rollback` to repair without applying a new swap. The
+   helper acquires the deployment lock, validates the request, stops the
+   verified stable-path Dev process if necessary and rescans before repair.
+   An unverified swap is reversed; a verified swap with incomplete metadata
+   publication is finished. If a Dev instance prevents recovery, exit 2
+   leaves the pending state unchanged.
+3. Check `--status` again. After `recovery_completed`, issue a fresh
+   `--rollback` only if you still want the retained previous bundle. If
+   `RECOVERY_ACTION=ambiguous` or the helper refuses the paths, preserve the
+   bundles, metadata and journal for inspection. This includes older
+   missing-current layouts where stale records cannot identify the retained
+   bundle.
+
+Deploy, rollback and repair use a kernel lock; a concurrent writer fails
+without changing the deployment. Keep the lock file in place: the kernel
+releases the lock when its holders exit. The swap uses adjacent same-filesystem
+renames, so there is a brief window where the stable path may be absent.
+The journal handles process interruption and SSH loss; it does not guarantee
+durability across sudden power loss or disk failure. A killed helper can leave
+an unused `work.*` scratch directory; the active journal is `transaction`.
 
 To manually roll back to the retained previous deployment (no artifact or
 commit needed; `--launch` is optional and off by default):

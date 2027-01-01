@@ -52,7 +52,15 @@ defers with exit 2, `DEPLOY_STATUS=deferred-running` and unchanged
 current/previous bundles and metadata. The script does not use `sudo` and does
 not launch or relaunch the app unless `--launch` is explicitly requested.
 `--rollback` restores the one retained previous development build using the same
-shutdown semantics; `--status` reports current and previous commits read-only.
+shutdown semantics; `--status` reports commits and original deployment
+timestamps read-only. After interruption or SSH loss, check `--status` for
+`RECOVERY_REQUIRED=yes` and the observed layout. A validated deploy repairs
+under lock before proceeding; `--rollback` repairs pending work and reports
+`DEPLOY_STATUS=recovery_completed` (exit 1) without applying a new swap.
+Check status again before requesting another rollback. Preserve ambiguous
+layouts for inspection. Recovery covers process/SSH loss; power-loss
+durability is not guaranteed. Opt-in launch failure leaves the verified swap
+committed and reports `deployed_launch_failed` or `rolled_back_launch_failed`.
 An unreachable/asleep Mac exits 3 with `DEPLOY_STATUS=skipped-unreachable` and
 preserves the artifact (build success is separate); auth/host-key/config errors
 are hard failures. Normal Finder-launch libmpv discovery, including the IINA

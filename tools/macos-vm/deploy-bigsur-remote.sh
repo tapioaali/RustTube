@@ -25,12 +25,16 @@ PREV_DIR="$STATE_ROOT/previous"
 PREV_APP="$PREV_DIR/RustTube Dev.app"
 CURRENT_META="$STATE_ROOT/current.meta"
 PREVIOUS_META="$STATE_ROOT/previous.meta"
+TRANSACTION="$STATE_ROOT/transaction"
+LOCK_FILE="$HOME/Library/.rusttube-deploy.lock"
 CACHE_ROOT="$HOME/Library/Caches"
 STAGE_PREFIX="$CACHE_ROOT/rusttube-deploy."
 EXPECTED_BUNDLE_ID="io.github.rusttube.RustTube"
 
 ACTIVE_STATUS="error-remote"
 STAGE_TO_CLEAN=""
+WORK_DIR=""
+RECOVERED=no
 
 die() {
   echo "ERROR: $*" >&2
@@ -63,11 +67,15 @@ cleanup_stage_dir() {
 }
 
 cleanup_on_exit() {
+  if [ -n "$WORK_DIR" ]; then
+    rm -rf "$WORK_DIR" || true
+  fi
   if [ -n "${STAGE_TO_CLEAN:-}" ]; then
     cleanup_stage_dir "$STAGE_TO_CLEAN" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup_on_exit EXIT
+trap 'exit 1' HUP INT TERM
 
 validate_commit() {
   commit="$1"
@@ -113,23 +121,6 @@ meta_get() {
   awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
 }
 
-write_meta() {
-  file="$1"
-  commit="$2"
-  sha="$3"
-  mkdir -p "$(dirname "$file")" || return 1
-  tmp="$file.tmp.$$"
-  {
-    printf 'COMMIT=%s\n' "$commit"
-    printf 'SHA256=%s\n' "$sha"
-    printf 'DEPLOYED_AT=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  } > "$tmp" || return 1
-  mv "$tmp" "$file" || {
-    rm -f "$tmp" 2>/dev/null || true
-    return 1
-  }
-}
-
 plist_get() {
   /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null
 }
@@ -137,15 +128,21 @@ plist_get() {
 verify_bundle() {
   app="$1"
   label="$2"
-  if [ ! -d "$app" ]; then
-    echo "VERIFY_ERROR[$label]: bundle directory missing: $app" >&2
+  if [ ! -d "$app" ] || [ -L "$app" ]; then
+    echo "VERIFY_ERROR[$label]: missing or linked bundle directory: $app" >&2
     return 1
   fi
+  for rel in Contents Contents/MacOS Contents/Resources; do
+    if [ ! -d "$app/$rel" ] || [ -L "$app/$rel" ]; then
+      echo "VERIFY_ERROR[$label]: missing or linked bundle directory $rel" >&2
+      return 1
+    fi
+  done
   plist="$app/Contents/Info.plist"
   exe="$app/Contents/MacOS/rusttube"
   for rel in Contents/Info.plist Contents/MacOS/rusttube Contents/Resources/rusttube.icns Contents/Resources/LICENSE; do
-    if [ ! -f "$app/$rel" ]; then
-      echo "VERIFY_ERROR[$label]: missing bundle file $rel" >&2
+    if [ ! -f "$app/$rel" ] || [ -L "$app/$rel" ]; then
+      echo "VERIFY_ERROR[$label]: missing or linked bundle file $rel" >&2
       return 1
     fi
   done
@@ -525,46 +522,394 @@ ensure_dev_app_stopped_before_replace() {
 }
 
 launch_dev_app() {
-  if [ ! -d "$DEV_APP" ]; then
-    echo "ERROR: cannot launch missing app $DEV_APP" >&2
-    return 1
-  fi
-  if ! open "$DEV_APP"; then
-    echo "ERROR: open failed for $DEV_APP" >&2
-    return 1
-  fi
-  launch_timeout="${RUSTTUBE_DEPLOY_LAUNCH_TIMEOUT:-15}"
-  case "$launch_timeout" in
-    ''|*[!0-9]*) launch_timeout=15 ;;
-  esac
-  waited=0
-  while [ "$waited" -le "$launch_timeout" ]; do
-    if ! launched_records="$(scan_dev_processes)"; then
+  local deadline accepted=no diagnostic='' records remaining
+  deadline=0
+  while :; do
+    if ! records="$(scan_dev_processes)"; then
+      [ -z "$diagnostic" ] || printf '%s\n' "$diagnostic" >&2
       echo "ERROR: could not inspect processes while waiting for launched app" >&2
       return 1
     fi
-    if [ -n "$launched_records" ]; then
-      first_pid="$(printf '%s\n' "$launched_records" | awk 'NR == 1 { print $1 }')"
+    if [ -n "$records" ]; then
       echo "LAUNCH_STATUS=started"
-      echo "LAUNCHED_PID=$first_pid"
+      echo "LAUNCHED_PID=$(printf '%s\n' "$records" | awk 'NR == 1 { print $1 }')"
       return 0
     fi
+    if [ "$deadline" -eq 0 ]; then
+      deadline=$((SECONDS + launch_timeout))
+      remaining="$launch_timeout"
+    else
+      remaining=$((deadline - SECONDS))
+    fi
+    [ "$remaining" -gt 0 ] || break
+    if [ "$accepted" = no ]; then
+      if [ ! -f "$DEV_EXECUTABLE" ] || [ ! -x "$DEV_EXECUTABLE" ]; then
+        echo "ERROR: cannot launch missing or non-executable $DEV_EXECUTABLE" >&2
+        return 1
+      fi
+      # Bound open itself as well as retries. exec preserves the alarm.
+      if diagnostic="$(perl -e 'alarm shift; exec @ARGV or die "open: $!\n"' "$remaining" open "$DEV_APP" 2>&1)"; then
+        accepted=yes
+      else
+        case "$diagnostic" in
+          *-10827*|*kLSNoExecutableErr*) ;;
+          *) break ;;
+        esac
+      fi
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || continue
     sleep 1
-    waited=$((waited + 1))
   done
-  echo "ERROR: launched app process did not appear within ${launch_timeout}s" >&2
+  [ -z "$diagnostic" ] || printf '%s\n' "$diagnostic" >&2
+  if [ "$accepted" = yes ]; then
+    echo "ERROR: launched app process did not appear within ${launch_timeout}s" >&2
+  else
+    echo "ERROR: open failed for $DEV_APP" >&2
+  fi
   return 1
 }
 
-action_preflight() {
-  ACTIVE_STATUS="error-preflight"
+# These paths are checked before any bundle/metadata mutation. Do not follow
+# links, even dangling ones. Use rename(2), which cannot fall back to copying.
+exists() {
+  [ -e "$1" ] || [ -L "$1" ]
+}
+
+check_path() {
+  local path="$1" kind="$2"
+  if ! exists "$path"; then
+    return 0
+  fi
+  if [ ! -L "$path" ]; then
+    case "$kind" in
+      dir) [ ! -d "$path" ] || return 0 ;;
+      file) [ ! -f "$path" ] || return 0 ;;
+    esac
+  fi
+  die "unexpected $kind path: $path"
+}
+
+path_identity() {
+  # Perl stat uses the same device/inode fields on Big Sur and in the harness.
+  perl -e 'my @s = lstat shift; @s or die "stat: $!\n"; print "$s[0]:$s[1]\n"' "$1"
+}
+
+live_rename() {
+  if exists "$2"; then
+    die "rename destination already exists: $2"
+  fi
+  perl -e 'rename $ARGV[0], $ARGV[1] or die "rename: $!\n"' "$1" "$2" || die "could not rename $1 to $2"
+}
+
+check_device() {
+  local path identity app_device
+  identity="$(path_identity "$HOME/Applications")" || die "could not inspect Applications volume"
+  app_device="${identity%%:*}"
+  for path in "$@"; do
+    if exists "$path"; then
+      identity="$(path_identity "$path")" || die "could not inspect filesystem for $path"
+      [ "${identity%%:*}" = "$app_device" ] || die "deployment paths are on different filesystems: $path"
+    fi
+  done
+}
+
+lock_deployment() {
+  check_path "$HOME/Library" dir
+  mkdir -p "$HOME/Library" || die "could not create Library"
+  check_path "$LOCK_FILE" file
+  # The shell and its children retain the open file description; the kernel
+  # releases the lock even after SIGKILL. Never unlink the lock file.
+  exec 9>>"$LOCK_FILE" || die "could not open deployment lock"
+  perl -MFcntl=:flock -e 'open my $lock, ">&=9" or die "lock fd: $!\n"; flock($lock, LOCK_EX|LOCK_NB) or die "flock: $!\n"' ||
+    die "another deployment transaction is active or the lock is unavailable"
+}
+
+# Path indices: stable, previous, parked current, parked previous, incoming.
+# Build one move plan and use it for forward execution and reverse recovery.
+plan_moves() {
+  local mode="$1" current="$2" previous="$3"
+  if [ "$mode" = rollback ]; then
+    MOVE_FROM=(0 1 2)
+    MOVE_TO=(2 0 1)
+  elif [ "$current" = - ]; then
+    MOVE_FROM=(4)
+    MOVE_TO=(0)
+  elif [ "$previous" = - ]; then
+    MOVE_FROM=(0 4 2)
+    MOVE_TO=(2 0 1)
+  else
+    MOVE_FROM=(1 0 4 2)
+    MOVE_TO=(3 2 0 1)
+  fi
+}
+
+inspect_layout() {
+  local path identity observed=() expected=() step from to extra
+  RECOVERY=none
+  TXN_PATHS=("$DEV_APP" "$PREV_APP" "$TRANSACTION/parked-current.app"
+    "$TRANSACTION/parked-previous.app" "$TRANSACTION/incoming.app")
+  for path in "$HOME/Applications" "$HOME/Library" "$HOME/Library/Application Support" "$STATE_ROOT" "$PREV_DIR" "$TRANSACTION" "${TXN_PATHS[@]}"; do
+    check_path "$path" dir
+  done
+  for path in "$CURRENT_META" "$PREVIOUS_META"; do
+    check_path "$path" file
+  done
+  for path in "${TXN_PATHS[@]}"; do
+    identity=-
+    if exists "$path"; then
+      identity="$(path_identity "$path")" || die "could not identify $path"
+    fi
+    observed+=("$identity")
+  done
+  CURRENT_ID="${observed[0]}"
+  PREVIOUS_ID="${observed[1]}"
+  # Older helpers left PID-named evidence without a reliable identity record.
+  for path in "$STATE_ROOT"/txn.* "$STATE_ROOT"/rollback.* "$HOME/Applications"/.RustTube\ Dev.app.incoming.*; do
+    if exists "$path"; then
+      RECOVERY=ambiguous
+      RECOVERY_DETAIL="legacy transaction evidence: $path"
+      break
+    fi
+  done
+  if [ "$RECOVERY" = none ] && [ -d "$TRANSACTION" ]; then
+    RECOVERY=ambiguous
+    RECOVERY_DETAIL="transaction intent does not match the observed bundle paths"
+    check_path "$TRANSACTION/intent" file
+    check_path "$TRANSACTION/verified" dir
+    check_path "$TRANSACTION/next-current.meta" file
+    check_path "$TRANSACTION/next-previous.meta" file
+    if [ -f "$TRANSACTION/intent" ] && IFS=' ' read -r TXN_MODE OLD_CURRENT OLD_PREVIOUS INCOMING HAS_CURRENT_META HAS_PREVIOUS_META extra < "$TRANSACTION/intent" &&
+      [[ -z "$extra" && "$HAS_CURRENT_META" =~ ^[01]$ && "$HAS_PREVIOUS_META" =~ ^[01]$ ]] &&
+      [[ "$OLD_CURRENT" =~ ^(-|[0-9]+:[0-9]+)$ && "$OLD_PREVIOUS" =~ ^(-|[0-9]+:[0-9]+)$ ]] &&
+      { [[ "$TXN_MODE" = deploy && "$INCOMING" =~ ^[0-9]+:[0-9]+$ && "$HAS_CURRENT_META" = 1 ]] ||
+        [[ "$TXN_MODE" = rollback && "$OLD_CURRENT" != - && "$OLD_PREVIOUS" != - && "$INCOMING" = - ]]; } &&
+      { [ "$HAS_CURRENT_META" = 0 ] || [ -f "$TRANSACTION/next-current.meta" ]; } &&
+      { [ "$HAS_PREVIOUS_META" = 0 ] || [ -f "$TRANSACTION/next-previous.meta" ]; }; then
+      plan_moves "$TXN_MODE" "$OLD_CURRENT" "$OLD_PREVIOUS"
+      expected=("$OLD_CURRENT" "$OLD_PREVIOUS" - - "$INCOMING")
+      TXN_STEP=-1
+      for ((step = 0; step <= ${#MOVE_FROM[@]}; step++)); do
+        if [ "${observed[*]}" = "${expected[*]}" ]; then
+          TXN_STEP="$step"
+          break
+        fi
+        [ "$step" -lt "${#MOVE_FROM[@]}" ] || break
+        from="${MOVE_FROM[step]}"
+        to="${MOVE_TO[step]}"
+        expected[to]="${expected[from]}"
+        expected[from]=-
+      done
+      if [ -d "$TRANSACTION/verified" ]; then
+        if [ "$TXN_STEP" -eq "${#MOVE_FROM[@]}" ]; then
+          RECOVERY=publish
+        fi
+      elif [ "$TXN_STEP" -ge 0 ]; then
+        RECOVERY=restore
+      fi
+    fi
+  elif [ "$RECOVERY" = none ]; then
+    if { [ "$CURRENT_ID" = - ] && exists "$CURRENT_META"; } ||
+      { [ "$PREVIOUS_ID" = - ] && exists "$PREVIOUS_META"; } ||
+      { [ "$CURRENT_ID" = - ] && exists "$PREVIOUS_META"; }; then
+      RECOVERY=ambiguous
+      RECOVERY_DETAIL="legacy bundle/metadata mismatch; cannot establish which record belongs to the retained bundle"
+    elif [ "$CURRENT_ID" = - ] && [ "$PREVIOUS_ID" != - ]; then
+      RECOVERY=legacy
+    fi
+  fi
+  if [ "$RECOVERY" != none ]; then
+    echo "RECOVERY_REQUIRED=yes"
+    echo "RECOVERY_LAYOUT=current:${observed[0]} previous:${observed[1]} parked_current:${observed[2]} parked_previous:${observed[3]} incoming:${observed[4]}"
+    echo "RECOVERY_ACTION=$RECOVERY"
+  else
+    echo "RECOVERY_REQUIRED=no"
+  fi
+  if [ "$RECOVERY" = ambiguous ]; then
+    die "$RECOVERY_DETAIL; preserving recovery evidence"
+  fi
+}
+
+publish_meta() {
+  local slot="$1" present="$2" target="$3" scratch="$WORK_DIR/publish-$1.meta"
+  check_path "$target" file
+  if [ "$present" = 1 ]; then
+    cp -p "$TRANSACTION/next-$slot.meta" "$scratch" && mv -f "$scratch" "$target" ||
+      die "could not publish $slot metadata; transaction retained"
+  else
+    rm -f "$target" || die "could not remove $slot metadata; transaction retained"
+  fi
+}
+
+retire_transaction() {
+  # Remove the journal from discovery atomically before deleting its contents.
+  live_rename "$TRANSACTION" "$WORK_DIR/completed-$RECOVERED"
+}
+
+finish_publication() {
+  publish_meta current "$HAS_CURRENT_META" "$CURRENT_META"
+  publish_meta previous "$HAS_PREVIOUS_META" "$PREVIOUS_META"
+  retire_transaction
+}
+
+shutdown_for_mutation() {
+  local rc=0
+  # close_dev_app deliberately handles failures with errexit disabled.
+  set +e
+  close_dev_app
+  rc=$?
+  set -e
+  case "$rc" in
+    0) ;;
+    20)
+      echo "DEPLOY_STATUS=deferred-running"
+      echo "DEFERRED_REASON=development app is still running after bounded graceful and forced shutdown"
+      exit 2 ;;
+    *) die "could not close running development app safely (rc=$rc)" ;;
+  esac
+}
+
+rescan_before_mutation() {
+  local rc=0
+  ensure_dev_app_stopped_before_replace || rc=$?
+  case "$rc" in
+    0) ;;
+    20)
+      if [ "$RECOVERED" = yes ]; then
+        die "recovery completed but development app relaunched before replacement"
+      fi
+      echo "DEPLOY_STATUS=deferred-running"
+      echo "DEFERRED_REASON=development app started or remained running before bundle replacement"
+      exit 2 ;;
+    *) die "could not verify development app is stopped before bundle replacement (rc=$rc)" ;;
+  esac
+}
+
+recover_transaction() {
+  local step from to
+  case "$RECOVERY" in
+    none) return 0 ;;
+    legacy) live_rename "$PREV_APP" "$DEV_APP" ;;
+    publish) finish_publication ;;
+    restore)
+      for ((step = TXN_STEP - 1; step >= 0; step--)); do
+        from="${MOVE_TO[step]}"
+        to="${MOVE_FROM[step]}"
+        live_rename "${TXN_PATHS[from]}" "${TXN_PATHS[to]}"
+      done
+      retire_transaction ;;
+  esac
+  RECOVERED=yes
+  echo "RECOVERY_COMPLETED=yes"
+}
+
+verify_launch_option() {
+  case "$LAUNCH" in
+    0) ;;
+    1)
+      launch_timeout="${RUSTTUBE_DEPLOY_LAUNCH_TIMEOUT:-15}"
+      validate_timeout RUSTTUBE_DEPLOY_LAUNCH_TIMEOUT "$launch_timeout" 1 60 || die "invalid launch timeout" ;;
+    *) die "invalid --launch value '$LAUNCH'" ;;
+  esac
+}
+
+prepare_mutation() {
+  lock_deployment
+  inspect_layout
+  mkdir -p "$HOME/Applications" "$HOME/Library/Application Support" ||
+    die "could not create deployment parent directories"
+  mkdir -p -m 700 "$STATE_ROOT" "$PREV_DIR" || die "could not create deployment state directories"
+  check_device "$STATE_ROOT" "$PREV_DIR" "$TRANSACTION" "${TXN_PATHS[@]}" "$CURRENT_META" "$PREVIOUS_META"
+  WORK_DIR="$(mktemp -d "$STATE_ROOT/work.XXXXXX")" || die "could not create transaction workspace"
+  check_device "$WORK_DIR"
+}
+
+# Verify the original bundle that will be restored, or the committed bundle
+# that will remain. Never signal processes at these parked paths.
+verify_recoverable_current() {
+  local path="$DEV_APP"
+  case "$RECOVERY" in
+    legacy) path="$PREV_APP" ;;
+    restore)
+      if [ "$OLD_CURRENT" = - ]; then return 0; fi
+      if [ "$CURRENT_ID" != "$OLD_CURRENT" ]; then
+        if [ "$PREVIOUS_ID" = "$OLD_CURRENT" ]; then
+          path="$PREV_APP"
+        else
+          path="$TRANSACTION/parked-current.app"
+        fi
+      fi ;;
+  esac
+  if exists "$path"; then
+    verify_bundle "$path" existing || die "existing development app failed verification"
+  fi
+}
+
+swap_bundles() {
+  local mode="$1" draft="$WORK_DIR/draft" incoming_id=- deployed_at step from to
+  local next_current=0 next_previous=0 previous_source="$CURRENT_META"
+  if [ "$mode" = deploy ]; then
+    incoming_id="$(path_identity "$draft/incoming.app")" || die "could not identify incoming bundle"
+    deployed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || die "could not determine deployment time"
+    printf 'COMMIT=%s\nSHA256=%s\nDEPLOYED_AT=%s\n' "$COMMIT" "$actual_sha" "$deployed_at" > "$draft/next-current.meta" ||
+      die "could not stage new deployment metadata"
+    next_current=1
+    if [ "$CURRENT_ID" = - ]; then
+      previous_source="$PREVIOUS_META"
+    elif [ -f "$PREVIOUS_META" ]; then
+      cp -p "$PREVIOUS_META" "$draft/old-previous.meta" || die "could not snapshot outgoing previous metadata"
+    fi
+  elif [ -f "$PREVIOUS_META" ]; then
+    cp -p "$PREVIOUS_META" "$draft/next-current.meta" || die "could not snapshot previous metadata"
+    next_current=1
+  fi
+  if [ -f "$previous_source" ]; then
+    cp -p "$previous_source" "$draft/next-previous.meta" || die "could not snapshot retained metadata"
+    next_previous=1
+  fi
+  printf '%s %s %s %s %s %s\n' "$mode" "$CURRENT_ID" "$PREVIOUS_ID" "$incoming_id" "$next_current" "$next_previous" > "$draft/intent" ||
+    die "could not write transaction intent"
+  plan_moves "$mode" "$CURRENT_ID" "$PREVIOUS_ID"
+  rescan_before_mutation
+  live_rename "$draft" "$TRANSACTION"
+  for ((step = 0; step < ${#MOVE_FROM[@]}; step++)); do
+    from="${MOVE_FROM[step]}"
+    to="${MOVE_TO[step]}"
+    live_rename "${TXN_PATHS[from]}" "${TXN_PATHS[to]}"
+  done
+  local label=installed
+  if [ "$mode" = rollback ]; then label=rolled-back; fi
+  if ! verify_bundle "$DEV_APP" "$label"; then
+    inspect_layout
+    rescan_before_mutation
+    recover_transaction
+    if [ "$mode" = rollback ]; then
+      fail rollback_failed_restored_current "rolled-back bundle verification failed; current deployment restored"
+    fi
+    fail deploy_failed_restored "installed bundle verification failed; original layout restored"
+  fi
+  mkdir "$TRANSACTION/verified" || die "could not record verified swap; transaction retained"
+  HAS_CURRENT_META="$next_current"
+  HAS_PREVIOUS_META="$next_previous"
+  finish_publication
+}
+
+report_mutation_result() {
+  local outcome="$1"
+  if [ "$LAUNCH" = 1 ] && ! launch_dev_app; then
+    echo "DEPLOY_STATUS=${outcome}_launch_failed"
+    exit 1
+  fi
+  echo "DEPLOY_STATUS=$outcome"
+}
+
+check_remote_prerequisites() {
   if [ "$(uname -m)" != "x86_64" ]; then
     die "remote host is $(uname -m), expected x86_64"
   fi
   if [ ! -x /usr/libexec/PlistBuddy ]; then
     die "PlistBuddy is missing"
   fi
-  for tool in bash shasum tar plutil lipo otool vtool file ps mktemp open; do
+  for tool in bash shasum tar plutil lipo otool vtool file ps mktemp open perl; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       die "required remote tool is missing: $tool"
     fi
@@ -577,6 +922,12 @@ action_preflight() {
   if [ "$major" -lt 11 ]; then
     die "remote macOS $macos_version is older than 11.0"
   fi
+}
+
+action_preflight() {
+  ACTIVE_STATUS="error-preflight"
+  check_remote_prerequisites
+  inspect_layout
   echo "REMOTE_PREFLIGHT=ok"
   echo "REMOTE_ARCH=$(uname -m)"
   echo "REMOTE_MACOS=$macos_version"
@@ -604,9 +955,11 @@ action_cleanup() {
 
 action_status() {
   ACTIVE_STATUS="error-status"
+  inspect_layout
   echo "DEV_APP=$DEV_APP"
   if [ -d "$DEV_APP" ]; then
     echo "CURRENT_EXISTS=yes"
+    echo "CURRENT_DEPLOYED_AT=$(meta_get "$CURRENT_META" DEPLOYED_AT)"
     echo "CURRENT_COMMIT=$(meta_get "$CURRENT_META" COMMIT)"
     echo "CURRENT_SHA256=$(meta_get "$CURRENT_META" SHA256)"
   else
@@ -615,6 +968,7 @@ action_status() {
   if [ -d "$PREV_APP" ]; then
     echo "PREVIOUS_EXISTS=yes"
     echo "PREVIOUS_COMMIT=$(meta_get "$PREVIOUS_META" COMMIT)"
+    echo "PREVIOUS_DEPLOYED_AT=$(meta_get "$PREVIOUS_META" DEPLOYED_AT)"
     echo "PREVIOUS_SHA256=$(meta_get "$PREVIOUS_META" SHA256)"
   else
     echo "PREVIOUS_EXISTS=no"
@@ -630,10 +984,7 @@ action_deploy() {
   ACTIVE_STATUS="deploy_failed"
   [ -n "$STAGE" ] || die "deploy requires --stage"
   [ -n "$ARCHIVE_NAME" ] || die "deploy requires --archive-name"
-  case "$LAUNCH" in
-    0|1) ;;
-    *) die "invalid --launch value '$LAUNCH'" ;;
-  esac
+  verify_launch_option
   validate_stage_path "$STAGE"
   validate_archive_name "$ARCHIVE_NAME"
   validate_commit "$COMMIT"
@@ -687,277 +1038,56 @@ action_deploy() {
     die "candidate bundle verification failed"
   fi
 
-  mkdir -p "$HOME/Applications" || die "could not create $HOME/Applications"
-  mkdir -p "$PREV_DIR" || die "could not create deployment state directory"
-  chmod 700 "$STATE_ROOT" "$PREV_DIR" 2>/dev/null || true
+  prepare_mutation
+  verify_recoverable_current
+  mkdir "$WORK_DIR/draft" || die "could not create transaction draft"
+  cp -pR "$candidate" "$WORK_DIR/draft/incoming.app" || die "could not stage incoming bundle on the deployment volume"
+  check_device "$WORK_DIR" "$WORK_DIR/draft" "$WORK_DIR/draft/incoming.app"
+  verify_bundle "$WORK_DIR/draft/incoming.app" incoming || die "incoming bundle verification failed"
 
-  current_exists=0
-  if [ -e "$DEV_APP" ]; then
-    if [ ! -d "$DEV_APP" ]; then
-      die "existing development app path is not a bundle directory: $DEV_APP"
-    fi
-    if ! verify_bundle "$DEV_APP" existing; then
-      die "existing development app failed verification; refusing to replace it"
-    fi
-    current_exists=1
+  shutdown_for_mutation
+  if [ "$RECOVERY" != none ]; then
+    rescan_before_mutation
+    recover_transaction
+    inspect_layout
   fi
-  old_current_commit="$(meta_get "$CURRENT_META" COMMIT)"
-  old_current_sha="$(meta_get "$CURRENT_META" SHA256)"
-
-  set +e
-  close_dev_app
-  close_rc=$?
-  set -e
-  if [ "$close_rc" -eq 20 ]; then
-    echo "DEPLOY_STATUS=deferred-running"
-    echo "DEFERRED_REASON=development app is still running after bounded graceful and forced shutdown"
-    exit 2
-  elif [ "$close_rc" -ne 0 ]; then
-    die "could not close running development app safely (rc=$close_rc)"
-  fi
-
-  set +e
-  ensure_dev_app_stopped_before_replace
-  guard_rc=$?
-  set -e
-  if [ "$guard_rc" -eq 20 ]; then
-    echo "DEPLOY_STATUS=deferred-running"
-    echo "DEFERRED_REASON=development app started or remained running before bundle replacement"
-    exit 2
-  elif [ "$guard_rc" -ne 0 ]; then
-    die "could not verify development app is stopped before bundle replacement (rc=$guard_rc)"
-  fi
-
-  txn="$STATE_ROOT/txn.$$"
-  if [ -e "$txn" ]; then
-    die "transaction directory already exists: $txn"
-  fi
-  mkdir -p "$txn" || die "could not create transaction directory"
-  chmod 700 "$txn" 2>/dev/null || true
-  incoming="$HOME/Applications/.RustTube Dev.app.incoming.$$"
-  if [ -e "$incoming" ]; then
-    rm -rf "$incoming" || die "could not remove stale incoming path $incoming"
-  fi
-  if ! mv "$candidate" "$incoming"; then
-    rm -rf "$txn" 2>/dev/null || true
-    die "could not move candidate to Applications volume"
-  fi
-
-  new_previous=0
-  installed=0
-  failure_detail=""
-  if [ "$current_exists" -eq 1 ]; then
-    if [ -e "$PREV_APP" ]; then
-      if ! mv "$PREV_APP" "$txn/old-previous.app"; then
-        failure_detail="could not archive existing previous deployment"
-      fi
-    fi
-    if [ -z "$failure_detail" ]; then
-      if mv "$DEV_APP" "$PREV_APP"; then
-        new_previous=1
-      else
-        failure_detail="could not move existing deployment to previous slot"
-      fi
-    fi
-  fi
-  if [ -z "$failure_detail" ]; then
-    if mv "$incoming" "$DEV_APP"; then
-      installed=1
-      if ! verify_bundle "$DEV_APP" installed; then
-        failure_detail="installed bundle verification failed"
-      fi
-    else
-      failure_detail="could not install candidate bundle"
-    fi
-  fi
-
-  if [ -n "$failure_detail" ]; then
-    restore_ok=1
-    if [ "$installed" -eq 1 ] && [ -e "$DEV_APP" ]; then
-      if ! mv "$DEV_APP" "$txn/failed.app"; then
-        restore_ok=0
-      fi
-    fi
-    if [ "$restore_ok" -eq 1 ] && [ "$new_previous" -eq 1 ]; then
-      if ! mv "$PREV_APP" "$DEV_APP"; then
-        restore_ok=0
-      fi
-    fi
-    if [ "$restore_ok" -eq 1 ] && [ -e "$txn/old-previous.app" ]; then
-      if ! mv "$txn/old-previous.app" "$PREV_APP"; then
-        restore_ok=0
-      fi
-    fi
-    if [ "$restore_ok" -eq 1 ]; then
-      rm -rf "$txn" "$incoming" 2>/dev/null || true
-      echo "ERROR: replacement failed: $failure_detail; previous deployment restored" >&2
-      if [ "$current_exists" -eq 1 ]; then
-        echo "DEPLOY_STATUS=deploy_failed_restored"
-      else
-        echo "DEPLOY_STATUS=deploy_failed"
-      fi
-      exit 1
-    fi
-    echo "ERROR: replacement failed ($failure_detail) and restore failed; recovery files retained in $txn" >&2
-    echo "DEPLOY_STATUS=deploy_failed_restore_failed"
-    exit 1
-  fi
-
-  if [ "$current_exists" -eq 1 ]; then
-    write_meta "$PREVIOUS_META" "${old_current_commit:-unknown}" "$old_current_sha" || \
-      echo "WARNING: could not write previous deployment metadata" >&2
-  fi
-  write_meta "$CURRENT_META" "$COMMIT" "$actual_sha" || \
-    echo "WARNING: could not write current deployment metadata" >&2
-  rm -rf "$txn" 2>/dev/null || echo "WARNING: could not remove old previous deployment backup $txn" >&2
-  cleanup_stage_dir "$STAGE" || true
-  STAGE_TO_CLEAN=""
-
+  swap_bundles deploy
   echo "DEV_APP=$DEV_APP"
   echo "DEPLOYED_COMMIT=$COMMIT"
   echo "DEPLOYED_SHA256=$actual_sha"
-  if [ "$current_exists" -eq 1 ]; then
-    echo "RETAINED_PREVIOUS=yes"
-    echo "PREVIOUS_COMMIT=$(meta_get "$PREVIOUS_META" COMMIT)"
-  elif [ -d "$PREV_APP" ]; then
+  if [ -d "$PREV_APP" ]; then
     echo "RETAINED_PREVIOUS=yes"
     echo "PREVIOUS_COMMIT=$(meta_get "$PREVIOUS_META" COMMIT)"
   else
     echo "RETAINED_PREVIOUS=no"
   fi
-
-  if [ "$LAUNCH" = "1" ]; then
-    if launch_dev_app; then
-      echo "DEPLOY_STATUS=deployed"
-    else
-      echo "DEPLOY_STATUS=deployed_launch_failed"
-      exit 1
-    fi
-  else
-    echo "DEPLOY_STATUS=deployed"
-  fi
+  report_mutation_result deployed
 }
 
 action_rollback() {
   ACTIVE_STATUS="rollback_failed"
-  case "$LAUNCH" in
-    0|1) ;;
-    *) die "invalid --launch value '$LAUNCH'" ;;
-  esac
-  if [ ! -d "$DEV_APP" ]; then
-    die "no current deployment to roll back at $DEV_APP"
+  verify_launch_option
+  prepare_mutation
+  verify_recoverable_current
+  if [ "$RECOVERY" = none ]; then
+    [ -d "$DEV_APP" ] || die "no current deployment to roll back at $DEV_APP"
+    [ -d "$PREV_APP" ] || die "no previous deployment retained at $PREV_APP"
+    verify_bundle "$PREV_APP" previous || die "retained previous deployment failed verification; refusing rollback"
+    mkdir "$WORK_DIR/draft" || die "could not create transaction draft"
   fi
-  if [ ! -d "$PREV_APP" ]; then
-    die "no previous deployment retained at $PREV_APP"
+  shutdown_for_mutation
+  if [ "$RECOVERY" != none ]; then
+    rescan_before_mutation
+    recover_transaction
+    fail recovery_completed "interrupted transaction repaired; inspect --status before requesting a new rollback"
   fi
-  if ! verify_bundle "$PREV_APP" previous; then
-    die "retained previous deployment failed verification; refusing rollback"
-  fi
-  cur_commit="$(meta_get "$CURRENT_META" COMMIT)"
-  cur_sha="$(meta_get "$CURRENT_META" SHA256)"
-  prev_commit="$(meta_get "$PREVIOUS_META" COMMIT)"
-  prev_sha="$(meta_get "$PREVIOUS_META" SHA256)"
-
-  set +e
-  close_dev_app
-  close_rc=$?
-  set -e
-  if [ "$close_rc" -eq 20 ]; then
-    echo "DEPLOY_STATUS=deferred-running"
-    echo "DEFERRED_REASON=development app is still running after bounded graceful and forced shutdown"
-    exit 2
-  elif [ "$close_rc" -ne 0 ]; then
-    die "could not close running development app safely (rc=$close_rc)"
-  fi
-
-  set +e
-  ensure_dev_app_stopped_before_replace
-  guard_rc=$?
-  set -e
-  if [ "$guard_rc" -eq 20 ]; then
-    echo "DEPLOY_STATUS=deferred-running"
-    echo "DEFERRED_REASON=development app started or remained running before bundle replacement"
-    exit 2
-  elif [ "$guard_rc" -ne 0 ]; then
-    die "could not verify development app is stopped before bundle replacement (rc=$guard_rc)"
-  fi
-
-  txn="$STATE_ROOT/rollback.$$"
-  if [ -e "$txn" ]; then
-    die "rollback transaction directory already exists: $txn"
-  fi
-  mkdir -p "$txn" || die "could not create rollback transaction directory"
-  chmod 700 "$txn" 2>/dev/null || true
-  if ! mv "$DEV_APP" "$txn/current.app"; then
-    rm -rf "$txn" 2>/dev/null || true
-    die "could not move current deployment aside"
-  fi
-  if ! mv "$PREV_APP" "$DEV_APP"; then
-    if ! mv "$txn/current.app" "$DEV_APP"; then
-      echo "ERROR: rollback failed to install previous and could not restore current; recovery files in $txn" >&2
-      echo "DEPLOY_STATUS=rollback_failed_restore_failed"
-      exit 1
-    fi
-    rm -rf "$txn" 2>/dev/null || true
-    die "could not move previous deployment into place"
-  fi
-  if ! verify_bundle "$DEV_APP" rolled-back; then
-    restore_ok=1
-    if ! mv "$DEV_APP" "$PREV_APP"; then
-      restore_ok=0
-    fi
-    if [ "$restore_ok" -eq 1 ] && ! mv "$txn/current.app" "$DEV_APP"; then
-      restore_ok=0
-    fi
-    if [ "$restore_ok" -eq 1 ]; then
-      rm -rf "$txn" 2>/dev/null || true
-      echo "ERROR: rolled-back bundle verification failed; current deployment restored" >&2
-      echo "DEPLOY_STATUS=rollback_failed_restored_current"
-      exit 1
-    fi
-    echo "ERROR: rolled-back bundle verification failed and restore failed; recovery files retained in $txn" >&2
-    echo "DEPLOY_STATUS=rollback_failed_restore_failed"
-    exit 1
-  fi
-  if ! mv "$txn/current.app" "$PREV_APP"; then
-    restore_ok=1
-    if ! mv "$DEV_APP" "$PREV_APP"; then
-      restore_ok=0
-    fi
-    if [ "$restore_ok" -eq 1 ] && ! mv "$txn/current.app" "$DEV_APP"; then
-      restore_ok=0
-    fi
-    if [ "$restore_ok" -eq 1 ]; then
-      rm -rf "$txn" 2>/dev/null || true
-      echo "ERROR: could not retain former current deployment; rollback aborted and current restored" >&2
-      echo "DEPLOY_STATUS=rollback_failed_restored_current"
-      exit 1
-    fi
-    echo "ERROR: could not retain former current deployment and restore failed; recovery files retained in $txn" >&2
-    echo "DEPLOY_STATUS=rollback_failed_restore_failed"
-    exit 1
-  fi
-  write_meta "$CURRENT_META" "${prev_commit:-unknown}" "$prev_sha" || \
-    echo "WARNING: could not write current deployment metadata" >&2
-  write_meta "$PREVIOUS_META" "${cur_commit:-unknown}" "$cur_sha" || \
-    echo "WARNING: could not write previous deployment metadata" >&2
-  rm -rf "$txn" 2>/dev/null || true
-
+  swap_bundles rollback
   echo "DEV_APP=$DEV_APP"
-  echo "ROLLED_BACK_TO_COMMIT=${prev_commit:-unknown}"
-  echo "ROLLED_BACK_SHA256=$prev_sha"
+  echo "ROLLED_BACK_TO_COMMIT=$(meta_get "$CURRENT_META" COMMIT)"
+  echo "ROLLED_BACK_SHA256=$(meta_get "$CURRENT_META" SHA256)"
   echo "RETAINED_PREVIOUS=yes"
-  echo "PREVIOUS_COMMIT=${cur_commit:-unknown}"
-  if [ "$LAUNCH" = "1" ]; then
-    if launch_dev_app; then
-      echo "DEPLOY_STATUS=rolled_back"
-    else
-      echo "DEPLOY_STATUS=rolled_back_launch_failed"
-      exit 1
-    fi
-  else
-    echo "DEPLOY_STATUS=rolled_back"
-  fi
+  echo "PREVIOUS_COMMIT=$(meta_get "$PREVIOUS_META" COMMIT)"
+  report_mutation_result rolled_back
 }
 
 ACTION=""
