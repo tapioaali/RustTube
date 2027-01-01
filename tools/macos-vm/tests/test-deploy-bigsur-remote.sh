@@ -1,5 +1,5 @@
 #!/bin/bash
-# Focused controlled-fixture tests for the Dev-instance shutdown path in
+# Controlled-fixture tests for shutdown, transaction recovery and launch in
 # tools/macos-vm/deploy-bigsur-remote.sh.
 #
 # Runs locally under Linux or Git Bash without the physical Mac and without
@@ -155,6 +155,17 @@ EOF
 #!/bin/bash
 state="${MOCK_STATE_DIR:?MOCK_STATE_DIR is required}"
 printf '%s\n' "$*" >> "$state/open.log"
+case "${TEST_OPEN:-accepted}" in
+  permanent) echo 'LaunchServices: permission denied' >&2; exit 1 ;;
+  transient)
+    if [ "$(wc -l < "$state/open.log")" -eq 1 ]; then
+      echo 'LaunchServices: -10827 (kLSNoExecutableErr)' >&2
+      exit 1
+    fi
+    printf '5101\t%s\tThu Dec 31 10:45:00 2026\t%s/Contents/MacOS/rusttube\n' \
+      "$(id -u)" "$1" >> "$state/processes.tsv"
+    ;;
+esac
 exit 0
 EOF
   cat > "$scen/kill.sh" <<'EOF'
@@ -269,12 +280,14 @@ lipo() { printf '%s\n' x86_64; }
 vtool() { printf 'platform MACOS\nminos 11.0\n'; }
 otool() { printf '%s:\n\t/usr/lib/libSystem.B.dylib\n' "\$2"; }
 kill() { bash "$scen/kill.sh" "\$@"; }
+check_remote_prerequisites() { macos_version=11.7.11; }
+if [ -n "\${TEST_OVERRIDES:-}" ]; then source "\$TEST_OVERRIDES"; fi
 export RUSTTUBE_DEPLOY_CLOSE_TIMEOUT="\${TEST_CLOSE_TIMEOUT:-1}"
 export RUSTTUBE_DEPLOY_FORCE_TIMEOUT="\${TEST_FORCE_TIMEOUT:-1}"
 COMMIT="$REPO_COMMIT"
 STAGE="$stage"
 ARCHIVE_NAME="RustTube-macos-x86_64.tar.gz"
-LAUNCH="0"
+LAUNCH="\${TEST_LAUNCH:-0}"
 action_$action
 EOF
 }
@@ -433,6 +446,7 @@ assert_successful_deploy() {
   assert_meta "$scen/home/Library/Application Support/RustTube Deploy/current.meta" COMMIT "$REPO_COMMIT"
   assert_meta "$scen/home/Library/Application Support/RustTube Deploy/previous.meta" COMMIT "$CURRENT_COMMIT"
   assert_meta "$scen/home/Library/Application Support/RustTube Deploy/previous.meta" SHA256 "$CURRENT_SHA"
+  assert_meta "$scen/home/Library/Application Support/RustTube Deploy/previous.meta" DEPLOYED_AT "2026-01-01T00:00:00Z"
   assert_no_open "$scen"
 }
 
@@ -723,6 +737,216 @@ fi'
   assert_state_unchanged "$scen2" "$scen2/snapshot"
 }
 
+write_transaction_overrides() {
+  cat > "$1/overrides.sh" <<'EOF'
+eval "$(declare -f live_rename | sed '1s/live_rename/original_rename/')"
+live_rename() {
+  if [ "${INTERRUPT:-}" = cleanup ] && [ "$1" = "$TRANSACTION" ]; then exit 97; fi
+  original_rename "$@"
+  case "${INTERRUPT:-}:$1:$2" in
+    previous:*:"$TRANSACTION/parked-previous.app"|\
+    current:*:"$TRANSACTION/parked-current.app"|\
+    installed:*:"$DEV_APP"|\
+    restored:"$TRANSACTION/parked-current.app":"$DEV_APP") exit 97 ;;
+  esac
+}
+eval "$(declare -f publish_meta | sed '1s/publish_meta/original_publish/')"
+publish_meta() {
+  case "${INTERRUPT:-}:$1" in
+    metadata:previous) exit 97 ;;
+    publication-error:previous) die "could not publish previous metadata; transaction retained" ;;
+  esac
+  original_publish "$@"
+}
+eval "$(declare -f verify_bundle | sed '1s/verify_bundle/original_verify/')"
+verify_bundle() {
+  [ "${FAIL_VERIFY:-}" != "$2" ] || return 1
+  original_verify "$@"
+}
+EOF
+}
+
+test_interrupted_deploy() {
+  for interruption in previous current installed metadata cleanup publication-error; do
+    scen="$TEST_ROOT/interrupted-deploy-$interruption"
+    setup_scenario "$scen"
+    state_root="$SCENARIO_HOME/Library/Application Support/RustTube Deploy"
+    printf 'COMMIT=%s\nCUSTOM=keep\n' "$CURRENT_COMMIT" > "$state_root/current.meta"
+    cp "$state_root/current.meta" "$scen/legacy.meta"
+    write_transaction_overrides "$scen"
+    run_remote "$scen" deploy 1 1 TEST_OVERRIDES="$scen/overrides.sh" INTERRUPT="$interruption"
+    if [ "$interruption" = publication-error ]; then
+      assert_rc "$scen" 1
+    else
+      assert_rc "$scen" 97
+    fi
+    snapshot_state "$scen" "$scen/interrupted"
+    for action in status preflight; do
+      run_remote "$scen" "$action" 1 1
+      assert_rc "$scen" 0
+      assert_out_contains "$scen" "RECOVERY_REQUIRED=yes"
+      assert_out_contains "$scen" "RECOVERY_LAYOUT=current:"
+      assert_state_unchanged "$scen" "$scen/interrupted"
+      assert_no_signals "$scen"
+    done
+    run_remote "$scen" rollback 1 1
+    assert_rc "$scen" 1
+    assert_out_contains "$scen" "DEPLOY_STATUS=recovery_completed"
+    run_remote "$scen" status 1 1
+    assert_rc "$scen" 0
+    assert_out_contains "$scen" "RECOVERY_REQUIRED=no"
+    case "$interruption" in
+      metadata|cleanup|publication-error)
+        assert_marker "$SCENARIO_HOME/Applications/RustTube Dev.app" candidate-new
+        assert_out_contains "$scen" "CURRENT_COMMIT=$REPO_COMMIT"
+        cmp "$scen/legacy.meta" "$state_root/previous.meta" || exit 1
+        cp "$state_root/current.meta" "$scen/deployed.meta"
+        run_remote "$scen" rollback 1 1
+        assert_rc "$scen" 0
+        cmp "$scen/legacy.meta" "$state_root/current.meta" || exit 1
+        cmp "$scen/deployed.meta" "$state_root/previous.meta" || exit 1 ;;
+      *)
+        assert_marker "$SCENARIO_HOME/Applications/RustTube Dev.app" current-old
+        assert_out_contains "$scen" "CURRENT_COMMIT=$CURRENT_COMMIT"
+        assert_out_contains "$scen" "PREVIOUS_DEPLOYED_AT=2025-12-31T00:00:00Z" ;;
+    esac
+  done
+}
+
+test_interrupted_rollback() {
+  scen="$TEST_ROOT/interrupted-rollback"
+  setup_scenario "$scen"
+  snapshot_state "$scen" "$scen/original"
+  write_transaction_overrides "$scen"
+  run_remote "$scen" rollback 1 1 TEST_OVERRIDES="$scen/overrides.sh" INTERRUPT=installed
+  assert_rc "$scen" 97
+  snapshot_state "$scen" "$scen/interrupted"
+  add_process "$scen" 5201 "$TEST_UID" "Thu Dec 31 11:00:00 2026" "$(dev_executable "$scen")"
+  : > "$scen/state/ignore_term.5201"
+  : > "$scen/state/kill_survives.5201"
+  run_remote "$scen" rollback 1 1 TEST_LAUNCH=1 RUSTTUBE_DEPLOY_LAUNCH_TIMEOUT=61
+  assert_rc "$scen" 1
+  assert_no_signals "$scen"
+  assert_state_unchanged "$scen" "$scen/interrupted"
+  run_remote "$scen" rollback 1 1
+  assert_rc "$scen" 2
+  assert_out_contains "$scen" "DEPLOY_STATUS=deferred-running"
+  assert_state_unchanged "$scen" "$scen/interrupted"
+  sed '/^5201[[:space:]]/d' "$scen/state/processes.tsv" > "$scen/state/processes.tmp"
+  mv "$scen/state/processes.tmp" "$scen/state/processes.tsv"
+  run_remote "$scen" rollback 1 1 TEST_OVERRIDES="$scen/overrides.sh" INTERRUPT=restored
+  assert_rc "$scen" 97
+  run_remote "$scen" rollback 1 1
+  assert_rc "$scen" 1
+  assert_out_contains "$scen" "DEPLOY_STATUS=recovery_completed"
+  assert_state_unchanged "$scen" "$scen/original"
+  run_remote "$scen" rollback 1 1 TEST_OVERRIDES="$scen/overrides.sh" FAIL_VERIFY=rolled-back
+  assert_rc "$scen" 1
+  assert_out_contains "$scen" "DEPLOY_STATUS=rollback_failed_restored_current"
+  assert_state_unchanged "$scen" "$scen/original"
+  run_remote "$scen" rollback 1 1 TEST_OVERRIDES="$scen/overrides.sh" INTERRUPT=current
+  assert_rc "$scen" 97
+  run_remote "$scen" deploy 1 1
+  assert_out_contains "$scen" "RECOVERY_COMPLETED=yes"
+  assert_successful_deploy "$scen"
+}
+
+test_legacy_missing_current() {
+  scen="$TEST_ROOT/legacy-missing-current"
+  setup_scenario "$scen"
+  rm -r "$SCENARIO_HOME/Applications/RustTube Dev.app"
+  snapshot_state "$scen" "$scen/original"
+  for action in status preflight rollback deploy; do
+    run_remote "$scen" "$action" 1 1
+    assert_rc "$scen" 1
+    assert_out_contains "$scen" "RECOVERY_ACTION=ambiguous"
+    assert_state_unchanged "$scen" "$scen/original"
+    assert_no_signals "$scen"
+  done
+  rm "$SCENARIO_HOME/Library/Application Support/RustTube Deploy/"*.meta
+  run_remote "$scen" rollback 1 1
+  assert_rc "$scen" 1
+  assert_out_contains "$scen" "DEPLOY_STATUS=recovery_completed"
+  assert_marker "$SCENARIO_HOME/Applications/RustTube Dev.app" previous-old
+  [ ! -e "$SCENARIO_HOME/Library/Application Support/RustTube Deploy/current.meta" ] || exit 1
+}
+
+test_cross_device_and_lock() {
+  scen="$TEST_ROOT/cross-device"
+  setup_scenario "$scen"
+  snapshot_state "$scen" "$scen/original"
+  cat > "$scen/overrides.sh" <<'EOF'
+eval "$(declare -f path_identity | sed '1s/path_identity/original_identity/')"
+path_identity() {
+  if [ "$1" = "$PREV_DIR" ]; then
+    echo 99999999:1
+  else
+    original_identity "$@"
+  fi
+}
+EOF
+  run_remote "$scen" rollback 1 1 TEST_OVERRIDES="$scen/overrides.sh"
+  assert_rc "$scen" 1
+  assert_err_contains "$scen" "different filesystems"
+  assert_state_unchanged "$scen" "$scen/original"
+  assert_no_signals "$scen"
+  rm "$SCENARIO_HOME/Library/Application Support/RustTube Deploy/current.meta"
+  mkdir "$SCENARIO_HOME/Library/Application Support/RustTube Deploy/current.meta"
+  run_remote "$scen" rollback 1 1
+  assert_rc "$scen" 1
+  assert_err_contains "$scen" "unexpected file path"
+
+  scen="$TEST_ROOT/concurrent"
+  setup_scenario "$scen"
+  cat > "$scen/overrides.sh" <<'EOF'
+eval "$(declare -f close_dev_app | sed '1s/close_dev_app/original_close/')"
+close_dev_app() {
+  TEST_OVERRIDES= bash "$0" 9>&- > "$MOCK_STATE_DIR/nested.out" 2> "$MOCK_STATE_DIR/nested.err"
+  echo "$?" > "$MOCK_STATE_DIR/nested.rc"
+  original_close
+}
+EOF
+  run_remote "$scen" rollback 1 1 TEST_OVERRIDES="$scen/overrides.sh"
+  assert_rc "$scen" 0
+  [ "$(cat "$scen/state/nested.rc")" = 1 ] || exit 1
+  grep -Fq 'another deployment transaction is active' "$scen/state/nested.err" || exit 1
+  assert_no_signals "$scen"
+}
+
+test_launch_outcomes() {
+  for mode in transient permanent accepted inspection; do
+    scen="$TEST_ROOT/launch-$mode"
+    setup_scenario "$scen"
+    case "$mode" in
+      transient)
+        run_remote "$scen" deploy 1 1 TEST_LAUNCH=1 TEST_OPEN=transient RUSTTUBE_DEPLOY_LAUNCH_TIMEOUT=5
+        assert_rc "$scen" 0
+        assert_out_contains "$scen" "LAUNCHED_PID=5101"
+        [ "$(wc -l < "$scen/state/open.log")" -eq 2 ] || exit 1 ;;
+      permanent|accepted)
+        run_remote "$scen" deploy 1 1 TEST_LAUNCH=1 TEST_OPEN="$mode" RUSTTUBE_DEPLOY_LAUNCH_TIMEOUT=3
+        assert_rc "$scen" 1
+        assert_out_contains "$scen" "DEPLOY_STATUS=deployed_launch_failed"
+        if [ "$mode" = permanent ]; then
+          assert_err_contains "$scen" "permission denied"
+        else
+          assert_err_contains "$scen" "process did not appear"
+        fi
+        [ "$(wc -l < "$scen/state/open.log")" -eq 1 ] || exit 1 ;;
+      inspection)
+        run_remote "$scen" deploy 1 1 TEST_LAUNCH=1 MOCK_PS_FAIL_AT=3
+        assert_rc "$scen" 1
+        assert_out_contains "$scen" "DEPLOY_STATUS=deployed_launch_failed"
+        assert_err_contains "$scen" "could not inspect processes"
+        assert_no_open "$scen" ;;
+    esac
+    assert_marker "$SCENARIO_HOME/Applications/RustTube Dev.app" candidate-new
+    assert_meta "$SCENARIO_HOME/Library/Application Support/RustTube Deploy/current.meta" COMMIT "$REPO_COMMIT"
+    run_remote "$scen" status 1 1
+    assert_out_contains "$scen" "RECOVERY_REQUIRED=no"
+  done
+}
+
 run_test "no Dev app running" test_no_dev_app
 run_test "graceful exit sends only SIGTERM" test_graceful_exit_no_sigkill
 run_test "TERM-resistant Dev exits via SIGKILL after bounded wait" test_forced_termination_after_graceful_timeout
@@ -737,6 +961,11 @@ run_test "relaunch during shutdown survivor defers without changes" test_relaunc
 run_test "force kill failure and survivor do not replace bundle" test_force_kill_failure_and_survivor_do_not_replace
 run_test "invalid timeouts fail before any signal or change" test_invalid_timeouts_validated_before_signaling
 run_test "rollback uses shutdown path and preserves bundles on failure" test_rollback_forced_shutdown_and_failure_unchanged
+run_test "deploy interruptions and metadata failure are recoverable" test_interrupted_deploy
+run_test "rollback recovery is repeatable and deferral preserves state" test_interrupted_rollback
+run_test "legacy missing current preserves ambiguous evidence" test_legacy_missing_current
+run_test "cross-device, unsafe layout and concurrent requests are refused" test_cross_device_and_lock
+run_test "launch retries transient errors and preserves committed bundles on failure" test_launch_outcomes
 
 echo "Tests run: $TESTS_RUN, failed: $TESTS_FAILED"
 if [ "$TESTS_FAILED" -ne 0 ]; then
