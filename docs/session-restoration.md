@@ -35,11 +35,13 @@ current owner. Restored offsets without duration metadata also use the history
 row's duration only as a clamp hint and are re-clamped when the real stream
 duration resolves.
 
-At startup a valid nonempty snapshot shows **Restore previous session** and
-**Start fresh**. The prompt and Restore banner are suppressed in Incognito,
-where restore/start-fresh are no-ops. Escape/close/background click is
-**Decide later**: the prompt is suppressed for that run, the snapshot stays
-pending, and a visible Restore banner remains. Restore recreates inert placeholder descriptors (including the
+At startup a valid nonempty snapshot shows **Restore previous session?** with
+**Yes** focused by default (Enter confirms) and **No** to start fresh.
+Escape and backdrop clicks leave the prompt open. **Always restore previous
+session if available** is off by default and can be changed in the prompt or
+Settings. It applies to future starts; when enabled, restoration skips the
+prompt. Incognito suppresses both prompting and automatic restoration.
+Restore recreates inert placeholder descriptors (including the
 selected tab by stable key), appends tabs opened while undecided, and never
 creates a `WatchPage`, player engine or media fetch until explicit Play. Start
 fresh atomically replaces the snapshot while retaining permanent pins. The UI

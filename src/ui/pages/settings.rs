@@ -932,6 +932,12 @@ impl SettingsPage {
                 switch("play-on-open", s.play_videos_automatically_when_opened, |s, v| s.play_videos_automatically_when_opened = v, cx),
                 cx,
             ))
+            .child(row(
+                "Always restore previous session if available",
+                "Restore open video tabs at startup without asking",
+                switch("always-restore-session", s.always_restore_previous_session, |s, v| s.always_restore_previous_session = v, cx),
+                cx,
+            ))
             .child(row("Speed button on the player", "Shows the speed on the player bar; scroll over it to change, click for normal", switch("speed-btn", s.speed_button, |s, v| s.speed_button = v, cx), cx))
             .child(row("Picture button on the player", "Brightness and tint, with preset effects", switch("picture-btn", s.picture_button, |s, v| s.picture_button = v, cx), cx))
             .child(row("Resume where you left off", "", switch("resume", s.resume_playback, |s, v| s.resume_playback = v, cx), cx))
