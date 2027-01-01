@@ -384,6 +384,10 @@ pub struct Player {
     /// Ledger updated_at baseline/reference from this owner's last claim or write;
     /// older/unchanged positions are ignored by paused-resume reconciliation.
     checkpoint_baseline: Option<i64>,
+    /// Test-only guard so headless player regressions exercise transport and
+    /// timers without loading libmpv or fetching network media.
+    #[cfg(test)]
+    test_disable_engine: bool,
 }
 
 static NEXT_CHECKPOINT_OWNER: AtomicU64 = AtomicU64::new(1);
@@ -649,6 +653,8 @@ impl Player {
             pending_start: None,
             checkpoint_owner: NEXT_CHECKPOINT_OWNER.fetch_add(1, AtomicOrdering::Relaxed),
             checkpoint_baseline: None,
+            #[cfg(test)]
+            test_disable_engine: false,
         }
         .with_cx(cx)
     }
@@ -810,6 +816,10 @@ impl Player {
     }
 
     fn ensure_mpv(&mut self, cx: &mut Context<Self>) -> Option<Arc<Mpv>> {
+        #[cfg(test)]
+        if self.test_disable_engine {
+            return None;
+        }
         if let Some(m) = &self.mpv {
             return Some(m.clone());
         }
@@ -1332,10 +1342,21 @@ impl Player {
     /// A removed or private video doesn't hold up the rest of the queue: its message
     /// shows for a moment, then the next one plays.
     fn skip_unavailable(&mut self, cx: &mut Context<Self>) {
+        // Record the failed entry even when it has no successor yet: playlist
+        // pagination can append one while a prepared paused page waits, and queue
+        // edits can move the entry before continuation. The successor is resolved
+        // against the live queue when the timer fires (#159).
         let candidate = self
             .queue_pos
-            .filter(|p| p + 1 < self.queue.len())
-            .map(|queue_pos| UnavailableSkip { serial: self.load_serial, queue_pos });
+            .and_then(|pos| self.queue.get(pos))
+            .and_then(|entry| {
+                let current = self.video.as_ref()?;
+                (current.id == entry.id).then(|| UnavailableSkip {
+                    serial: self.load_serial,
+                    queue_serial: self.queue_serial,
+                    entry: entry.id.clone(),
+                })
+            });
         // An unplayed prepared paused page retains the continuation until explicit
         // Play releases the prepared pause; no timer runs before that (#159).
         if let Some(skip) = self.unavailable_skip.on_unavailable(candidate, self.prepared_paused) {
@@ -1347,13 +1368,18 @@ impl Player {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |p, cx| {
-                if unavailable_skip_allowed(
-                    p.load_serial == skip.serial,
-                    p.queue_pos == Some(skip.queue_pos),
+                let successor = unavailable_skip_successor(
+                    p.load_serial,
+                    p.queue_serial,
+                    p.video.as_ref().map(|v| v.id.as_str()),
+                    &p.queue,
+                    p.queue_pos,
+                    &skip,
                     p.error.is_some(),
                     p.prepared_paused,
-                ) {
-                    p.play_queue_index(skip.queue_pos + 1, cx);
+                );
+                if let Some(next) = successor {
+                    p.play_queue_index(next, cx);
                 }
             });
         })
@@ -2784,7 +2810,21 @@ impl Player {
             &mut self.prepared_paused,
             |delay, skip| scheduled = Some((delay, skip)),
         );
-        if let Some((delay, skip)) = scheduled {
+        if let Some((delay, skip)) = scheduled
+            && unavailable_skip_position(
+                self.load_serial,
+                self.queue_serial,
+                self.video.as_ref().map(|v| v.id.as_str()),
+                &self.queue,
+                self.queue_pos,
+                &skip,
+                self.error.is_some(),
+                self.prepared_paused,
+            )
+            .is_some()
+        {
+            // The entry is still current; the timer resolves its live successor
+            // when it fires, so a later pagination append or queue move is honored.
             self.schedule_unavailable_skip(delay, skip, cx);
         }
     }
@@ -4153,16 +4193,21 @@ fn reused_report_retirement(outgoing_started: bool) -> ReusedReportRetirement {
 
 const UNAVAILABLE_SKIP_DELAY: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct UnavailableSkip {
+    /// The failed load (stream lookup) identity.
     serial: u64,
-    queue_pos: usize,
+    /// The queue generation at the time of failure; replacing the queue
+    /// invalidates the continuation, while appending or moving entries does not.
+    queue_serial: u64,
+    /// The failed queue entry's video identity.
+    entry: String,
 }
 
 /// Tracks an unavailable playlist entry's delayed queue continuation (#159).
 /// An unplayed prepared paused page holds the continuation until explicit Play,
 /// so nothing advances or even schedules a timer prematurely.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct UnavailableSkipState {
     pending: Option<UnavailableSkip>,
 }
@@ -4193,8 +4238,8 @@ impl UnavailableSkipState {
     }
 
     #[cfg(test)]
-    fn pending(&self) -> Option<UnavailableSkip> {
-        self.pending
+    fn pending(&self) -> Option<&UnavailableSkip> {
+        self.pending.as_ref()
     }
 }
 
@@ -4219,16 +4264,59 @@ fn release_unavailable_on_play(
     }
 }
 
-/// Whether the delayed unavailable-video continuation may advance the queue.
-/// An unplayed prepared paused page keeps its error visible until explicit Play
-/// releases its playback intent (#159).
-fn unavailable_skip_allowed(
-    load_matches: bool,
-    queue_pos_matches: bool,
+/// Resolves the live queue position of the failed entry for a pending
+/// unavailable-video continuation. The continuation is invalidated if the load,
+/// queue generation or queue entry has been replaced, or if the prepared pause
+/// has not yet been released (#159).
+#[allow(clippy::too_many_arguments)]
+fn unavailable_skip_position(
+    load_serial: u64,
+    queue_serial: u64,
+    current_video: Option<&str>,
+    queue: &[VideoItem],
+    queue_pos: Option<usize>,
+    skip: &UnavailableSkip,
     has_error: bool,
     prepared_paused: bool,
-) -> bool {
-    load_matches && queue_pos_matches && has_error && !prepared_paused
+) -> Option<usize> {
+    if load_serial != skip.serial
+        || queue_serial != skip.queue_serial
+        || !has_error
+        || prepared_paused
+        || current_video != Some(skip.entry.as_str())
+    {
+        return None;
+    }
+    let pos = queue_pos?;
+    (queue.get(pos).is_some_and(|v| v.id == skip.entry)).then_some(pos)
+}
+
+/// The queue index to play next for a delayed unavailable-entry continuation,
+/// or `None` when the continuation is stale or the failed entry has no successor
+/// in the live queue yet (#159).
+#[allow(clippy::too_many_arguments)]
+fn unavailable_skip_successor(
+    load_serial: u64,
+    queue_serial: u64,
+    current_video: Option<&str>,
+    queue: &[VideoItem],
+    queue_pos: Option<usize>,
+    skip: &UnavailableSkip,
+    has_error: bool,
+    prepared_paused: bool,
+) -> Option<usize> {
+    let pos = unavailable_skip_position(
+        load_serial,
+        queue_serial,
+        current_video,
+        queue,
+        queue_pos,
+        skip,
+        has_error,
+        prepared_paused,
+    )?;
+    let next = pos + 1;
+    (next < queue.len()).then_some(next)
 }
 
 /// Options passed to mpv's `loadfile`. `paused` is the initial pause state of
@@ -4903,8 +4991,9 @@ mod paused_page_restore_tests {
         metadata_initial_resume, progress_write_allowed, release_unavailable_on_play,
         report_update_allowed, resolve_metadata_resume, reused_paused_position,
         reused_report_retirement, supersede_restored_on_seek, tab_position_for,
-        unavailable_skip_allowed,
+        unavailable_skip_position, unavailable_skip_successor,
     };
+    use crate::api::types::VideoItem;
 
     #[test]
     fn near_end_restored_paused_policy_survives_reactivation_and_blocks_autoplay_advance() {
@@ -5259,32 +5348,53 @@ mod paused_page_restore_tests {
         assert_eq!(returned.prepared_position, Some(seeked));
     }
 
+    fn videos(ids: &[&str]) -> Vec<VideoItem> {
+        ids.iter().map(|id| VideoItem { id: (*id).to_string(), ..Default::default() }).collect()
+    }
+
     #[test]
     fn unavailable_paused_playlist_entry_schedules_delayed_advance_only_after_play() {
-        // Playlist: an unavailable entry followed by a playable entry. The first
-        // entry is an unplayed prepared paused page.
+        // Playlist: an unavailable entry alone in the live queue, then a successor
+        // arrives from playlist pagination while the prepared paused page waits.
         let serial = 7u64;
-        let queue = ["unavailable", "playable"];
-        let mut queue_pos = 0usize;
-        let error = Some("Video unavailable".to_string());
-        let skip = UnavailableSkip { serial, queue_pos: 0 };
+        let queue_serial = 3u64;
+        let mut queue = videos(&["unavailable"]);
+        let mut queue_pos = Some(0usize);
         let mut state = UnavailableSkipState::default();
         let mut prepared_paused = true;
         let mut scheduled: Vec<(std::time::Duration, UnavailableSkip)> = Vec::new();
+        let skip = UnavailableSkip { serial, queue_serial, entry: "unavailable".into() };
 
         // The unavailable lookup completes on an unplayed prepared paused page:
-        // the error stays visible and the continuation is retained without
-        // scheduling any timer, so the next entry cannot start prematurely.
-        assert_eq!(state.on_unavailable(Some(skip), prepared_paused), None);
-        assert_eq!(state.pending(), Some(skip));
+        // the error stays visible and the continuation is retained even with no
+        // successor yet, without scheduling any timer.
+        assert_eq!(state.on_unavailable(Some(skip.clone()), prepared_paused), None);
+        assert_eq!(state.pending(), Some(&skip));
         assert!(scheduled.is_empty());
-        assert!(!unavailable_skip_allowed(
-            serial == skip.serial,
-            queue_pos == skip.queue_pos,
-            error.is_some(),
+        assert_eq!(queue_pos, Some(0));
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial,
+            queue.get(queue_pos.unwrap()).map(|v| v.id.as_str()),
+            &queue,
+            queue_pos,
+            &skip,
+            true,
             prepared_paused,
-        ));
-        assert_eq!(queue[queue_pos], "unavailable");
+        ), None, "no successor exists yet");
+
+        // Pagination appends the successor after the failure and before Play.
+        queue.push(VideoItem { id: "playable".into(), ..Default::default() });
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial,
+            Some("unavailable"),
+            &queue,
+            queue_pos,
+            &skip,
+            true,
+            prepared_paused,
+        ), None, "still withheld until explicit Play");
 
         // Explicit Play releases the prepared pause and actually schedules the
         // delayed continuation (once) instead of silently clearing the pause.
@@ -5293,34 +5403,92 @@ mod paused_page_restore_tests {
         }));
         assert!(!prepared_paused);
         assert_eq!(state.pending(), None);
-        assert_eq!(scheduled, vec![(UNAVAILABLE_SKIP_DELAY, skip)]);
+        assert_eq!(scheduled, vec![(UNAVAILABLE_SKIP_DELAY, skip.clone())]);
         assert!(!release_unavailable_on_play(&mut state, &mut prepared_paused, |delay, skip| {
             scheduled.push((delay, skip));
         }));
 
         // The queue stays on the unavailable entry until the scheduled timer
-        // fires; when it does, the allowed guard advances to the playable entry.
-        let (delay, due_skip) = scheduled[0];
-        assert_eq!(delay, std::time::Duration::from_secs(3));
-        assert_eq!(queue_pos, 0);
-        if unavailable_skip_allowed(
-            serial == due_skip.serial,
-            queue_pos == due_skip.queue_pos,
-            error.is_some(),
+        // fires; when it does, the live successor is resolved and played.
+        let (delay, due_skip) = scheduled[0].clone();
+        assert_eq!(delay, UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(queue_pos, Some(0));
+        let next = unavailable_skip_successor(
+            serial,
+            queue_serial,
+            Some("unavailable"),
+            &queue,
+            queue_pos,
+            &due_skip,
+            true,
             prepared_paused,
-        ) {
-            queue_pos = due_skip.queue_pos + 1;
-        }
-        assert_eq!(queue[queue_pos], "playable");
+        )
+        .expect("late-appended successor is resolved");
+        queue_pos = Some(next);
+        assert_eq!(queue[queue_pos.unwrap()].id, "playable");
+
+        // Queue edits move the failed entry; the continuation resolves the live
+        // successor instead of rejecting the old numeric index.
+        let queue = videos(&["first", "unavailable", "second"]);
+        let moved_pos = Some(1usize);
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial,
+            Some("unavailable"),
+            &queue,
+            moved_pos,
+            &due_skip,
+            true,
+            false,
+        ), Some(2));
+
+        // Replacing the failed entry, the queue or the load invalidates it.
+        let replaced_queue = videos(&["first", "replacement", "second"]);
+        assert_eq!(unavailable_skip_position(
+            serial,
+            queue_serial,
+            Some("unavailable"),
+            &replaced_queue,
+            moved_pos,
+            &due_skip,
+            true,
+            false,
+        ), None, "queue entry at the current position was replaced");
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial + 1,
+            Some("unavailable"),
+            &queue,
+            moved_pos,
+            &due_skip,
+            true,
+            false,
+        ), None, "queue generation was replaced");
+        assert_eq!(unavailable_skip_successor(
+            serial + 1,
+            queue_serial,
+            Some("unavailable"),
+            &queue,
+            moved_pos,
+            &due_skip,
+            true,
+            false,
+        ), None, "load was replaced");
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial,
+            Some("unavailable"),
+            &queue,
+            moved_pos,
+            &due_skip,
+            false,
+            false,
+        ), None, "error no longer present");
 
         // Without a prepared pause the continuation schedules immediately.
-        let immediate = state.on_unavailable(Some(skip), false);
-        assert_eq!(immediate, Some(skip));
+        let immediate = state.on_unavailable(Some(skip.clone()), false);
+        assert_eq!(immediate, Some(skip.clone()));
         assert_eq!(state.pending(), None);
-        // Stale serial/position/error guards still apply.
-        assert!(!unavailable_skip_allowed(false, true, true, false));
-        assert!(!unavailable_skip_allowed(true, false, true, false));
-        assert!(!unavailable_skip_allowed(true, true, false, false));
 
         // A new load clears a retained continuation before it can fire.
         assert_eq!(state.on_unavailable(Some(skip), true), None);
@@ -5460,6 +5628,121 @@ mod paused_page_restore_tests {
         b.prepared_paused = false;
         assert!(!report_update_allowed(b.prepared_paused, incoming_report_started));
         assert!(report_update_allowed(b.prepared_paused, true));
+    }
+}
+
+#[cfg(test)]
+mod paused_page_transport_tests {
+    use super::{Player, UNAVAILABLE_SKIP_DELAY, extend_queue};
+    use crate::api::types::VideoItem;
+    use gpui_kit::{AppContext, Entity, TestAppContext};
+    use std::time::Duration;
+
+    fn video(id: &str) -> VideoItem {
+        VideoItem { id: id.to_string(), ..Default::default() }
+    }
+
+    fn prepared_unavailable(cx: &mut TestAppContext, ids: &[&str], pos: usize) -> Entity<Player> {
+        let ids: Vec<String> = ids.iter().map(|id| (*id).to_string()).collect();
+        cx.update(|cx| {
+            let player = cx.new(Player::new);
+            let queue: Vec<VideoItem> = ids.iter().map(|id| video(id)).collect();
+            let current = queue[pos].id.clone();
+            player.update(cx, |p, cx| {
+                p.foreground = false;
+                p.test_disable_engine = true;
+                p.queue_serial = 11;
+                p.load_serial = 5;
+                p.queue = queue;
+                p.queue_pos = Some(pos);
+                p.video = Some(video(&current));
+                p.paused = true;
+                p.prepared_load = true;
+                p.prepared_paused = true;
+                p.error = None;
+                p.skip_unavailable(cx);
+                p.error = Some("Video unavailable".to_string());
+            });
+            player
+        })
+    }
+
+    fn state(player: &Entity<Player>, cx: &mut TestAppContext) -> (Option<usize>, Option<String>, bool, bool) {
+        cx.update(|cx| {
+            let p = player.read(cx);
+            (p.queue_pos, p.video.as_ref().map(|v| v.id.clone()), p.error.is_some(), p.prepared_paused)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn explicit_play_advances_real_queue_to_late_appended_successor(cx: &mut TestAppContext) {
+        let player = prepared_unavailable(cx, &["failed-late"], 0);
+        cx.update(|cx| assert!(player.read(cx).unavailable_skip.pending().is_some()));
+        // Advancing fake time before explicit Play must not schedule or run a skip.
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(state(&player, cx), (Some(0), Some("failed-late".into()), true, true));
+
+        // Playlist pagination appends the successor after the lookup failed.
+        cx.update(|cx| {
+            player.update(cx, |p, cx| {
+                let added = extend_queue(&mut p.queue, p.queue_pos, vec![video("late-next")], false, &mut rand::rng());
+                assert_eq!(added, 1);
+                cx.notify();
+            });
+        });
+
+        // Production transport Play releases the prepared pause.
+        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
+        assert!(!state(&player, cx).3, "Play released the prepared pause");
+        // The timer is delayed: one second later the queue has not advanced.
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        assert_eq!(state(&player, cx), (Some(0), Some("failed-late".into()), true, false));
+        // At the delayed deadline the production timer callback advances the real
+        // queue to the live successor.
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY - Duration::from_secs(1));
+        let (pos, current, _, prepared_paused) = state(&player, cx);
+        assert_eq!(pos, Some(1));
+        assert_eq!(current.as_deref(), Some("late-next"));
+        assert!(!prepared_paused);
+        cx.update(|cx| {
+            let p = player.read(cx);
+            assert!(p.unavailable_skip.pending().is_none());
+            assert_eq!(p.queue_pos, Some(1));
+            assert_eq!(p.video.as_ref().map(|v| v.id.as_str()), Some("late-next"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn delayed_advance_resolves_live_successor_after_queue_move(cx: &mut TestAppContext) {
+        let player = prepared_unavailable(cx, &["failed-move", "first", "second"], 0);
+
+        // Queue edit moves the failed entry before explicit Play.
+        cx.update(|cx| player.update(cx, |p, cx| p.move_queue_item(0, 1, cx)));
+        assert_eq!(state(&player, cx).0, Some(1));
+
+        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        let (pos, current, _, _) = state(&player, cx);
+        assert_eq!(pos, Some(2), "timer follows the moved entry's live successor");
+        assert_eq!(current.as_deref(), Some("second"));
+    }
+
+    #[gpui_kit::test]
+    fn replacing_the_failed_entry_invalidates_the_continuation(cx: &mut TestAppContext) {
+        let player = prepared_unavailable(cx, &["failed-replace", "next"], 0);
+
+        // Replacing the queue/entry invalidates the retained continuation.
+        cx.update(|cx| player.update(cx, |p, _| {
+            p.replace_queue(vec![video("replacement"), video("after")], Some(0));
+        }));
+
+        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        let (pos, current, has_error, prepared_paused) = state(&player, cx);
+        assert_eq!(pos, Some(0));
+        assert_eq!(current.as_deref(), Some("failed-replace"));
+        assert!(has_error);
+        assert!(!prepared_paused);
     }
 }
 

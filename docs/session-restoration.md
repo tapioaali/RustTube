@@ -122,9 +122,14 @@ remain separately bounded.
   or a cached/inactive page, rechecks active playback after the delay, and still
   computes and honors the candidate at end. An unavailable playlist entry on an
   unplayed prepared paused page keeps its error visible, retains the pending
-  queue continuation, and does not schedule or run the delayed next-entry timer
-  while the prepared pause remains unreleased; explicit Play consumes that
-  retained state and schedules the usual delayed continuation. History side effects are deliberate: preparing a paused page
+  queue continuation even when no successor exists yet, and does not schedule or
+  run the delayed next-entry timer while the prepared pause remains unreleased;
+  explicit Play consumes that retained state and schedules the usual delayed
+  continuation. The continuation identifies the failed load and queue entry
+  instead of storing a numeric queue index: when it fires it resolves the
+  current entry position and successor from the live queue, so a playlist page
+  appended after the failure or a queue move before Play is honored, while
+  replacing the load, queue generation or entry invalidates it. History side effects are deliberate: preparing a paused page
   records/refreshes the watch-history metadata entry, but progress/ledger writes,
   remote playback reports and SponsorBlock actions stay dormant until explicit
   Play, so an existing resume position cannot be overwritten during preparation.
