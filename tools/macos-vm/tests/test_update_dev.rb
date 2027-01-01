@@ -50,27 +50,126 @@ class UpdateDevTest < Minitest::Test
     end
   end
 
+  def notice_bundle
+    payload = {
+      'THIRD-PARTY-NOTICES.txt' => "third-party notices fixture\n",
+      'COMPONENTS.tsv' => "component_type\tname\ncrate\tfixture\n",
+      'LICENSES/fixture.txt' => "fixture license\n",
+      'LICENSES/long-notice-' + ('a' * 70) + '.txt' => "long path fixture\n",
+      'SOURCE/option-ext-0.2.0/src/lib.rs' => "pub fn fixture() {}\n"
+    }
+    manifest = "path\tbytes\tsha256\n" + payload.keys.sort.map do |path|
+      data = payload[path]
+      "#{path}\t#{data.bytesize}\t#{Digest::SHA256.hexdigest(data)}\n"
+    end.join
+    [manifest, payload]
+  end
+
+  def build_archive(path, sha, manifest, payload, extra = nil, tamper = nil, omit = nil)
+    files = DEV::BASE_FILES + [DEV::NOTICE_MANIFEST] +
+            payload.keys.map { |relpath| "#{DEV::NOTICE_DIR}/#{relpath}" }
+    directories = DEV::DIRECTORIES.dup
+    (files + directories).each do |name|
+      parts = name.split('/')
+      parts.pop
+      current = nil
+      parts.each do |part|
+        current = current ? "#{current}/#{part}" : part
+        directories << current
+      end
+    end
+    tar = StringIO.new(''.b)
+    Gem::Package::TarWriter.new(tar) do |writer|
+      directories.uniq.sort.each { |directory| writer.mkdir(directory, 0o755) }
+      (files + [extra].compact).uniq.each do |name|
+        next if omit == name
+        data =
+          if name == "#{DEV::RESOURCES}/SOURCE_SHA"
+            "#{sha}\n"
+          elsif name == DEV::NOTICE_MANIFEST
+            manifest
+          elsif name.start_with?(DEV::NOTICE_DIR + '/')
+            relpath = name.delete_prefix(DEV::NOTICE_DIR + '/')
+            payload.fetch(relpath, "#{sha}\n")
+          else
+            "#{sha}\n"
+          end
+        data = tamper.call(name, data) if tamper
+        writer.add_file(name, 0o755) { |out| out.write(data) }
+      end
+    end
+    Zlib::GzipWriter.open(path) { |gzip| gzip.write(tar.string) }
+  end
+
   def test_archive_revision_and_members
     Dir.mktmpdir do |work|
       path = File.join(work, DEV::ARCHIVE)
       sha = 'a' * 40
-      [nil, '../outside', DEV::FILES.first].each do |extra|
-        # TarWriter needs a seekable output for add_file.
-        tar = StringIO.new(''.b)
-        Gem::Package::TarWriter.new(tar) do |writer|
-          DEV::DIRECTORIES.each { |directory| writer.mkdir(directory, 0o755) }
-          (DEV::FILES + [extra].compact).each do |name|
-            writer.add_file(name, 0o755) { |out| out.write("#{sha}\n") }
-          end
-        end
-        Zlib::GzipWriter.open(path) { |gzip| gzip.write(tar.string) }
-        if extra
-          assert_raises(RuntimeError) { DEV.verify_archive(path, sha) }
-        else
-          DEV.verify_archive(path, sha)
-          assert_raises(RuntimeError) { DEV.verify_archive(path, 'b' * 40) }
-        end
+      manifest, payload = notice_bundle
+      build_archive(path, sha, manifest, payload)
+      DEV.verify_archive(path, sha, manifest)
+      assert_raises(RuntimeError) { DEV.verify_archive(path, 'b' * 40, manifest) }
+
+      # Missing expected notice payload.
+      missing = File.join(work, 'missing.tar.gz')
+      build_archive(missing, sha, manifest, payload, nil, nil,
+                    "#{DEV::NOTICE_DIR}/COMPONENTS.tsv")
+      error = assert_raises(RuntimeError) { DEV.verify_archive(missing, sha, manifest) }
+      assert_match(/missing expected bundle members/, error.message)
+
+      # Same-size notice tampering fails the manifest hash check.
+      tampered = File.join(work, 'tampered.tar.gz')
+      build_archive(tampered, sha, manifest, payload, nil, lambda do |name, data|
+        name == "#{DEV::NOTICE_DIR}/COMPONENTS.tsv" ? data.sub('fixture', 'TAMPERX') : data
+      end)
+      error = assert_raises(RuntimeError) { DEV.verify_archive(tampered, sha, manifest) }
+      assert_match(/third-party notice hash mismatch/, error.message)
+
+      # Tampered manifest fails against the source revision manifest argument.
+      original_size = payload['COMPONENTS.tsv'].bytesize
+      bad_manifest = manifest.sub("COMPONENTS.tsv\t#{original_size}\t",
+                                  "COMPONENTS.tsv\t#{original_size + 1}\t")
+      refute_equal manifest, bad_manifest
+      bad_manifest_archive = File.join(work, 'bad-manifest.tar.gz')
+      build_archive(bad_manifest_archive, sha, manifest, payload, nil, lambda do |name, data|
+        name == DEV::NOTICE_MANIFEST ? bad_manifest : data
+      end)
+      error = assert_raises(RuntimeError) do
+        DEV.verify_archive(bad_manifest_archive, sha, manifest)
       end
+      assert_match(/manifest does not match source revision/, error.message)
+
+      # Unexpected notice file not present in the manifest is rejected.
+      extra = File.join(work, 'extra.tar.gz')
+      build_archive(extra, sha, manifest, payload,
+                    "#{DEV::NOTICE_DIR}/LICENSES/extra.txt")
+      assert_raises(RuntimeError) { DEV.verify_archive(extra, sha, manifest) }
+
+      # Unexpected member outside the bundle and malformed manifest entries fail too.
+      outside = File.join(work, 'outside.tar.gz')
+      build_archive(outside, sha, manifest, payload, '../outside')
+      error = assert_raises(RuntimeError) { DEV.verify_archive(outside, sha, manifest) }
+      assert_match(/unsafe or duplicate archive entry/, error.message)
+      assert_raises(RuntimeError) do
+        DEV.verify_archive(path, sha, manifest.sub("path\tbytes\tsha256\n", "bad header\n"))
+      end
+    end
+  end
+
+  def test_notice_manifest_fetched_from_exact_source_revision
+    manifest, = notice_bundle
+    Dir.mktmpdir do |work|
+      urls = []
+      fake_fetch = lambda do |url, path, limit|
+        urls << url
+        assert_equal DEV::MAX_NOTICE, limit
+        File.binwrite(path, manifest)
+      end
+      DEV.stub(:fetch, fake_fetch) do
+        assert_equal manifest, DEV.fetch_notice_manifest('a' * 40, work)
+      end
+      assert_equal ["https://raw.githubusercontent.com/#{DEV::REPO}/#{'a' * 40}/" \
+                    'third_party/notices/MANIFEST.tsv'], urls
     end
   end
 

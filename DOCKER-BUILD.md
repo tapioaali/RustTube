@@ -338,16 +338,35 @@ lock times out; inspect for an active job before clearing a stale lock.
 The host SHA lock prevents simultaneous writes in the same staging root.
 Use one persistent staging root and keep its verified output for retries.
 
-The build is application-only. It allowlists archive members, verifies included
-license files against the source revision, and excludes the IINA libraries,
-credentials and local settings. The existing macOS dependency checks allow
-system dylibs only; playback still requires the separate
+The build is application-only. It copies the checked-in third-party notice
+bundle from `third_party/notices/` into
+`RustTube.app/Contents/Resources/THIRD-PARTY-NOTICES/`, verifies its
+manifest/files, allowlists the archive members — including the complete dynamic
+notice-bundle manifest — verifies included license and notice files against the
+exact source revision, and excludes the IINA libraries, credentials and local
+settings. The existing macOS dependency checks allow system dylibs only;
+playback still requires the separate
 [supported libmpv setup](docs/macos-libmpv-discovery.md). Before public
 distribution an owner must review rights and notices for the exact locked
 dependency inventory (including statically linked and vendored components) and
 embedded assets. If any required notice is missing or rights are unclear, stop
 and preserve the local artifact. The included license files alone do not
 establish redistribution rights.
+
+The notice remediation bundle, generation/check command, 444-package coverage
+and verifier contract are documented in
+[docs/experimental/macos-intel-dev-redistribution-166-remediation.md](docs/experimental/macos-intel-dev-redistribution-166-remediation.md).
+Regenerate/check it in the macOS VM with
+`/usr/bin/python3 tools/macos-vm/generate-third-party-notices.py --registry-src "$HOME/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f" --check`
+when the locked dependency inventory changes. The publisher verifies every
+bundle file against the exact Git source revision; `update-dev.rb` verifies the
+archive manifest fetched from the exact selected source revision, dynamic
+member allowlist and per-file hashes, and `deploy-bigsur-remote.sh` verifies the
+bundle manifest, hashes and exact file inventory. These changes add
+`update-dev.rb` / `deploy-bigsur-remote.sh` requirements to the Desktop
+updater; after merge and release approval, synchronize the three Desktop files
+from the new trusted revision under the existing one-time authorization before
+testing the new archive.
 
 Once that review establishes compliance, keep a local JSON record with `sha`,
 `archive_sha256`, and a nonempty `inventory_review` identifying the review
@@ -363,7 +382,11 @@ and notice inventory is recorded in
 with its companion
 [CRATE TSV](docs/experimental/macos-intel-dev-redistribution-166-crates.tsv).
 That evidence records notice gaps and does not itself establish compliance or
-owner approval.
+owner approval. The subsequent owner-directed remediation bundle and verifier
+contract are described in
+[docs/experimental/macos-intel-dev-redistribution-166-remediation.md](docs/experimental/macos-intel-dev-redistribution-166-remediation.md);
+a rebuilt archive still requires owner review and approval of its exact new
+`sha` and `archive_sha256` before publication.
 
 Publication uses `tapioaali/RustTube` only, with tags
 `dev-macos-intel-<full-sha>`. It reconciles the draft, validates names, sizes and

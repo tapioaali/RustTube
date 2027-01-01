@@ -4,6 +4,7 @@
 import argparse
 import datetime
 import hashlib
+import io
 import json
 from pathlib import Path
 import plistlib
@@ -26,19 +27,20 @@ MANIFEST = "dev-manifest.json"
 PREFIX = "dev-macos-intel-"
 VM_HOST = "rusttube-vm"
 RESOURCES = "RustTube.app/Contents/Resources/"
-NOTICES = {
+BASIC_NOTICES = {
     "LICENSE",
     "LICENSE-ExoPlayer-Apache-2.0",
     "LICENSE-SmartTube-MIT",
 }
-FILES = {
+NOTICE_SOURCE = "third_party/notices"
+NOTICE_RESOURCE = RESOURCES + "THIRD-PARTY-NOTICES/"
+NOTICE_MANIFEST = NOTICE_RESOURCE + "MANIFEST.tsv"
+NOTICE_MAX = 2 * 1024 * 1024
+BASE_FILES = {
     "RustTube.app/Contents/Info.plist",
     "RustTube.app/Contents/MacOS/rusttube",
-    *(RESOURCES + name for name in NOTICES | {"SOURCE_SHA", "rusttube.icns"}),
+    *(RESOURCES + name for name in BASIC_NOTICES | {"SOURCE_SHA", "rusttube.icns"}),
 }
-DIRS = set()
-for file in FILES:
-    DIRS.update(parent.as_posix() for parent in Path(file).parents if parent.name)
 
 
 def run(*args, **kwargs):
@@ -57,19 +59,97 @@ def digest(path):
     return result.hexdigest()
 
 
-def verify_archive(path, sha):
+def parse_notice_manifest(raw):
+    try:
+        lines = raw.decode("utf-8").splitlines()
+    except UnicodeDecodeError as error:
+        raise ValueError(f"Invalid third-party notice manifest: {error}")
+    if not lines or lines[0] != "path\tbytes\tsha256":
+        raise ValueError("Invalid third-party notice manifest header")
+    entries = {}
+    for line in lines[1:]:
+        parts = line.split("\t")
+        if len(parts) != 3:
+            raise ValueError("Invalid third-party notice manifest row")
+        relpath, size_text, digest = parts
+        components = relpath.split("/")
+        if (not relpath or relpath == "MANIFEST.tsv" or relpath.startswith("/")
+                or "\\" in relpath or any(part in ("", ".", "..") for part in components)
+                or relpath in entries or not re.fullmatch(r"[0-9]+", size_text)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError(f"Invalid third-party notice manifest entry: {relpath}")
+        size = int(size_text)
+        if not 0 < size <= NOTICE_MAX:
+            raise ValueError(f"Invalid third-party notice file size: {relpath}")
+        entries[relpath] = (size, digest)
+    if not entries:
+        raise ValueError("Empty third-party notice manifest")
+    return entries
+
+
+def source_notice_bundle(sha):
+    data = run("git", "archive", "--format=tar", sha, NOTICE_SOURCE,
+               stdout=subprocess.PIPE).stdout
+    prefix = NOTICE_SOURCE + "/"
+    bundle = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tar:
+        for member in tar:
+            if member.isdir():
+                continue
+            if (not member.name.startswith(prefix) or not member.isfile()
+                    or member.issym() or member.islnk() or member.size > NOTICE_MAX):
+                raise ValueError(f"Unexpected source notice bundle member: {member.name}")
+            relpath = member.name[len(prefix):]
+            if relpath in bundle:
+                raise ValueError(f"Duplicate source notice bundle member: {relpath}")
+            bundle[relpath] = tar.extractfile(member).read(NOTICE_MAX + 1)
+            if len(bundle[relpath]) != member.size or len(bundle[relpath]) > NOTICE_MAX:
+                raise ValueError(f"Invalid source notice bundle member: {relpath}")
+    return bundle
+
+
+def notice_inventory(sha, bundle=None):
+    if bundle is None:
+        bundle = source_notice_bundle(sha)
+    if "MANIFEST.tsv" not in bundle:
+        raise ValueError("Missing third-party notice manifest in source revision")
+    manifest_raw = bundle["MANIFEST.tsv"]
+    if len(manifest_raw) > NOTICE_MAX:
+        raise ValueError("Third-party notice manifest is too large")
+    entries = parse_notice_manifest(manifest_raw)
+    if set(bundle) != set(entries) | {"MANIFEST.tsv"}:
+        raise ValueError("Source notice bundle does not match its manifest")
+    for relpath, (size, digest) in entries.items():
+        data = bundle[relpath]
+        if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"Source notice bundle hash mismatch: {relpath}")
+    files = set(BASE_FILES) | {NOTICE_MANIFEST} | {
+        NOTICE_RESOURCE + relpath for relpath in entries
+    }
+    dirs = set()
+    for file in files:
+        dirs.update(parent.as_posix() for parent in Path(file).parents if parent.name)
+    return manifest_raw, entries, files, dirs
+
+
+def verify_archive(path, sha, source_bundle=None):
+    if source_bundle is None:
+        source_bundle = source_notice_bundle(sha)
+    manifest_raw, entries, files, dirs = notice_inventory(sha, source_bundle)
     with tarfile.open(path, "r:gz") as archive:
         seen = set()
         for member in archive:
             name = member.name
-            directory = name in DIRS and member.isdir() and member.size == 0
-            regular = (name in FILES and member.type in {tarfile.REGTYPE, tarfile.AREGTYPE}
+            directory = name in dirs and member.isdir() and member.size == 0
+            regular = (name in files and member.type in {tarfile.REGTYPE, tarfile.AREGTYPE}
                        and not member.mode & 0o7000 and 0 < member.size <= 256 * 1024 * 1024)
             if (name in seen or member.pax_headers or member.offset_data - member.offset != 512
                     or not (directory or regular)):
                 raise ValueError(f"Unexpected archive member: {name}")
+            if name.startswith(NOTICE_RESOURCE) and member.isfile() and member.size > NOTICE_MAX:
+                raise ValueError(f"Oversized notice archive member: {name}")
             seen.add(name)
-        if seen != FILES | DIRS:
+        if seen != files | dirs:
             raise ValueError("Incomplete bundle or notice inventory")
         if archive.extractfile(RESOURCES + "SOURCE_SHA").read(42) != (sha + "\n").encode():
             raise ValueError("Embedded SOURCE_SHA mismatch")
@@ -84,12 +164,24 @@ def verify_archive(path, sha):
                 raise ValueError(f"Unexpected bundle {key}")
         executable = archive.extractfile("RustTube.app/Contents/MacOS/rusttube")
         verify_macho(executable)
-        for name in NOTICES:
+        for name in BASIC_NOTICES:
             notice = archive.extractfile(RESOURCES + name).read(1024 * 1024)
             source = "LICENSE" if name == "LICENSE" else "third_party/smarttube-subtitles/" + name
             expected = run("git", "show", f"{sha}:{source}", stdout=subprocess.PIPE).stdout
             if notice != expected:
                 raise ValueError(f"Notice does not match source revision: {name}")
+        actual_manifest = archive.extractfile(NOTICE_MANIFEST).read(NOTICE_MAX + 1)
+        if actual_manifest != manifest_raw:
+            raise ValueError("Third-party notice manifest does not match source revision")
+        for relpath, (size, digest) in entries.items():
+            member_path = NOTICE_RESOURCE + relpath
+            info = archive.getmember(member_path)
+            if info.size != size:
+                raise ValueError(f"Third-party notice size mismatch: {relpath}")
+            notice = archive.extractfile(info).read(size + 1)
+            if (len(notice) != size or hashlib.sha256(notice).hexdigest() != digest
+                    or notice != source_bundle[relpath]):
+                raise ValueError(f"Third-party notice does not match source revision: {relpath}")
 
 
 def verify_macho(executable):

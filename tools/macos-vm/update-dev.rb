@@ -19,11 +19,16 @@ module RustTubeDev
   MAX_ARCHIVE = 256 * 1024 * 1024
   ROOT = 'RustTube.app'.freeze
   RESOURCES = "#{ROOT}/Contents/Resources".freeze
-  FILES = [
+  NOTICE_SOURCE = 'third_party/notices'.freeze
+  NOTICE_DIR = "#{RESOURCES}/THIRD-PARTY-NOTICES".freeze
+  NOTICE_MANIFEST = "#{NOTICE_DIR}/MANIFEST.tsv".freeze
+  MAX_NOTICE = 2 * 1024 * 1024
+  BASE_FILES = [
     "#{ROOT}/Contents/Info.plist", "#{ROOT}/Contents/MacOS/rusttube",
     *%w[LICENSE LICENSE-ExoPlayer-Apache-2.0 LICENSE-SmartTube-MIT SOURCE_SHA rusttube.icns].map { |n| "#{RESOURCES}/#{n}" }
   ].freeze
-  DIRECTORIES = [ROOT, "#{ROOT}/Contents", "#{ROOT}/Contents/MacOS", RESOURCES].freeze
+  FILES = (BASE_FILES + [NOTICE_MANIFEST]).freeze
+  DIRECTORIES = [ROOT, "#{ROOT}/Contents", "#{ROOT}/Contents/MacOS", RESOURCES, NOTICE_DIR].freeze
 
   def self.fetch(url, path, limit)
     # Avoid user curl config and credentials. Bound even chunked responses,
@@ -114,26 +119,100 @@ module RustTubeDev
     path
   end
 
-  def self.verify_archive(path, sha)
+  def self.parse_notice_manifest(raw)
+    text = raw.dup.force_encoding(Encoding::UTF_8)
+    raise 'invalid third-party notice manifest encoding' unless text.valid_encoding?
+    raise 'invalid third-party notice manifest line endings' if text.include?("\r")
+    lines = text.split("\n", -1)
+    raise 'invalid third-party notice manifest terminator' unless lines.last == ''
+    lines.pop
+    raise 'invalid third-party notice manifest header' unless lines.shift == "path\tbytes\tsha256"
+    entries = {}
+    lines.each do |line|
+      parts = line.split("\t", -1)
+      raise 'invalid third-party notice manifest row' unless parts.size == 3
+      relpath, size_text, digest = parts
+      components = relpath.split('/', -1)
+      if relpath.empty? || relpath == 'MANIFEST.tsv' || relpath.start_with?('/') ||
+         relpath.include?('\\') || components.any? { |part| part.empty? || part == '.' || part == '..' } ||
+         entries.key?(relpath) || size_text !~ /\A[0-9]+\z/ || digest !~ HASH
+        raise "invalid third-party notice manifest entry: #{relpath.inspect}"
+      end
+      size = size_text.to_i
+      raise "invalid third-party notice file size: #{relpath}" unless size.between?(1, MAX_NOTICE)
+      entries[relpath] = [size, digest]
+    end
+    raise 'empty third-party notice manifest' if entries.empty?
+    entries
+  end
+
+  def self.fetch_notice_manifest(sha, work)
+    path = File.join(work, 'third_party-notices-manifest.tsv')
+    fetch("https://raw.githubusercontent.com/#{REPO}/#{sha}/#{NOTICE_SOURCE}/MANIFEST.tsv",
+          path, MAX_NOTICE)
+    File.binread(path)
+  end
+
+  def self.verify_archive(path, sha, notice_manifest = nil)
+    if notice_manifest.nil?
+      Dir.mktmpdir('rusttube-notices') do |work|
+        return verify_archive(path, sha, fetch_notice_manifest(sha, work))
+      end
+    end
+    raise 'third-party notice manifest too large' if notice_manifest.bytesize > MAX_NOTICE
+    entries = parse_notice_manifest(notice_manifest)
+    files = FILES + entries.keys.map { |relpath| "#{NOTICE_DIR}/#{relpath}" }
+    directories = DIRECTORIES.dup
+    (files + directories).each do |name|
+      parts = name.split('/')
+      parts.pop
+      current = nil
+      parts.each do |part|
+        current = current ? "#{current}/#{part}" : part
+        directories << current
+      end
+    end
+    files = files.uniq
+    directories = directories.uniq
+    manifest_entries = {}
+    entries.each { |relpath, info| manifest_entries["#{NOTICE_DIR}/#{relpath}"] = info }
     seen = []
     File.open(path, 'rb') do |raw|
       gzip = Zlib::GzipReader.new(raw)
       Gem::Package::TarReader.new(gzip) do |tar|
         tar.each do |entry|
-          name = entry.header.name
-          raise 'unexpected extended archive name' unless entry.header.prefix.empty?
+          prefix = entry.header.prefix
+          if prefix.start_with?('/') || prefix.include?('\\') ||
+             prefix.split('/', -1).any? { |part| part.empty? || part == '.' || part == '..' }
+            raise "unsafe archive name prefix: #{prefix.inspect}"
+          end
+          name = prefix.empty? ? entry.header.name : "#{prefix}/#{entry.header.name}"
           if entry.directory?
             name = name.delete_suffix('/')
-            valid = DIRECTORIES.include?(name) && entry.header.size.zero?
+            valid = directories.include?(name) && entry.header.size.zero?
           else
-            valid = ['0', ''].include?(entry.header.typeflag) && FILES.include?(name) &&
+            valid = ['0', ''].include?(entry.header.typeflag) && files.include?(name) &&
                     entry.header.size.between?(1, MAX_ARCHIVE) &&
                     (entry.header.mode & 0o7000).zero?
+            if valid && name.start_with?(NOTICE_DIR + '/')
+              valid = entry.header.size <= MAX_NOTICE
+            end
           end
           raise "unsafe or duplicate archive entry: #{name.inspect}" unless valid && !seen.include?(name)
           seen << name
           if name == "#{RESOURCES}/SOURCE_SHA" && entry.read(42) != "#{sha}\n"
             raise 'embedded source revision mismatch'
+          end
+          if name == NOTICE_MANIFEST
+            raise 'third-party notice manifest size mismatch' unless entry.header.size == notice_manifest.bytesize
+            raise 'third-party notice manifest does not match source revision' unless entry.read(notice_manifest.bytesize) == notice_manifest
+          elsif manifest_entries.key?(name)
+            size, digest = manifest_entries.fetch(name)
+            raise "third-party notice size mismatch: #{name}" unless entry.header.size == size
+            data = entry.read(size)
+            unless data && data.bytesize == size && Digest::SHA256.hexdigest(data) == digest
+              raise "third-party notice hash mismatch: #{name}"
+            end
           end
         end
       end
@@ -145,7 +224,7 @@ module RustTubeDev
       end
       gzip.finish
     end
-    raise 'missing expected bundle members' unless seen.sort == (FILES + DIRECTORIES).sort
+    raise 'missing expected bundle members' unless seen.sort == (files + directories).sort
   end
 
   def self.helper(*args)
@@ -207,7 +286,8 @@ module RustTubeDev
       sums = fetch_asset(assets.fetch(CHECKSUM), work)
       expected = "#{manifest.fetch('asset').fetch('sha256')}  #{ARCHIVE}\n"
       raise 'release checksum file does not match manifest' unless File.binread(sums) == expected
-      verify_archive(archive, sha)
+      notice_manifest = fetch_notice_manifest(sha, work)
+      verify_archive(archive, sha, notice_manifest)
       File.write(File.join(work, ARCHIVE + '.sha256'), expected)
       raise 'local update failed; inspect --status' unless system(*helper(
         'deploy', '--stage', work, '--archive-name', ARCHIVE, '--commit', sha,

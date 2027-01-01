@@ -3,3 +3,4 @@
 *.kt text eol=lf
 *.kts text eol=lf
 *.command text eol=lf
+third_party/notices/** text eol=lf

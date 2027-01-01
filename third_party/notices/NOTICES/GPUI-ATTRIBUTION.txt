@@ -1,0 +1,31 @@
+GPUI / GPUI Apple attribution and change statement
+===================================================
+
+The Intel macOS executable includes the modified vendored crates:
+  * vendor/gpui-pre 0.3.12 (copy of crates.io gpui-pre 0.3.12, Zed's
+    gpui crate snapshot at zed-rev d2a4fb6ded7c470be25d1541281da3882495b65b)
+  * vendor/gpui-pre-apple 0.3.12 (copy of crates.io gpui-pre-apple 0.3.12,
+    Zed's gpui_apple crate snapshot at the same zed-rev), with the
+    runtime_shaders feature enabled
+
+Copyright 2022 - 2025 Zed Industries, Inc. Both crates are licensed
+under the Apache License, Version 2.0. The full license text and the
+complete local modification/change statements are included verbatim at:
+  VENDOR/gpui-pre/LICENSE-APACHE
+  VENDOR/gpui-pre/PATCHES.md
+  VENDOR/gpui-pre-apple/LICENSE-APACHE
+  VENDOR/gpui-pre-apple/PATCHES.md
+
+Changes in gpui-pre include gestures/elements/image cache fixes, touch
+axis switching, RTL line wrapping, Windows GPU-resident playback and
+macOS IOCCore/Metal image composition as documented in PATCHES.md.
+Changes in gpui-pre-apple include the Stream Tube IOSurface/Metal video
+composition patch documented in its PATCHES.md; its modified
+src/shaders.metal source embedded through runtime_shaders is included at
+VENDOR/gpui-pre-apple/src/shaders.metal.
+
+The unmodified source of both vendored crates (including the active
+modified files and PATCHES.md) is available in the RustTube repository
+at the exact source revision recorded in Contents/Resources/SOURCE_SHA.
+Upstream provenance: https://github.com/zed-industries/zed and https://crates.io/crates/gpui-pre
+and https://crates.io/crates/gpui-pre-apple.
