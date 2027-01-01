@@ -100,7 +100,11 @@ remain separately bounded.
   previous tab's EOF/Replay and progress policy, retires the outgoing tab's
   remote playback report (finishing an already-started report) and attaches a
   fresh reporter that stays dormant through takeover pause/seek until the new
-  page plays. A metadata lookup still pending from the outgoing tab resolves the
+  page plays. A timestamp-less takeover of an already-resolved shared engine
+  captures its effective position (prepared launch offset or loaded clock) so a
+  later displacement/return keeps that paused position; only a still-unresolved
+  lookup leaves the position unset for route/ledger policy. A metadata lookup
+  still pending from the outgoing tab resolves the
   latest authoritative takeover/seek position instead of the outgoing tab's
   captured start. Restored offsets whose first
   metadata lookup still has an unusable duration remain pending across
@@ -117,9 +121,10 @@ remain separately bounded.
   playback time toward the eight-second delay, stops polling on error/eof/unload
   or a cached/inactive page, rechecks active playback after the delay, and still
   computes and honors the candidate at end. An unavailable playlist entry on an
-  unplayed prepared paused page keeps its error visible and does not schedule or
-  run the delayed next-entry continuation while the prepared pause remains
-  unreleased; that continuation is gated on explicit playback intent. History side effects are deliberate: preparing a paused page
+  unplayed prepared paused page keeps its error visible, retains the pending
+  queue continuation, and does not schedule or run the delayed next-entry timer
+  while the prepared pause remains unreleased; explicit Play consumes that
+  retained state and schedules the usual delayed continuation. History side effects are deliberate: preparing a paused page
   records/refreshes the watch-history metadata entry, but progress/ledger writes,
   remote playback reports and SponsorBlock actions stay dormant until explicit
   Play, so an existing resume position cannot be overwritten during preparation.
