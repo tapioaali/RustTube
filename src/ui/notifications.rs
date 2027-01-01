@@ -4,11 +4,12 @@
 //! open, and the badge only keeps a session identity, the unread count and
 //! YouTube's poll interval.
 
-use crate::api::notifications::{NotificationItem, NotificationTarget, Notifications};
+use crate::api::notifications::{InboxPage, InvalidCursor, NotificationItem, NotificationTarget, Notifications};
 use crate::i18n::t;
 use crate::ui::widgets::*;
 use crate::ui::*;
 use gpui_kit::*;
+use gpui_kit::component::scroll::ScrollbarHandle;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -200,29 +201,39 @@ pub struct NotificationsPage {
     continuation: Option<String>,
     seen_continuations: HashSet<String>,
     loading_more: bool,
-    more_failed: bool,
+    more_failure: Option<MoreFailure>,
     serial: u64,
     scroll: ListState,
     list_len: usize,
     row_width: Pixels,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoreFailure {
+    Retry,
+    Refresh,
+}
+
 impl NotificationsPage {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut page = Self {
+        let mut page = Self::empty();
+        page.sync_session(cx);
+        page
+    }
+
+    fn empty() -> Self {
+        Self {
             session: None,
             items: Load::Loading,
             continuation: None,
             seen_continuations: HashSet::new(),
             loading_more: false,
-            more_failed: false,
+            more_failure: None,
             serial: 0,
             scroll: ListState::new(0, ListAlignment::Top, px(120.)),
             list_len: 0,
             row_width: px(0.),
-        };
-        page.sync_session(cx);
-        page
+        }
     }
 
     /// Follows browser sign-in connects, disconnects and account changes. The
@@ -248,15 +259,23 @@ impl NotificationsPage {
     }
 
     fn reset(&mut self, cx: &mut Context<Self>) {
+        self.clear_feed();
+        cx.notify();
+    }
+
+    fn clear_feed(&mut self) {
         self.serial = self.serial.wrapping_add(1);
         self.items = Load::Loading;
         self.continuation = None;
         self.seen_continuations.clear();
         self.loading_more = false;
-        self.more_failed = false;
+        self.more_failure = None;
         self.scroll.reset(0);
         self.list_len = 0;
-        cx.notify();
+    }
+
+    fn accepts_page(&self, serial: u64, request_identity: &Arc<()>, current_identity: Option<&Arc<()>>) -> bool {
+        self.serial == serial && current_identity.is_some_and(|current| Arc::ptr_eq(current, request_identity))
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -270,7 +289,7 @@ impl NotificationsPage {
             let request = session.clone();
             let result = blocking(move || request.inbox_page(None)).await;
             let _ = this.update(cx, |this, cx| {
-                if this.serial != serial {
+                if !this.accepts_page(serial, session.identity(), crate::api::web::session_identity().as_ref()) {
                     return;
                 }
                 match result {
@@ -299,61 +318,67 @@ impl NotificationsPage {
     }
 
     fn load_more(&mut self, cx: &mut Context<Self>) {
-        if self.loading_more {
-            return;
-        }
-        let Some(token) = self.continuation.clone() else {
-            self.loading_more = false;
-            return;
-        };
-        if self.seen_continuations.contains(&token) {
-            self.continuation = None;
-            self.loading_more = false;
-            cx.notify();
-            return;
-        }
         let Some(session) = self.session.clone() else {
-            self.loading_more = false;
             return;
         };
-        self.loading_more = true;
-        self.more_failed = false;
+        let Some(token) = self.begin_more() else { return };
         let serial = self.serial;
         cx.spawn(async move |this, cx| {
             let request = session.clone();
             let cursor = token.clone();
             let result = blocking(move || request.inbox_page(Some(&cursor))).await;
             let _ = this.update(cx, |this, cx| {
-                if this.serial != serial {
+                if !this.accepts_page(serial, session.identity(), crate::api::web::session_identity().as_ref()) {
                     return;
                 }
-                this.loading_more = false;
-                match result {
-                    Ok(page) => {
-                        if let Load::Ready(items) = &mut this.items {
-                            let items = Arc::make_mut(items);
-                            let mut seen: HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
-                            items.extend(page.items.into_iter().filter(|item| seen.insert(item.id.clone())));
-                        }
-                        this.seen_continuations.insert(token.clone());
-                        this.continuation = page.continuation.filter(|next| {
-                            next != &token && !this.seen_continuations.contains(next)
-                        });
-                    }
-                    Err(_) => {
-                        if crate::api::web::expired() {
-                            this.items = Load::Loading;
-                            sync_badge(cx, false);
-                        } else {
-                            this.more_failed = true;
-                        }
-                    }
+                this.finish_more(token, result);
+                if crate::api::web::expired() {
+                    sync_badge(cx, false);
                 }
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn should_load_more(&self, empty: bool, scroll: &impl ScrollbarHandle) -> bool {
+        self.continuation.is_some() && self.more_failure.is_none() && !self.loading_more
+            && (empty || near_bottom(scroll, 900.))
+    }
+
+    fn begin_more(&mut self) -> Option<String> {
+        if self.loading_more || self.more_failure == Some(MoreFailure::Refresh) {
+            return None;
+        }
+        let token = self.continuation.clone()?;
+        self.loading_more = true;
+        self.more_failure = None;
+        Some(token)
+    }
+
+    fn finish_more(&mut self, token: String, result: anyhow::Result<InboxPage>) {
+        self.loading_more = false;
+        match result {
+            Ok(page) => {
+                if let Load::Ready(items) = &mut self.items {
+                    let items = Arc::make_mut(items);
+                    let mut seen: HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
+                    items.extend(page.items.into_iter().filter(|item| seen.insert(item.id.clone())));
+                }
+                self.seen_continuations.insert(token);
+                self.continuation = page.continuation;
+                if self.continuation.as_ref().is_some_and(|next| self.seen_continuations.contains(next)) {
+                    self.continuation = None;
+                    self.more_failure = Some(MoreFailure::Refresh);
+                }
+            }
+            Err(error) if error.is::<InvalidCursor>() => {
+                self.continuation = None;
+                self.more_failure = Some(MoreFailure::Refresh);
+            }
+            Err(_) => self.more_failure = Some(MoreFailure::Retry),
+        }
     }
 
     fn open_notification(&mut self, index: usize, background: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -401,7 +426,7 @@ impl NotificationsPage {
             NotificationTarget::Channel { id } => Some(crate::ui::app::Route::Channel(id.clone())),
             NotificationTarget::Playlist { id } => Some(crate::ui::app::Route::Playlist(id.clone())),
             NotificationTarget::YoutubeLink(url) => {
-                if let Some(route) = crate::ui::app::route_from_link(url) {
+                if let Some(route) = notification_link_route(url) {
                     Some(route)
                 } else {
                     crate::ui::open_web(url);
@@ -411,9 +436,8 @@ impl NotificationsPage {
             NotificationTarget::Unsupported => None,
         };
         if let Some(route) = route {
-            // New tab by default; a modifier click keeps the Notifications tab
-            // in front and opens the destination in the background.
-            crate::ui::app::open_in_new_tab(route, !background, window, cx);
+            let switch = switch_to_notification(&route, background);
+            crate::ui::app::open_notification_tab(route, switch, window, cx);
         }
     }
 
@@ -439,6 +463,151 @@ impl NotificationsPage {
             scroll.with_uniform_item_height(px(112.));
             cx.notify(entity);
         });
+    }
+}
+
+fn notification_link_route(url: &str) -> Option<crate::ui::app::Route> {
+    use crate::ui::app::{Route, route_from_link};
+    let route = route_from_link(url)?;
+    match route {
+        Route::Watch { id, .. } if url::Url::parse(url).ok()?.path().starts_with("/shorts/") => {
+            Some(Route::Shorts(Some(id)))
+        }
+        route => Some(route),
+    }
+}
+
+fn switch_to_notification(route: &crate::ui::app::Route, background: bool) -> bool {
+    use crate::ui::app::Route;
+    !background && !matches!(route, Route::Watch { .. } | Route::Shorts(_))
+}
+
+#[cfg(test)]
+mod pagination_tests {
+    use super::*;
+
+    struct Viewport(f32);
+
+    impl ScrollbarHandle for Viewport {
+        fn viewport_bounds(&self) -> Bounds<Pixels> {
+            Bounds::new(point(px(0.), px(0.)), size(px(800.), px(500.)))
+        }
+
+        fn offset(&self) -> Point<Pixels> {
+            point(px(0.), px(-self.0))
+        }
+
+        fn set_offset(&self, _: Point<Pixels>) {}
+
+        fn content_size(&self) -> Size<Pixels> {
+            size(px(800.), px(2500.))
+        }
+    }
+
+    fn feed(ids: &[&str], cursor: Option<&str>) -> InboxPage {
+        InboxPage {
+            items: ids.iter().map(|id| NotificationItem {
+                id: (*id).into(),
+                message: String::new(),
+                sent_time: String::new(),
+                read: false,
+                thumbnail: None,
+                video_thumbnail: None,
+                target: NotificationTarget::Unsupported,
+                interaction_token: None,
+            }).collect(),
+            continuation: cursor.map(str::to_owned),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn near_bottom_loads_three_successive_pages_and_retries_the_same_cursor() {
+        let mut inbox = NotificationsPage::empty();
+        let first = feed(&["one"], Some("a"));
+        inbox.items = Load::Ready(Arc::new(first.items));
+        inbox.continuation = first.continuation;
+        let bottom = Viewport(1800.);
+        assert!(!inbox.should_load_more(false, &Viewport(0.)));
+        assert!(inbox.should_load_more(false, &bottom));
+
+        for error in [std::io::ErrorKind::TimedOut, std::io::ErrorKind::ConnectionReset] {
+            let token = inbox.begin_more().unwrap();
+            assert_eq!(token, "a");
+            assert!(!inbox.should_load_more(false, &bottom));
+            assert!(inbox.begin_more().is_none());
+            inbox.finish_more(token, Err(std::io::Error::from(error).into()));
+            assert!(!inbox.loading_more);
+            assert!(!inbox.should_load_more(false, &bottom));
+        }
+
+        let token = inbox.begin_more().unwrap();
+        assert_eq!(token, "a");
+        inbox.finish_more(token, Ok(feed(&["one", "two"], Some("b"))));
+        for (cursor, next, ids) in [
+            ("b", Some("c"), &["two", "three"][..]),
+            ("c", None, &["three", "four"][..]),
+        ] {
+            assert!(inbox.should_load_more(false, &bottom));
+            let token = inbox.begin_more().unwrap();
+            assert_eq!(token, cursor);
+            inbox.finish_more(token, Ok(feed(ids, next)));
+        }
+        assert!(!inbox.should_load_more(false, &bottom));
+        assert!(inbox.begin_more().is_none());
+        let Load::Ready(items) = inbox.items else { panic!("expected inbox rows") };
+        assert_eq!(items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["one", "two", "three", "four"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn empty_page_can_continue_but_invalid_or_cyclic_cursors_require_refresh() {
+        for invalid in [false, true] {
+            let mut inbox = NotificationsPage::empty();
+            inbox.items = Load::Ready(Arc::new(Vec::new()));
+            inbox.continuation = Some("a".into());
+            assert!(inbox.should_load_more(true, &Viewport(0.)));
+            let token = inbox.begin_more().unwrap();
+            inbox.finish_more(token, Ok(feed(&[], Some("b"))));
+            assert!(inbox.should_load_more(true, &Viewport(0.)));
+            let token = inbox.begin_more().unwrap();
+            inbox.finish_more(token, if invalid {
+                Err(InvalidCursor.into())
+            } else {
+                Ok(feed(&[], Some("a")))
+            });
+            assert!(inbox.more_failure == Some(MoreFailure::Refresh));
+            assert!(!inbox.loading_more);
+            assert!(inbox.begin_more().is_none());
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn refresh_or_account_switch_rejects_an_in_flight_page() {
+        let mut inbox = NotificationsPage::empty();
+        let account = Arc::new(());
+        let new_account = Arc::new(());
+        inbox.continuation = Some("old".into());
+        inbox.begin_more().unwrap();
+        let serial = inbox.serial;
+        assert!(inbox.accepts_page(serial, &account, Some(&account)));
+        assert!(!inbox.accepts_page(serial, &account, Some(&new_account)));
+        assert!(!inbox.accepts_page(serial, &account, None));
+        inbox.clear_feed();
+        assert!(!inbox.accepts_page(serial, &account, Some(&account)));
+        assert!(!inbox.loading_more);
+        assert!(inbox.continuation.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn resolved_video_and_shorts_links_default_to_background() {
+        use crate::ui::app::Route;
+        for path in ["watch?v=vid00000001", "shorts/vid00000001"] {
+            let route = notification_link_route(&format!("https://www.youtube.com/{path}")).unwrap();
+            assert_eq!(matches!(route, Route::Shorts(_)), path.starts_with("shorts/"));
+            assert!(!switch_to_notification(&route, false));
+        }
+        let channel = Route::Channel("UCsynthetic".into());
+        assert!(switch_to_notification(&channel, false));
+        assert!(!switch_to_notification(&channel, true));
     }
 }
 
@@ -527,7 +696,7 @@ impl Render for NotificationsPage {
                             ),
                     )
                     .into_any_element(),
-                Load::Ready(items) if items.is_empty() => div()
+                Load::Ready(items) if items.is_empty() && self.continuation.is_none() && self.more_failure.is_none() => div()
                     .size_full()
                     .p_6()
                     .child(
@@ -543,12 +712,16 @@ impl Render for NotificationsPage {
                     let items = items.clone();
                     let count = items.len() + 1;
                     self.sync_list(count, width, window, cx);
-                    let has_more = self.continuation.is_some() && !self.more_failed;
-                    maybe_load_more(&self.scroll, &mut self.loading_more, has_more, cx, |this, cx| {
-                        this.load_more(cx)
-                    });
+                    if self.should_load_more(items.is_empty(), &self.scroll) {
+                        let serial = self.serial;
+                        cx.defer_in_entity(move |this, cx| {
+                            if this.serial == serial && this.more_failure.is_none() {
+                                this.load_more(cx);
+                            }
+                        });
+                    }
                     let loading_more = self.loading_more;
-                    let more_failed = self.more_failed;
+                    let more_failure = self.more_failure;
                     let has_continuation = self.continuation.is_some();
                     let page = cx.entity().downgrade();
                     let row_page = page.clone();
@@ -561,21 +734,26 @@ impl Render for NotificationsPage {
                             .justify_center()
                             .py_6()
                             .when(loading_more, |footer| footer.child(spinner(cx)))
-                            .when(!loading_more && more_failed, |footer| {
+                            .when_some(more_failure, |footer, failure| {
                                 let page = page.clone();
-                                footer.child(
-                                    pill("notifications-more-retry", Some("refresh-cw"), "Retry", cx).on_click(
+                                let (message, label) = match failure {
+                                    MoreFailure::Retry => ("Couldn't load more notifications.", "Retry"),
+                                    MoreFailure::Refresh => ("The inbox changed. Refresh to continue.", "Refresh"),
+                                };
+                                footer.items_center().gap_3().child(t(message)).child(
+                                    pill("notifications-more-retry", Some("refresh-cw"), label, cx).on_click(
                                         move |_, _, cx| {
                                             let _ = page.update(cx, |this, cx| {
-                                                this.more_failed = false;
-                                                this.loading_more = false;
-                                                this.load_more(cx);
+                                                match failure {
+                                                    MoreFailure::Retry => this.load_more(cx),
+                                                    MoreFailure::Refresh => this.refresh(cx),
+                                                }
                                             });
                                         },
                                     ),
                                 )
                             })
-                            .when(!loading_more && !more_failed && !has_continuation, |footer| footer.child(div().h(px(16.))))
+                            .when(!loading_more && more_failure.is_none() && !has_continuation, |footer| footer.child(div().h(px(16.))))
                             .into_any_element()
                     })
                     .absolute()

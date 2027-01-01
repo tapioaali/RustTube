@@ -95,6 +95,15 @@ pub fn mark_expired() {
     }
 }
 
+pub(super) fn mark_expired_for_session(identity: &Arc<()>) {
+    let active = session().lock();
+    if active.as_ref().is_some_and(|s| Arc::ptr_eq(&s.identity, identity))
+        && !EXPIRED.swap(true, Ordering::SeqCst)
+    {
+        eprintln!("streamtube: YouTube refused the browser session; it needs to be connected again");
+    }
+}
+
 /// Whether YouTube refused the stored browser session (see [`mark_expired`]).
 pub fn expired() -> bool {
     EXPIRED.load(std::sync::atomic::Ordering::SeqCst) && has_stored_session()
@@ -226,6 +235,17 @@ pub fn web_call(endpoint: &str, body: Value) -> Result<Value> {
     web_call_with_session(&connected, endpoint, body)
 }
 
+#[derive(Debug)]
+pub(super) struct WebHttpStatus(pub u16);
+
+impl std::fmt::Display for WebHttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for WebHttpStatus {}
+
 fn web_call_with_session(session: &Session, endpoint: &str, mut body: Value) -> Result<Value> {
     let cookie = cookie_header(session);
     let auth = sapisid_auth(session).ok_or_else(|| anyhow!("browser sign-in not connected"))?;
@@ -251,7 +271,7 @@ fn web_call_with_session(session: &Session, endpoint: &str, mut body: Value) -> 
         return Err(anyhow!("YouTube refused the browser session (HTTP {status}). Connect it again."));
     }
     if !(200..300).contains(&status) {
-        return Err(anyhow!("HTTP {status}"));
+        return Err(WebHttpStatus(status).into());
     }
     anyhow::ensure!(v.is_object(), "invalid YouTube response");
     Ok(v)

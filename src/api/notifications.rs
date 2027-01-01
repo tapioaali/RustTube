@@ -30,6 +30,17 @@ pub struct InboxPage {
     pub continuation: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct InvalidCursor;
+
+impl std::fmt::Display for InvalidCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("YouTube returned an invalid notification cursor. Refresh the inbox.")
+    }
+}
+
+impl std::error::Error for InvalidCursor {}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NotificationItem {
     pub id: String,
@@ -76,7 +87,7 @@ impl Notifications {
     fn call(&self, endpoint: &str, body: Value) -> Result<Value> {
         let response = web::web_call_for_session(&self.identity, endpoint, body)?;
         if web::logged_out(&response) {
-            web::mark_expired();
+            web::mark_expired_for_session(&self.identity);
             anyhow::bail!("YouTube refused the browser session. Connect it again.");
         }
         Ok(response)
@@ -91,7 +102,17 @@ impl Notifications {
     /// One page of the inbox; `ctoken` asks for the next page from a previous
     /// page's continuation token.
     pub fn inbox_page(&self, ctoken: Option<&str>) -> Result<InboxPage> {
-        let response = self.call("notification/get_notification_menu", inbox_body(ctoken))?;
+        let response = self.call("notification/get_notification_menu", inbox_body(ctoken))
+            .map_err(|error| {
+                if ctoken.is_some()
+                    && error.downcast_ref::<web::WebHttpStatus>()
+                        .is_some_and(|status| matches!(status.0, 400 | 404 | 410))
+                {
+                    InvalidCursor.into()
+                } else {
+                    error
+                }
+            })?;
         parse_inbox_response(&response)
     }
 
@@ -134,13 +155,21 @@ fn parse_unseen_response(response: &Value) -> Result<UnseenCount> {
 
 fn parse_inbox_response(response: &Value) -> Result<InboxPage> {
     ensure_signed_in(response)?;
-    Ok(parse_page(response))
-}
-
-fn parse_page(response: &Value) -> InboxPage {
+    anyhow::ensure!(
+        response.get("error").is_none() && [
+            ("reloadContinuationItemsCommand", "continuationItems"),
+            ("appendContinuationItemsAction", "continuationItems"),
+            ("multiPageMenuNotificationSectionRenderer", "items"),
+        ].iter().any(|(wrapper, key)| {
+            let mut sections = Vec::new();
+            json::find_all(response, wrapper, &mut sections);
+            sections.iter().any(|section| section.get(key).is_some_and(Value::is_array))
+        }),
+        "invalid YouTube notification page"
+    );
     let mut renderers = Vec::new();
-    let mut tokens = Vec::new();
-    collect_renderers(response, &mut renderers, &mut tokens);
+    let mut continuation = None;
+    collect_renderers(response, &mut renderers, &mut continuation)?;
 
     let mut seen = HashSet::new();
     let mut items = Vec::new();
@@ -151,20 +180,21 @@ fn parse_page(response: &Value) -> InboxPage {
         }
         items.push(item);
     }
-    // Continuation pages end with the next continuation item; if more than one
-    // ever appears, the last one is the page's next cursor.
-    let continuation = tokens.into_iter().rev().find(|token| !token.is_empty());
-    InboxPage { items, continuation }
+    Ok(InboxPage { items, continuation })
 }
 
 /// Finds notification and continuation renderers in array order, whatever
 /// action or section wrapper YouTube uses (page 1 section items, continuation
 /// items, or a future wrapper around the same renderers).
-fn collect_renderers<'a>(value: &'a Value, items: &mut Vec<&'a Value>, tokens: &mut Vec<String>) {
+fn collect_renderers<'a>(
+    value: &'a Value,
+    items: &mut Vec<&'a Value>,
+    continuation: &mut Option<String>,
+) -> Result<()> {
     match value {
         Value::Array(array) => {
             for child in array {
-                collect_renderers(child, items, tokens);
+                collect_renderers(child, items, continuation)?;
             }
         }
         Value::Object(map) => {
@@ -172,20 +202,23 @@ fn collect_renderers<'a>(value: &'a Value, items: &mut Vec<&'a Value>, tokens: &
                 if renderer.is_object() {
                     items.push(renderer);
                 }
-                return;
+                return Ok(());
             }
             if let Some(renderer) = map.get("continuationItemRenderer") {
-                if let Some(token) = continuation_token(renderer) {
-                    tokens.push(token);
+                let token = continuation_token(renderer).ok_or(InvalidCursor)?;
+                if continuation.as_ref().is_some_and(|previous| previous != &token) {
+                    return Err(InvalidCursor.into());
                 }
-                return;
+                *continuation = Some(token);
+                return Ok(());
             }
             for child in map.values() {
-                collect_renderers(child, items, tokens);
+                collect_renderers(child, items, continuation)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn continuation_token(renderer: &Value) -> Option<String> {
@@ -664,9 +697,8 @@ mod tests {
                     { "notificationRenderer": {} },
                     { "notificationRenderer": { "notificationId": "" } },
                     { "notificationRenderer": { "notificationId": "n-good", "shortMessage": { "simpleText": "Line one\nLine two" }, "read": "READ" } },
-                    { "continuationItemRenderer": { "continuationEndpoint": {} } }
+                    { "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": { "token": "fallback-token" } } } }
                 ] } },
-                { "continuationItemRenderer": { "continuationEndpoint": { "continuationCommand": { "token": "fallback-token" } } } }
             ]
         });
         let page = parse_inbox_response(&response).unwrap();
@@ -681,6 +713,26 @@ mod tests {
         assert!(item.interaction_token.is_none());
         assert_eq!(item.target, NotificationTarget::Unsupported);
         assert_eq!(page.continuation.as_deref(), Some("fallback-token"));
+    }
+
+    #[test]
+    fn distinguishes_terminal_pages_from_malformed_pages_and_cursors() {
+        let response = |items: Value| json!({
+            "actions": [{ "appendContinuationItemsAction": { "continuationItems": items } }]
+        });
+        assert!(parse_inbox_response(&json!({"actions": []})).is_err());
+        assert!(parse_inbox_response(&response(json!(null))).is_err());
+        assert!(parse_inbox_response(&response(json!([]))).unwrap().continuation.is_none());
+        for items in [
+            json!([continuation("")]),
+            json!([continuation("a"), continuation("b")]),
+            json!([{ "continuationItemRenderer": { "continuationEndpoint": {} } }]),
+        ] {
+            assert!(parse_inbox_response(&response(items)).unwrap_err().is::<InvalidCursor>());
+        }
+        let empty_with_cursor = parse_inbox_response(&response(json!([continuation("next")]))).unwrap();
+        assert!(empty_with_cursor.items.is_empty());
+        assert_eq!(empty_with_cursor.continuation.as_deref(), Some("next"));
     }
 
     #[test]
