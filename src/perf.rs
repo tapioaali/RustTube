@@ -26,7 +26,7 @@ pub fn add(c: &AtomicU64, v: u64) {
 }
 
 pub fn init() {
-    gpui::rt162::init();
+    gpui_kit::gpui::rt162::init();
     if std::env::var("STREAMTUBE_PERF").is_ok() {
         ON.store(true, Ordering::Relaxed);
         START.get_or_init(Instant::now);
