@@ -27,11 +27,16 @@ published investigation report and evidence map:
 
 ## Provenance and scope
 
-- RustTube checkout: `D:\projektit\RustTube-153`, branch
-  `issue-153-videotoolbox-iosurface-sync`, based on commit
-  `fa4e790a0b2b4012d24b02bec4a8f26b77831f56` (after RustTube PR #9 merged
-  #152). This guide and `tools/macos-libmpv-poc/153/` are the implementation
-  packaging for #153; no production behavior or defaults were changed.
+- Historical provenance: the original implementation used the Windows checkout
+  `D:\projektit\RustTube-153`, branch `issue-153-videotoolbox-iosurface-sync`,
+  based on commit `fa4e790a0b2b4012d24b02bec4a8f26b77831f56` (after RustTube
+  PR #9 merged #152). Issue-numbered Windows checkouts are retired historical
+  paths; do not create or rely on them. Portable reproduction entry point: use
+  the canonical checkout `D:\projektit\RustTube` on `main`, or an isolated Git
+  worktree outside `D:\projektit` at that pinned commit, and run the scripts
+  under `tools/macos-libmpv-poc/153` from that checkout. This guide and
+  `tools/macos-libmpv-poc/153/` are the implementation packaging for #153; no
+  production behavior or defaults were changed.
 - Build VM: x86_64 macOS 15.8.5 (24H350), Apple clang 16.x command-line tools,
   NASM 3.02 from MacPorts. Physical Mac: Intel Core i5-4258U, Big Sur 11.7.11
   (20G1443), accelerated offscreen OpenGL, 1280x720 viewport. Both used the

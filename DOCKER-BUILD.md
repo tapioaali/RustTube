@@ -12,6 +12,25 @@ proof of concept, building the head of
 [RustTube PR #2](https://github.com/tapioaali/RustTube/pull/2)
 (`135c900d180df318ca9625108b1a9efe6c89914c`).
 
+## Windows source checkout and guest clone
+
+`D:\projektit\RustTube` is the single canonical Windows source checkout and
+stays on `main`; never switch it onto an issue branch. Issue branches live in
+isolated Git worktrees outside `D:\projektit` (prefer T3-managed
+`C:\Users\steph\.t3\worktrees\RustTube\...`), not in issue-numbered project
+directories such as `D:\projektit\RustTube-152`. After a verified merge,
+synchronize the canonical checkout fast-forward-only when it is clean on `main`;
+unexpected dirty, diverged or branch state is reported and never reset or
+forced. Retire completed issue worktrees with Git-aware non-forced cleanup that
+preserves unmerged work, untracked/ignored research evidence and owner files;
+report cleanup blockers independently of integration.
+
+The Windows source checkout is not the build checkout inside the VM. Routine
+builds keep using the persistent guest clone at `~/rusttube` and its
+`target`/Cargo cache described below; the workflow, credentials, host-key checks
+and deployment scripts in this document are unchanged by the Windows checkout
+convention.
+
 ## Verified environment and results
 
 | Item | Verified configuration |

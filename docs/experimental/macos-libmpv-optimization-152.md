@@ -31,11 +31,16 @@ Dependency/license inventory: [macos-libmpv-poc-151-licenses.md](macos-libmpv-po
 
 ## Provenance and scope
 
-- RustTube checkout: `D:\projektit\RustTube-152`, branch
-  `issue-152-libmpv-optimization`, starting commit
-  `f697904349edbe81fd7928fb1c9dd66dd564227c` (stacked on the #151 package PR #8
-  branch `issue-151-libmpv-poc`). This guide and tooling are the implementation
-  stage for `tapioaali/random#152`; no production code or defaults are changed.
+- Historical provenance: the original implementation used the Windows checkout
+  `D:\projektit\RustTube-152`, branch `issue-152-libmpv-optimization`, starting
+  commit `f697904349edbe81fd7928fb1c9dd66dd564227c` (stacked on the #151 package
+  PR #8 branch `issue-151-libmpv-poc`). Issue-numbered Windows checkouts are
+  retired historical paths; do not create or rely on them. Portable
+  reproduction entry point: use the canonical checkout `D:\projektit\RustTube`
+  on `main`, or an isolated Git worktree outside `D:\projektit` at that pinned
+  commit, and run the scripts under `tools/macos-libmpv-poc` from that
+  checkout. This guide and tooling are the implementation stage for
+  `tapioaali/random#152`; no production code or defaults are changed.
 - Inputs: [tracker #152](https://github.com/tapioaali/random/issues/152),
   [#151 investigation](https://github.com/tapioaali/random/issues/151#issuecomment-8247978862),
   and the independent review on [RustTube PR #8](https://github.com/tapioaali/RustTube/pull/8).

@@ -1,5 +1,22 @@
 # Agent notes
 
+## Windows checkouts and worktrees
+
+`D:\projektit\RustTube` is the single canonical Windows source checkout. It
+stays on `main`. Never switch the canonical checkout onto an issue branch;
+create issue branches in isolated Git worktrees outside `D:\projektit` (prefer
+T3-managed `C:\Users\steph\.t3\worktrees\RustTube\...`). Do not create
+issue-numbered project directories such as `D:\projektit\RustTube-152`.
+After a verified merge, synchronize the canonical checkout
+fast-forward-only when it is clean on `main` and local `main` is an ancestor of
+`origin/main`. Report unexpected dirty, diverged, detached or branch state as a
+cleanup blocker without resetting or forcing it. Retire completed issue
+worktrees with Git-aware non-forced cleanup that preserves unmerged work,
+untracked/ignored research evidence and owner files; report cleanup blockers
+independently of integration. This Windows source checkout is distinct from the
+persistent guest clone at `~/rusttube` inside the Intel macOS VM; keep using the
+guest clone and its cache for builds as described in `DOCKER-BUILD.md`.
+
 ## Intel macOS builds
 
 Before building, packaging, deploying, testing or troubleshooting the Intel
