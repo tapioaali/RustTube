@@ -75,6 +75,17 @@ make_bundle() {
   printf 'icon\n' > "$app/Contents/Resources/rusttube.icns"
   printf 'license\n' > "$app/Contents/Resources/LICENSE"
   printf '%s\n' "$marker" > "$app/Contents/Resources/marker.txt"
+  notice_dir="$app/Contents/Resources/THIRD-PARTY-NOTICES"
+  mkdir -p "$notice_dir"
+  printf 'Third-party notices fixture\n' > "$notice_dir/THIRD-PARTY-NOTICES.txt"
+  printf 'component_type\tname\n' > "$notice_dir/COMPONENTS.tsv"
+  {
+    printf 'path\tbytes\tsha256\n'
+    for rel in THIRD-PARTY-NOTICES.txt COMPONENTS.tsv; do
+      bytes=$(wc -c < "$notice_dir/$rel" | tr -d ' ')
+      printf '%s\t%s\t%s\n' "$rel" "$bytes" "$(sha256_of "$notice_dir/$rel")"
+    done
+  } > "$notice_dir/MANIFEST.tsv"
 }
 
 write_mock_commands() {
@@ -255,6 +266,14 @@ setup_scenario() {
   archive_sha=$(sha256_of "$stage/RustTube-macos-x86_64.tar.gz")
   printf '%s  %s\n' "$archive_sha" "RustTube-macos-x86_64.tar.gz" > "$stage/RustTube-macos-x86_64.tar.gz.sha256"
   printf '%s\n' "$REPO_COMMIT" > "$stage/SOURCE_SHA"
+}
+
+rebuild_candidate_archive() {
+  scen="$1"
+  stage="$scen/home/Library/Caches/rusttube-deploy.ABC123"
+  tar -czf "$stage/RustTube-macos-x86_64.tar.gz" -C "$scen/candidate-build" RustTube.app
+  archive_sha=$(sha256_of "$stage/RustTube-macos-x86_64.tar.gz")
+  printf '%s  %s\n' "$archive_sha" "RustTube-macos-x86_64.tar.gz" > "$stage/RustTube-macos-x86_64.tar.gz.sha256"
 }
 
 write_runner() {
@@ -969,6 +988,30 @@ test_owner_update() {
   assert_marker "$SCENARIO_HOME/Library/Application Support/RustTube Deploy/previous/RustTube Dev.app" candidate-new
 }
 
+test_notice_bundle_tamper_and_missing_rejected() {
+  scen="$TEST_ROOT/notice-tamper"
+  setup_scenario "$scen"
+  notice_dir="$scen/candidate-build/RustTube.app/Contents/Resources/THIRD-PARTY-NOTICES"
+  printf 'tampered\n' > "$notice_dir/COMPONENTS.tsv"
+  rebuild_candidate_archive "$scen"
+  run_remote "$scen" deploy 1 1
+  assert_rc "$scen" 1
+  assert_err_contains "$scen" "third-party notice does not match manifest"
+  assert_marker "$scen/home/Applications/RustTube Dev.app" "current-old"
+  assert_out_contains "$scen" "DEPLOY_STATUS=deploy_failed"
+
+  scen2="$TEST_ROOT/notice-missing"
+  setup_scenario "$scen2"
+  notice_dir2="$scen2/candidate-build/RustTube.app/Contents/Resources/THIRD-PARTY-NOTICES"
+  rm "$notice_dir2/THIRD-PARTY-NOTICES.txt"
+  rebuild_candidate_archive "$scen2"
+  run_remote "$scen2" deploy 1 1
+  assert_rc "$scen2" 1
+  assert_err_contains "$scen2" "missing or linked third-party notice file"
+  assert_marker "$scen2/home/Applications/RustTube Dev.app" "current-old"
+  assert_out_contains "$scen2" "DEPLOY_STATUS=deploy_failed"
+}
+
 run_test "no Dev app running" test_no_dev_app
 run_test "graceful exit sends only SIGTERM" test_graceful_exit_no_sigkill
 run_test "TERM-resistant Dev exits via SIGKILL after bounded wait" test_forced_termination_after_graceful_timeout
@@ -989,6 +1032,7 @@ run_test "legacy missing current preserves ambiguous evidence" test_legacy_missi
 run_test "cross-device, unsafe layout and concurrent requests are refused" test_cross_device_and_lock
 run_test "launch retries transient errors and preserves committed bundles on failure" test_launch_outcomes
 run_test "owner update rechecks revision and restores previous app on launch failure" test_owner_update
+run_test "tampered or missing notice bundle rejects candidate deployment" test_notice_bundle_tamper_and_missing_rejected
 
 echo "Tests run: $TESTS_RUN, failed: $TESTS_FAILED"
 if [ "$TESTS_FAILED" -ne 0 ]; then

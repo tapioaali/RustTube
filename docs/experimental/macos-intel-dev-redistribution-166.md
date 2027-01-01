@@ -264,3 +264,10 @@ Until the owner makes that decision and supplies a genuine approval record
 with matching `sha`, `archive_sha256` and `inventory_review`, the fail-closed
 publisher gate must remain closed. No release or tag was created during this
 work; the fork still has no `dev-macos-intel-*` release/tag.
+
+> Historical note: the owner subsequently chose "Remediate notices and
+> rebuild". The checked-in notice bundle, verifier/allowlist changes and
+> rebuild workflow are documented in
+> [macos-intel-dev-redistribution-166-remediation.md](macos-intel-dev-redistribution-166-remediation.md).
+> This `f6de0f7` inventory remains a historical record of that older artifact
+> and does not claim the old archive is notice-complete.

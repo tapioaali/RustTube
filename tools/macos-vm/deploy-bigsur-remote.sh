@@ -126,6 +126,99 @@ plist_get() {
   /usr/libexec/PlistBuddy -c "Print :$2" "$1" 2>/dev/null
 }
 
+verify_notice_bundle() {
+  app="$1"
+  label="$2"
+  notice_dir="$app/Contents/Resources/THIRD-PARTY-NOTICES"
+  manifest="$notice_dir/MANIFEST.tsv"
+  if [ ! -d "$notice_dir" ] || [ -L "$notice_dir" ]; then
+    echo "VERIFY_ERROR[$label]: missing or linked third-party notice directory" >&2
+    return 1
+  fi
+  for required in "$manifest" "$notice_dir/THIRD-PARTY-NOTICES.txt" "$notice_dir/COMPONENTS.tsv"; do
+    if [ ! -f "$required" ] || [ -L "$required" ]; then
+      echo "VERIFY_ERROR[$label]: missing or linked third-party notice file: ${required#$app/}" >&2
+      return 1
+    fi
+  done
+  if ! bad_entry="$(find "$notice_dir" ! -type f ! -type d)"; then
+    echo "VERIFY_ERROR[$label]: could not inspect third-party notice bundle" >&2
+    return 1
+  fi
+  if [ -n "$bad_entry" ]; then
+    echo "VERIFY_ERROR[$label]: third-party notice bundle contains a link/special file: $bad_entry" >&2
+    return 1
+  fi
+  table="$(mktemp -d "${TMPDIR:-/tmp}/rusttube-notice-verify.XXXXXX")" || {
+    echo "VERIFY_ERROR[$label]: could not create notice verification workspace" >&2
+    return 1
+  }
+  expected="$table/expected"
+  actual="$table/actual"
+  printf '%s\n' "MANIFEST.tsv" > "$expected"
+  if ! (
+    IFS= read -r header || [ -n "$header" ]
+    header_expected="$(printf 'path\tbytes\tsha256')"
+    if [ "$header" != "$header_expected" ]; then
+      echo "VERIFY_ERROR[$label]: invalid third-party notice manifest header" >&2
+      exit 1
+    fi
+    while IFS=$'\t' read -r relpath expected_bytes expected_sha || [ -n "$relpath" ]; do
+      if [ -z "$relpath" ]; then
+        echo "VERIFY_ERROR[$label]: empty third-party notice manifest row" >&2
+        exit 1
+      fi
+      case "$relpath" in
+        MANIFEST.tsv|/|/*|..|../*|*/../*|*/..|./*|*/./*|*/.|*//*|*\\*)
+          echo "VERIFY_ERROR[$label]: unsafe third-party notice manifest path: $relpath" >&2
+          exit 1
+          ;;
+      esac
+      case "$expected_bytes" in
+        ''|*[!0-9]*) echo "VERIFY_ERROR[$label]: invalid notice size for $relpath" >&2; exit 1 ;;
+      esac
+      if [ "${#expected_sha}" -ne 64 ]; then
+        echo "VERIFY_ERROR[$label]: invalid notice hash for $relpath" >&2
+        exit 1
+      fi
+      case "$expected_sha" in
+        *[!0-9a-f]*) echo "VERIFY_ERROR[$label]: invalid notice hash for $relpath" >&2; exit 1 ;;
+      esac
+      file="$notice_dir/$relpath"
+      if [ ! -f "$file" ] || [ -L "$file" ]; then
+        echo "VERIFY_ERROR[$label]: missing or linked third-party notice file: $relpath" >&2
+        exit 1
+      fi
+      actual_bytes="$(wc -c < "$file" | tr -d ' ')"
+      if command -v shasum >/dev/null 2>&1; then
+        actual_sha="$(shasum -a 256 "$file" | awk '{ print tolower($1) }')"
+      else
+        actual_sha="$(sha256sum "$file" | awk '{ print tolower($1) }')"
+      fi
+      if [ "$actual_bytes" != "$expected_bytes" ] || [ "$actual_sha" != "$expected_sha" ]; then
+        echo "VERIFY_ERROR[$label]: third-party notice does not match manifest: $relpath" >&2
+        exit 1
+      fi
+      printf '%s\n' "$relpath" >> "$expected"
+    done
+  ) < "$manifest"; then
+    rm -rf "$table"
+    return 1
+  fi
+  if ! (cd "$notice_dir" && find . -type f -print) | sed 's|^\./||' | sort > "$actual"; then
+    echo "VERIFY_ERROR[$label]: could not list third-party notice files" >&2
+    rm -rf "$table"
+    return 1
+  fi
+  if ! sort "$expected" > "$expected.sorted" || ! cmp -s "$expected.sorted" "$actual"; then
+    echo "VERIFY_ERROR[$label]: third-party notice bundle inventory does not match manifest" >&2
+    rm -rf "$table"
+    return 1
+  fi
+  rm -rf "$table"
+  return 0
+}
+
 verify_bundle() {
   app="$1"
   label="$2"
@@ -147,6 +240,7 @@ verify_bundle() {
       return 1
     fi
   done
+  verify_notice_bundle "$app" "$label" || return 1
   if [ ! -x "$exe" ]; then
     echo "VERIFY_ERROR[$label]: executable is missing execute permission" >&2
     return 1

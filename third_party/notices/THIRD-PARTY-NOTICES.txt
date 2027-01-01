@@ -1,0 +1,126 @@
+RustTube Intel Dev third-party notices, licenses and source availability
+==========================================================================
+
+This bundle is part of the RustTube application archive under
+RustTube.app/Contents/Resources/THIRD-PARTY-NOTICES/. It is generated
+from the exact locked Cargo dependency inventory (444 active packages:
+375 runtime, 30 proc-macro, 39 build) and repository source revision
+recorded in Contents/Resources/SOURCE_SHA. It is distributed as a whole:
+COMPONENTS.tsv maps every active package, vendored component, native
+embedded input and embedded asset to applicable license files and source
+availability; LICENSES/ contains verbatim license texts and per-package
+standard notices; VENDOR/ contains the modified vendored GPUI files and
+change statements; NOTICES/ contains named notices for prominent embedded
+components; SOURCE/option-ext-0.2.0/ contains the complete corresponding
+source for the runtime MPL-2.0 component.
+
+Selected license options
+------------------------
+Where a dependency offers alternative licenses, COMPONENTS.tsv records
+the selected option (preferring MIT, then Apache-2.0, then the other
+permissive options) and the bundle still includes all license files
+present in the locked crate package. Build-only and proc-macro crates are
+listed for complete locked-inventory coverage; they are not distributed
+as runtime code in the app archive.
+
+Prominent component notices and obligations
+-------------------------------------------
+RustTube repository: MIT LICENSE (Resources/LICENSE and REPOSITORY/LICENSE).
+SmartTube subtitles: MIT notice (Resources/LICENSE-SmartTube-MIT).
+ExoPlayer: Apache-2.0 notice (Resources/LICENSE-ExoPlayer-Apache-2.0).
+
+GPUI / GPUI Apple (modified vendored Apache-2.0): vendor/gpui-pre and
+vendor/gpui-pre-apple are copies of crates.io gpui-pre / gpui-pre-apple
+0.3.12 (Zed gpui/gpui_apple snapshot zed-rev d2a4fb6...), Copyright
+2022-2025 Zed Industries, Inc., Apache-2.0. Local modifications are
+stated in VENDOR/gpui-pre/PATCHES.md and
+VENDOR/gpui-pre-apple/PATCHES.md; full Apache-2.0 license copies and the
+modified embedded shader source are included. See NOTICES/GPUI-ATTRIBUTION.txt.
+GPUI Kit packages (gpui-kit, gpui-kit-assets, gpui-base, gpui-component,
+gpui-component-macros) are Apache-2.0; GPUI Kit base/component LICENSE-APACHE
+texts include Longbridge copyright notices and are included verbatim in
+LICENSES/ (packages without a crate-level license file have a generated
+standard Apache-2.0 notice credited to their repository).
+
+Lucide icons (ISC): Copyright (c) 2026 Lucide Icons and Contributors;
+Lucide 1.43.0 (1,818 icons) and 12 GPUI Kit icons are embedded from
+gpui-kit-assets 0.10.0. Full ISC text: NOTICES/LICENSE-LUCIDE.
+
+QuickJS (MIT): Copyright (c) 2017-2026 Fabrice Bellard; 2017-2024 Charlie
+Gordon; 2023-2026 Ben Noordhuis; 2023-2026 Saul Ibarra Corretge. Full
+MIT text: NOTICES/LICENSE-QUICKJS. rquickjs/rquickjs-core/rquickjs-sys
+MIT notices are included in LICENSES/.
+
+SQLite 3.54.1 (public-domain blessing): statically compiled via
+rusqlite 0.43.0 / libsqlite3-sys 0.40.0 bundled feature. The exact
+sqlite3.h dedication/blessing is in NOTICES/SQLITE-BLESSING.txt; the
+rusqlite/libsqlite3-sys MIT notices are in NOTICES/LICENSE-RUSQLITE and
+NOTICES/LICENSE-RUSQLITE-LIBSQLITE3-SYS and LICENSES/.
+
+ring 0.17.14 (Apache-2.0 AND ISC): includes BoringSSL-derived code,
+fiat-crypto and the once_cell polyfill. All license texts are included
+verbatim under NOTICES/RING/ (LICENSE, LICENSE-BoringSSL,
+LICENSE-other-bits, LICENSE-fiat, LICENSE-once_cell-APACHE and
+LICENSE-once_cell-MIT) and in LICENSES/.
+
+Unicode-3.0 / ICU4X: all 22 Unicode-3.0 ICU4X crates plus unicode-ident
+and unicode-properties include the Unicode License V3 text (LICENSES/
+LICENSE-UNICODE-*.txt) and their MIT/Apache notices. encoding_rs
+includes its BSD-3-Clause/WHATWG COPYRIGHT notice. webpki-roots includes
+its CDLA-Permissive-2.0 license. rustix includes the Apache-2.0 WITH
+LLVM-exception text. Zlib, 0BSD, CC0-1.0, Boost, Unlicense/dual options
+and all other active crate license texts are included in LICENSES/ and
+mapped per package in COMPONENTS.tsv.
+
+option-ext 0.2.0 (MPL-2.0, runtime): the MPL-2.0 license text is
+included in LICENSES/ and SOURCE/option-ext-0.2.0/LICENSE.txt; the complete corresponding source
+code of the locked option-ext 0.2.0 crate (Cargo.toml, Cargo.toml.orig,
+README.md, LICENSE.txt, .cargo_vcs_info.json, src/lib.rs, src/impl.rs)
+is distributed unchanged in SOURCE/option-ext-0.2.0/. Source is also
+available from https://crates.io/api/v1/crates/option-ext/0.2.0/download
+and https://github.com/soc/option-ext; the included source removes any
+written-offer ambiguity. option-ext was not modified. cbindgen 0.28.0 is
+MPL-2.0 but build-only and not distributed in the app archive; its
+license text is still included in LICENSES/.
+
+Embedded repository assets and owner review item
+------------------------------------------------
+The executable embeds repository brand/logo rasters (assets/brand/*.png,
+assets/logo.png), assets/logo.svg, inline extra SVG paths in src/assets.rs,
+localization JSON in src/i18n/locales/*.json, and the modified Metal
+shader vendor/gpui-pre-apple/src/shaders.metal. The app archive also
+ships packaging/macos/rusttube.icns derived from assets/logo.png. These
+are repository assets under the root MIT LICENSE; no separate third-party
+asset license or attribution file was found in the repository. The owner
+must confirm authorship/rights and any desired attribution for these
+assets during redistribution review; this bundle records the factual
+provenance and does not fabricate a separate asset license.
+
+Excluded components
+-------------------
+IINA, libmpv, mpv, FFmpeg, Vulkan and MoltenVK are not present in this
+app archive (no bundled libraries, load commands or archive members);
+playback uses a separately installed local libmpv at runtime. This notice
+bundle makes no compliance claim for that separate stack. Fonts are not
+redistributed (no font data is embedded or archived); yt-dlp/ejs solver
+scripts are not embedded and are fetched externally at runtime.
+
+Source availability
+-------------------
+Every crates.io component is identified by name, version, active
+features, repository and locked Cargo.lock checksum in COMPONENTS.tsv,
+with its source archive URL in the form
+https://crates.io/api/v1/crates/<name>/<version>/download. Modified
+vendored GPUI/GPUI Apple source and change statements are in this
+repository at the exact source revision; the MPL option-ext source is
+included in SOURCE/option-ext-0.2.0/.
+
+Review and verification
+-----------------------
+MANIFEST.tsv lists the exact byte length and SHA-256 of every payload
+file in this bundle. build-intel.sh copies the checked-in bundle into
+the app; publish-dev.py verifies every bundle file against the exact Git
+source revision; update-dev.rb and deploy-bigsur-remote.sh verify the
+archive manifest, member allowlist and notice file hashes. This bundle
+is not a legal opinion or owner approval; publication still requires the
+owner's review and approval of the exact new archive hash.

@@ -52,6 +52,57 @@ verify_source_sha() {
   fi
 }
 
+verify_notice_bundle() {
+  notice_dir="$1"
+  manifest="$notice_dir/MANIFEST.tsv"
+  if [[ ! -f "$manifest" || -L "$manifest" ]]; then
+    echo "error: missing third-party notice manifest: $manifest" >&2
+    exit 1
+  fi
+  if ! bad_entry=$(find "$notice_dir" ! -type f ! -type d); then
+    echo "error: could not inspect notice bundle: $notice_dir" >&2
+    exit 1
+  fi
+  if [[ -n "$bad_entry" ]]; then
+    echo "error: notice bundle contains links or special files: $bad_entry" >&2
+    exit 1
+  fi
+  if ! {
+    IFS= read -r header
+    if [[ "$header" != $'path\tbytes\tsha256' ]]; then
+      echo "error: unexpected notice manifest header" >&2
+      exit 1
+    fi
+    while IFS=$'\t' read -r relpath expected_bytes expected_sha; do
+      [[ -n "$relpath" ]] || continue
+      case "$relpath" in
+        /*|../*|*/../*|*/..|*\\*) echo "error: unsafe notice manifest path: $relpath" >&2; exit 1 ;;
+      esac
+      file="$notice_dir/$relpath"
+      if [[ ! -f "$file" || -L "$file" ]]; then
+        echo "error: missing notice bundle file: $relpath" >&2
+        exit 1
+      fi
+      actual_bytes=$(wc -c < "$file" | tr -d ' ')
+      actual_sha=$(shasum -a 256 "$file" | awk '{ print $1 }')
+      if [[ "$actual_bytes" != "$expected_bytes" || "$actual_sha" != "$expected_sha" ]]; then
+        echo "error: notice bundle file does not match manifest: $relpath" >&2
+        exit 1
+      fi
+    done
+  } < "$manifest"; then
+    echo "error: notice bundle verification failed" >&2
+    exit 1
+  fi
+  manifest_lines=$(wc -l < "$manifest" | tr -d ' ')
+  actual_files=$(find "$notice_dir" -type f | wc -l | tr -d ' ')
+  if [[ "$manifest_lines" != "$actual_files" ]]; then
+    echo "error: notice bundle has unexpected or missing files (manifest=$manifest_lines, files=$actual_files)" >&2
+    exit 1
+  fi
+  echo "Verified third-party notice bundle: $actual_files files"
+}
+
 # Clear stale artifacts before building so a failed build cannot leave an old archive.
 rm -rf dist
 
@@ -94,6 +145,11 @@ install -m 755 "$built_binary" "$executable"
 cp packaging/macos/Info.plist "$plist"
 cp packaging/macos/rusttube.icns LICENSE "$app/Contents/Resources/"
 cp third_party/smarttube-subtitles/LICENSE-* "$app/Contents/Resources/"
+verify_notice_bundle third_party/notices
+notice_dest="$app/Contents/Resources/THIRD-PARTY-NOTICES"
+mkdir -p "$notice_dest"
+cp -R third_party/notices/. "$notice_dest/"
+verify_notice_bundle "$notice_dest"
 
 version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
 cmp "$built_binary" "$executable"
