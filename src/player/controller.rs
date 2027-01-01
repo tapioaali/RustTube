@@ -1342,24 +1342,72 @@ impl Player {
     /// A removed or private video doesn't hold up the rest of the queue: its message
     /// shows for a moment, then the next one plays.
     fn skip_unavailable(&mut self, cx: &mut Context<Self>) {
-        // Record the failed entry even when it has no successor yet: playlist
-        // pagination can append one while a prepared paused page waits, and queue
-        // edits can move the entry before continuation. The successor is resolved
-        // against the live queue when the timer fires (#159).
-        let candidate = self
-            .queue_pos
-            .and_then(|pos| self.queue.get(pos))
-            .and_then(|entry| {
-                let current = self.video.as_ref()?;
-                (current.id == entry.id).then(|| UnavailableSkip {
-                    serial: self.load_serial,
-                    queue_serial: self.queue_serial,
-                    entry: entry.id.clone(),
-                })
-            });
+        // Record the failed load and entry even when it has no successor or queue
+        // position yet: a direct playlist watch link can finish its stream lookup
+        // before watch details initializes the queue, and playlist pagination can
+        // append a successor while a prepared paused page waits. The successor is
+        // resolved against the live queue when the timer fires (#159).
+        let candidate = self.video.as_ref().map(|current| {
+            let bound = self
+                .queue_pos
+                .and_then(|pos| self.queue.get(pos))
+                .is_some_and(|entry| entry.id == current.id);
+            UnavailableSkip {
+                serial: self.load_serial,
+                queue_serial: self.queue_serial,
+                entry: current.id.clone(),
+                awaiting_queue: !bound,
+            }
+        });
         // An unplayed prepared paused page retains the continuation until explicit
         // Play releases the prepared pause; no timer runs before that (#159).
         if let Some(skip) = self.unavailable_skip.on_unavailable(candidate, self.prepared_paused) {
+            self.schedule_unavailable_skip(UNAVAILABLE_SKIP_DELAY, skip, cx);
+        }
+    }
+
+    /// Lets this load's own watch-details playlist response establish the queue
+    /// association for an unavailable failure that happened before the queue
+    /// existed (#159). Unrelated queue or load replacement leaves the retained
+    /// failure stale instead of binding it to the replacement queue.
+    pub(crate) fn on_playlist_queue_merged(
+        &mut self,
+        entry: &str,
+        queue_serial_before: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let current_video = self.video.as_ref().map(|v| v.id.clone());
+        let queue_entry = self
+            .queue_pos
+            .and_then(|pos| self.queue.get(pos))
+            .map(|v| v.id.clone());
+        let Some(skip) = self.unavailable_skip.on_playlist_queue(
+            self.load_serial,
+            queue_serial_before,
+            self.queue_serial,
+            entry,
+            current_video.as_deref(),
+            queue_entry.as_deref(),
+            self.prepared_paused,
+        ) else {
+            return;
+        };
+        // Explicit Play already released the prepared pause (or this was an
+        // ordinary open): schedule the delayed continuation now. While still
+        // paused the bound continuation stays pending for explicit Play.
+        if self.error.is_some()
+            && unavailable_skip_position(
+                self.load_serial,
+                self.queue_serial,
+                self.video.as_ref().map(|v| v.id.as_str()),
+                &self.queue,
+                self.queue_pos,
+                &skip,
+                true,
+                self.prepared_paused,
+            )
+            .is_some()
+        {
             self.schedule_unavailable_skip(UNAVAILABLE_SKIP_DELAY, skip, cx);
         }
     }
@@ -1555,6 +1603,10 @@ impl Player {
         self.queue_scroll_y = None;
         cx.emit(PlayerEvent::QueueChanged);
         cx.notify();
+    }
+
+    pub(crate) fn queue_serial(&self) -> u64 {
+        self.queue_serial
     }
 
     pub fn save_queue_scroll(&mut self, y: Pixels) {
@@ -4197,11 +4249,16 @@ const UNAVAILABLE_SKIP_DELAY: Duration = Duration::from_secs(3);
 struct UnavailableSkip {
     /// The failed load (stream lookup) identity.
     serial: u64,
-    /// The queue generation at the time of failure; replacing the queue
+    /// The queue generation binding the failed entry; replacing the queue
     /// invalidates the continuation, while appending or moving entries does not.
+    /// While `awaiting_queue` is true this is the generation observed at failure,
+    /// rejecting unrelated queue replacement before the playlist response binds.
     queue_serial: u64,
     /// The failed queue entry's video identity.
     entry: String,
+    /// The stream lookup failed before this load's playlist response initialized
+    /// its queue position. That own response may establish the association once.
+    awaiting_queue: bool,
 }
 
 /// Tracks an unavailable playlist entry's delayed queue continuation (#159).
@@ -4215,11 +4272,12 @@ struct UnavailableSkipState {
 impl UnavailableSkipState {
     /// Records the unavailable entry. Returns a continuation to schedule now
     /// when playback intent already exists, or `None` when the prepared pause
-    /// keeps it pending for explicit Play.
+    /// keeps it pending for explicit Play or the failed load still awaits its
+    /// own playlist response to establish the queue association.
     fn on_unavailable(&mut self, skip: Option<UnavailableSkip>, prepared_paused: bool) -> Option<UnavailableSkip> {
         self.pending = None;
         let skip = skip?;
-        if prepared_paused {
+        if prepared_paused || skip.awaiting_queue {
             self.pending = Some(skip);
             None
         } else {
@@ -4227,9 +4285,47 @@ impl UnavailableSkipState {
         }
     }
 
+    /// Establishes the queue association for a failure recorded before queue
+    /// initialization, accepting only this load's own playlist response when the
+    /// load, failed entry and pre-response queue generation still match (#159).
+    /// Returns the bound continuation when playback intent already exists, or
+    /// leaves it pending for explicit Play; stale identities are invalidated.
+    #[allow(clippy::too_many_arguments)]
+    fn on_playlist_queue(
+        &mut self,
+        load_serial: u64,
+        queue_serial_before: u64,
+        queue_serial_after: u64,
+        entry: &str,
+        current_video: Option<&str>,
+        queue_entry: Option<&str>,
+        prepared_paused: bool,
+    ) -> Option<UnavailableSkip> {
+        let skip = self.pending.as_mut()?;
+        if !skip.awaiting_queue {
+            return None;
+        }
+        let bound = skip.serial == load_serial
+            && skip.queue_serial == queue_serial_before
+            && skip.entry == entry
+            && current_video == Some(entry)
+            && queue_entry == Some(entry);
+        if !bound {
+            self.pending = None;
+            return None;
+        }
+        skip.queue_serial = queue_serial_after;
+        skip.awaiting_queue = false;
+        if prepared_paused { None } else { self.pending.take() }
+    }
+
     /// Releases the retained continuation on explicit Play so the delayed timer
-    /// is scheduled exactly once.
+    /// is scheduled exactly once. An unbound failure stays retained until its
+    /// own playlist response can establish the queue association.
     fn on_explicit_play(&mut self) -> Option<UnavailableSkip> {
+        if self.pending.as_ref().is_some_and(|skip| skip.awaiting_queue) {
+            return None;
+        }
         self.pending.take()
     }
 
@@ -4280,6 +4376,7 @@ fn unavailable_skip_position(
     prepared_paused: bool,
 ) -> Option<usize> {
     if load_serial != skip.serial
+        || skip.awaiting_queue
         || queue_serial != skip.queue_serial
         || !has_error
         || prepared_paused
@@ -5363,7 +5460,7 @@ mod paused_page_restore_tests {
         let mut state = UnavailableSkipState::default();
         let mut prepared_paused = true;
         let mut scheduled: Vec<(std::time::Duration, UnavailableSkip)> = Vec::new();
-        let skip = UnavailableSkip { serial, queue_serial, entry: "unavailable".into() };
+        let skip = UnavailableSkip { serial, queue_serial, entry: "unavailable".into(), awaiting_queue: false };
 
         // The unavailable lookup completes on an unplayed prepared paused page:
         // the error stays visible and the continuation is retained even with no
@@ -5494,6 +5591,127 @@ mod paused_page_restore_tests {
         assert_eq!(state.on_unavailable(Some(skip), true), None);
         state.clear();
         assert_eq!(state.pending(), None);
+    }
+
+    #[test]
+    fn unavailable_entry_before_playlist_queue_binds_only_its_own_playlist_response() {
+        let serial = 9u64;
+        let queue_serial = 4u64;
+        let awaiting = UnavailableSkip {
+            serial,
+            queue_serial,
+            entry: "failed".into(),
+            awaiting_queue: true,
+        };
+        let mut state = UnavailableSkipState::default();
+        let mut prepared_paused = true;
+
+        // Failure before queue initialization is retained even with no queue entry.
+        assert_eq!(state.on_unavailable(Some(awaiting.clone()), prepared_paused), None);
+        assert_eq!(state.pending(), Some(&awaiting));
+        let queue = videos(&["failed", "next"]);
+        assert_eq!(unavailable_skip_position(
+            serial,
+            queue_serial,
+            Some("failed"),
+            &queue,
+            Some(0),
+            &awaiting,
+            true,
+            false,
+        ), None, "unbound failure has no queue association yet");
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial,
+            Some("failed"),
+            &queue,
+            Some(0),
+            &awaiting,
+            true,
+            false,
+        ), None, "unbound failure cannot resolve a successor yet");
+
+        // Explicit Play cannot release an unbound continuation before its own
+        // playlist response establishes the queue association.
+        let mut scheduled = Vec::new();
+        assert!(!release_unavailable_on_play(&mut state, &mut prepared_paused, |delay, skip| {
+            scheduled.push((delay, skip));
+        }));
+        assert!(scheduled.is_empty());
+        assert!(!prepared_paused);
+        assert_eq!(state.pending(), Some(&awaiting));
+
+        // An unrelated queue generation or load replacement cannot bind it.
+        let mut wrong_queue = state.clone();
+        assert_eq!(wrong_queue.on_playlist_queue(
+            serial,
+            queue_serial + 1,
+            queue_serial + 2,
+            "failed",
+            Some("failed"),
+            Some("failed"),
+            false,
+        ), None);
+        assert_eq!(wrong_queue.pending(), None);
+        let mut wrong_load = state.clone();
+        assert_eq!(wrong_load.on_playlist_queue(
+            serial + 1,
+            queue_serial,
+            queue_serial + 1,
+            "failed",
+            Some("failed"),
+            Some("failed"),
+            false,
+        ), None);
+        assert_eq!(wrong_load.pending(), None);
+
+        // The failed load's own playlist response establishes the association and,
+        // since Play already released the pause, returns the bound continuation.
+        let bound = state.on_playlist_queue(
+            serial,
+            queue_serial,
+            queue_serial + 1,
+            "failed",
+            Some("failed"),
+            Some("failed"),
+            false,
+        ).expect("own playlist response binds the continuation");
+        assert!(!bound.awaiting_queue);
+        assert_eq!(bound.queue_serial, queue_serial + 1);
+        assert_eq!(state.pending(), None);
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial + 1,
+            Some("failed"),
+            &queue,
+            Some(0),
+            &bound,
+            true,
+            false,
+        ), Some(1));
+
+        // While still paused, the same response keeps the bound continuation
+        // pending for explicit Play instead of scheduling early.
+        let mut paused_state = UnavailableSkipState::default();
+        let mut still_paused = true;
+        assert_eq!(paused_state.on_unavailable(Some(awaiting), still_paused), None);
+        assert_eq!(paused_state.on_playlist_queue(
+            serial,
+            queue_serial,
+            queue_serial + 1,
+            "failed",
+            Some("failed"),
+            Some("failed"),
+            still_paused,
+        ), None);
+        let pending = paused_state.pending().expect("bound continuation stays pending").clone();
+        assert!(!pending.awaiting_queue);
+        assert_eq!(pending.queue_serial, queue_serial + 1);
+        let mut scheduled = Vec::new();
+        assert!(release_unavailable_on_play(&mut paused_state, &mut still_paused, |delay, skip| {
+            scheduled.push((delay, skip));
+        }));
+        assert_eq!(scheduled, vec![(UNAVAILABLE_SKIP_DELAY, pending)]);
     }
 
     #[test]
@@ -5674,6 +5892,18 @@ mod paused_page_transport_tests {
         })
     }
 
+    fn simulated_playlist_queue_merge(player: &Entity<Player>, current: &str, window: &[VideoItem], cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            player.update(cx, |p, cx| {
+                let queue_serial_before = p.queue_serial;
+                if crate::ui::pages::watch::merge_playlist_window(&mut p.queue, &mut p.queue_pos, window, current) {
+                    p.on_queue_replaced();
+                }
+                p.on_playlist_queue_merged(current, queue_serial_before, cx);
+            });
+        });
+    }
+
     #[gpui_kit::test]
     fn explicit_play_advances_real_queue_to_late_appended_successor(cx: &mut TestAppContext) {
         let player = prepared_unavailable(cx, &["failed-late"], 0);
@@ -5682,7 +5912,13 @@ mod paused_page_transport_tests {
         cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
         assert_eq!(state(&player, cx), (Some(0), Some("failed-late".into()), true, true));
 
-        // Playlist pagination appends the successor after the lookup failed.
+        // Production transport Play releases the prepared pause while the queue
+        // still has no successor, so Play cannot capture one ahead of time.
+        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
+        assert!(!state(&player, cx).3, "Play released the prepared pause");
+
+        // Playlist pagination appends the successor after scheduling, before the
+        // delayed timer deadline.
         cx.update(|cx| {
             player.update(cx, |p, cx| {
                 let added = extend_queue(&mut p.queue, p.queue_pos, vec![video("late-next")], false, &mut rand::rng());
@@ -5691,9 +5927,6 @@ mod paused_page_transport_tests {
             });
         });
 
-        // Production transport Play releases the prepared pause.
-        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
-        assert!(!state(&player, cx).3, "Play released the prepared pause");
         // The timer is delayed: one second later the queue has not advanced.
         cx.background_executor.advance_clock(Duration::from_secs(1));
         assert_eq!(state(&player, cx), (Some(0), Some("failed-late".into()), true, false));
@@ -5716,15 +5949,113 @@ mod paused_page_transport_tests {
     fn delayed_advance_resolves_live_successor_after_queue_move(cx: &mut TestAppContext) {
         let player = prepared_unavailable(cx, &["failed-move", "first", "second"], 0);
 
-        // Queue edit moves the failed entry before explicit Play.
+        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
+        // Queue edit moves the failed entry after Play scheduled the timer but
+        // before the deadline, so the timer resolves the moved entry's successor.
         cx.update(|cx| player.update(cx, |p, cx| p.move_queue_item(0, 1, cx)));
         assert_eq!(state(&player, cx).0, Some(1));
 
-        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
         cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
         let (pos, current, _, _) = state(&player, cx);
         assert_eq!(pos, Some(2), "timer follows the moved entry's live successor");
         assert_eq!(current.as_deref(), Some("second"));
+    }
+
+    #[gpui_kit::test]
+    fn stream_failure_before_playlist_queue_advances_after_play(cx: &mut TestAppContext) {
+        // Direct watch?v=...&list=... open in paused-page mode: the stream lookup
+        // fails before watch details has initialized the playlist queue.
+        let player = cx.update(|cx| {
+            let player = cx.new(Player::new);
+            player.update(cx, |p, cx| {
+                p.foreground = false;
+                p.test_disable_engine = true;
+                p.queue_serial = 3;
+                p.load_serial = 5;
+                p.queue = Vec::new();
+                p.queue_pos = None;
+                p.video = Some(video("failed-before-queue"));
+                p.paused = true;
+                p.prepared_load = true;
+                p.prepared_paused = true;
+                p.error = None;
+                p.skip_unavailable(cx);
+                p.error = Some("Video unavailable".to_string());
+            });
+            player
+        });
+        cx.update(|cx| assert!(player.read(cx).unavailable_skip.pending().is_some()));
+        // Nothing can schedule or advance while the queue does not exist.
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(state(&player, cx), (None, Some("failed-before-queue".into()), true, true));
+
+        // Watch details then returns the playlist window containing the failed
+        // video and its successor, establishing the queue association.
+        simulated_playlist_queue_merge(
+            &player,
+            "failed-before-queue",
+            &[video("failed-before-queue"), video("after-playlist-init")],
+            cx,
+        );
+        assert_eq!(state(&player, cx), (Some(0), Some("failed-before-queue".into()), true, true));
+        cx.update(|cx| {
+            let p = player.read(cx);
+            let pending = p.unavailable_skip.pending().expect("retained until explicit Play");
+            assert!(!pending.awaiting_queue);
+            assert_eq!(pending.queue_serial, p.queue_serial);
+        });
+        // Still withheld before explicit Play.
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(state(&player, cx), (Some(0), Some("failed-before-queue".into()), true, true));
+
+        // Explicit Play releases the continuation and schedules the delayed skip.
+        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
+        assert!(!state(&player, cx).3, "Play released the prepared pause");
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        assert_eq!(state(&player, cx), (Some(0), Some("failed-before-queue".into()), true, false));
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY - Duration::from_secs(1));
+        let (pos, current, _, _) = state(&player, cx);
+        assert_eq!(pos, Some(1));
+        assert_eq!(current.as_deref(), Some("after-playlist-init"));
+    }
+
+    #[gpui_kit::test]
+    fn unrelated_queue_replacement_invalidates_pre_queue_continuation(cx: &mut TestAppContext) {
+        let player = cx.update(|cx| {
+            let player = cx.new(Player::new);
+            player.update(cx, |p, cx| {
+                p.foreground = false;
+                p.test_disable_engine = true;
+                p.queue_serial = 3;
+                p.load_serial = 5;
+                p.queue = Vec::new();
+                p.queue_pos = None;
+                p.video = Some(video("failed-before-replace"));
+                p.paused = true;
+                p.prepared_load = true;
+                p.prepared_paused = true;
+                p.error = None;
+                p.skip_unavailable(cx);
+                p.error = Some("Video unavailable".to_string());
+            });
+            player
+        });
+        // An unrelated replacement happens before the failed load's playlist
+        // response; its later merge must not bind to the replacement queue.
+        cx.update(|cx| player.update(cx, |p, _| {
+            p.replace_queue(vec![video("unrelated"), video("other")], Some(0));
+        }));
+        simulated_playlist_queue_merge(
+            &player,
+            "failed-before-replace",
+            &[video("failed-before-replace"), video("must-not-advance")],
+            cx,
+        );
+        cx.update(|cx| assert!(player.read(cx).unavailable_skip.pending().is_none()));
+        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        let (_, current, _, _) = state(&player, cx);
+        assert_eq!(current.as_deref(), Some("failed-before-replace"));
     }
 
     #[gpui_kit::test]

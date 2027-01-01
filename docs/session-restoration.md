@@ -125,11 +125,15 @@ remain separately bounded.
   queue continuation even when no successor exists yet, and does not schedule or
   run the delayed next-entry timer while the prepared pause remains unreleased;
   explicit Play consumes that retained state and schedules the usual delayed
-  continuation. The continuation identifies the failed load and queue entry
-  instead of storing a numeric queue index: when it fires it resolves the
-  current entry position and successor from the live queue, so a playlist page
-  appended after the failure or a queue move before Play is honored, while
-  replacing the load, queue generation or entry invalidates it. History side effects are deliberate: preparing a paused page
+  continuation. A lookup that fails before a playlist watch link has initialized
+  its queue still retains the failed load and entry identity; that load's own
+  playlist response can establish the queue association once, while unrelated
+  queue or load replacement invalidates it. The continuation identifies the
+  failed load and queue entry instead of storing a numeric queue index: when it
+  fires it resolves the current entry position and successor from the live
+  queue, so a playlist page appended after the failure or a queue move after
+  Play but before the timer deadline is honored, while replacing the load,
+  queue generation or entry invalidates it. History side effects are deliberate: preparing a paused page
   records/refreshes the watch-history metadata entry, but progress/ledger writes,
   remote playback reports and SponsorBlock actions stay dormant until explicit
   Play, so an existing resume position cannot be overwritten during preparation.

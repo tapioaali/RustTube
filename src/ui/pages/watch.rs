@@ -914,9 +914,15 @@ impl WatchPage {
                                 // playlist queue
                                 if let Some(wp) = &w.playlist
                                     && !wp.items.is_empty()
-                                    && merge_playlist_window(&mut p.queue, &mut p.queue_pos, &wp.items, &full.id)
                                 {
-                                    p.on_queue_replaced();
+                                    let queue_serial_before = p.queue_serial();
+                                    if merge_playlist_window(&mut p.queue, &mut p.queue_pos, &wp.items, &full.id) {
+                                        p.on_queue_replaced();
+                                    }
+                                    // This load's own playlist response may establish the
+                                    // queue association for an unavailable lookup that finished
+                                    // before the queue existed (#159).
+                                    p.on_playlist_queue_merged(&full.id, queue_serial_before, cx);
                                 }
                                 cx.notify();
                             }
@@ -3235,7 +3241,7 @@ fn queue_scroll_action(pos: Option<usize>, scrolled_to: Option<usize>, laid_out:
 /// that already has this video keeps its order and gains the window's later
 /// videos it lacks, at its end; otherwise the window becomes the queue.
 /// Returns `true` when the window replaced the queue.
-fn merge_playlist_window(queue: &mut Vec<VideoItem>, pos: &mut Option<usize>, window: &[VideoItem], current: &str) -> bool {
+pub(crate) fn merge_playlist_window(queue: &mut Vec<VideoItem>, pos: &mut Option<usize>, window: &[VideoItem], current: &str) -> bool {
     let Some(at) = queue.iter().position(|v| v.id == current) else {
         *queue = window.to_vec();
         *pos = queue.iter().position(|v| v.id == current);
