@@ -4284,9 +4284,14 @@ fn resolve_metadata_resume(
         *restored_launch = false;
         return None;
     }
-    if let Some(raw_start) = restored_start.take() {
+    if let Some(raw_start) = *restored_start {
         let (clamped, replay) = resolve_restored_start(Some(raw_start), resolved_duration, *restored_replay_at_end);
-        *restored_replay_at_end = replay;
+        // Keep the raw offset pending while the resolved duration is unusable so
+        // displacement/eviction before metadata resolves can still clamp it later.
+        if resolved_duration.is_finite() && resolved_duration > 0.0 {
+            *restored_start = None;
+            *restored_replay_at_end = replay;
+        }
         return clamped;
     }
     initial_resume
@@ -4671,6 +4676,67 @@ mod paused_page_restore_tests {
         returned.restored_replay_at_end = replay_at_end;
         returned.restored_launch = restored_launch;
         assert_eq!(returned.prepared_position, Some(30.0));
+        assert_eq!(
+            returned.restored_policy(),
+            Some(RestoredLaunchPolicy { restored_start: None, replay_at_end: true })
+        );
+    }
+
+    #[test]
+    fn unknown_duration_keeps_restored_offset_pending_across_displacement_until_known_duration_clamps() {
+        // The ledger row has no duration yet, so the first metadata pass leaves
+        // the raw restored offset pending instead of consuming it unchanged.
+        let initial = LaunchState::for_load(
+            Some(123.0),
+            true,
+            true,
+            Some(RestoredLaunchPolicy { restored_start: Some(123.0), replay_at_end: false }),
+        );
+        let mut first = initial.clone();
+        let mut restored_start = first.restored_start;
+        let mut replay_at_end = first.restored_replay_at_end;
+        let mut restored_launch = first.restored_launch;
+        let resume = resolve_metadata_resume(
+            false,
+            Some(123.0),
+            0.0,
+            &mut restored_start,
+            &mut replay_at_end,
+            &mut restored_launch,
+        );
+        assert_eq!(resume, Some(123.0), "unknown duration returns the raw offset");
+        assert_eq!(restored_start, Some(123.0), "unknown duration must not consume the pending offset");
+        assert!(!replay_at_end, "unknown duration preserves the existing Replay flag");
+        first.prepared_position = Some(resume.unwrap().max(0.0));
+        first.restored_start = restored_start;
+        first.restored_replay_at_end = replay_at_end;
+        first.restored_launch = restored_launch;
+
+        // Displaced/evicted after that first load, the carried policy still holds
+        // the raw offset awaiting a real duration.
+        let carried = first.restored_policy().expect("raw restored offset stays pending");
+        assert_eq!(carried, RestoredLaunchPolicy { restored_start: Some(123.0), replay_at_end: false });
+
+        // Returning after metadata is available with a shorter duration clamps
+        // the stale offset and turns it into the held-Replay policy.
+        let mut returned = LaunchState::for_load(Some(123.0), true, true, Some(carried));
+        let mut restored_start = returned.restored_start;
+        let mut replay_at_end = returned.restored_replay_at_end;
+        let mut restored_launch = returned.restored_launch;
+        let resume = resolve_metadata_resume(
+            false,
+            Some(123.0),
+            30.0,
+            &mut restored_start,
+            &mut replay_at_end,
+            &mut restored_launch,
+        );
+        assert_eq!(resume, Some(30.0));
+        assert_eq!((restored_start, replay_at_end), (None, true));
+        returned.prepared_position = Some(resume.unwrap().max(0.0));
+        returned.restored_start = restored_start;
+        returned.restored_replay_at_end = replay_at_end;
+        returned.restored_launch = restored_launch;
         assert_eq!(
             returned.restored_policy(),
             Some(RestoredLaunchPolicy { restored_start: None, replay_at_end: true })

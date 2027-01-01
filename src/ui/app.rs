@@ -583,6 +583,83 @@ mod session_tab_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn shared_same_video_tabs_restore_conflicting_state_when_ownership_switches_back() {
+        use super::{
+            apply_displaced_start, displaced_tab_restore, shared_same_video_owner_changed,
+        };
+        use crate::ui::pages::watch::{WatchInitAction, watch_resume_init_action};
+        let route = watch("v1", None, Some(5.0));
+        let tab_a = 10u64;
+        let tab_b = 11u64;
+        // Tab A was playing mid-video with a restored Replay policy.
+        let state_a = TabPlayback {
+            id: "v1".into(),
+            queue: Vec::new(),
+            queue_pos: None,
+            time: Some(12.5),
+            paused: false,
+            prepared_paused: false,
+            restored: Some(RestoredLaunchPolicy { restored_start: None, replay_at_end: true }),
+        };
+        // Tab B is a fresh paused page at a different position with its own policy.
+        let state_b = TabPlayback {
+            id: "v1".into(),
+            queue: Vec::new(),
+            queue_pos: None,
+            time: Some(48.0),
+            paused: true,
+            prepared_paused: true,
+            restored: Some(RestoredLaunchPolicy { restored_start: Some(48.0), replay_at_end: false }),
+        };
+
+        // A -> B: same video ID, but B does not own the shared load, so it must
+        // restore B's paused state/position instead of reusing A's.
+        assert!(shared_same_video_owner_changed(false, true, Some(tab_a), tab_b));
+        let restore_b = displaced_tab_restore(&route, Some(&state_b)).unwrap();
+        assert_eq!(restore_b.start, Some(48.0));
+        assert!(restore_b.paused);
+        assert!(restore_b.prepared_paused);
+        assert_eq!(restore_b.restored, state_b.restored);
+        let mut route_b = route.clone();
+        apply_displaced_start(&mut route_b, &restore_b);
+        assert_eq!(route_b, watch("v1", None, Some(48.0)));
+        let resumed_b = restore_b.resume();
+        assert!(resumed_b.prepared_paused);
+        assert_eq!(resumed_b.restored, state_b.restored);
+        assert_eq!(
+            watch_resume_init_action(true, true, true, true),
+            WatchInitAction::Resume,
+            "same-video ownership transfer reloads saved state"
+        );
+
+        // B -> A: switching back must restore A's playing position and its own
+        // Replay policy rather than leaving B's paused state in the shared engine.
+        assert!(shared_same_video_owner_changed(false, true, Some(tab_b), tab_a));
+        let restore_a = displaced_tab_restore(&route, Some(&state_a)).unwrap();
+        assert_eq!(restore_a.start, Some(12.5));
+        assert!(!restore_a.paused);
+        assert!(!restore_a.prepared_paused);
+        assert_eq!(restore_a.restored, state_a.restored);
+        assert_ne!(restore_a.restored, restore_b.restored);
+        let mut route_a = route.clone();
+        apply_displaced_start(&mut route_a, &restore_a);
+        assert_eq!(route_a, watch("v1", None, Some(12.5)));
+        let resumed_a = restore_a.resume();
+        assert!(!resumed_a.prepared_paused);
+        assert_eq!(resumed_a.restored, state_a.restored);
+        assert_eq!(
+            watch_resume_init_action(true, false, true, true),
+            WatchInitAction::Resume
+        );
+
+        // Once the destination owns the shared load (or in independent mode), no
+        // ownership transfer restore is needed.
+        assert!(!shared_same_video_owner_changed(false, true, Some(tab_b), tab_b));
+        assert!(!shared_same_video_owner_changed(true, true, Some(tab_a), tab_b));
+        assert!(!shared_same_video_owner_changed(false, false, Some(tab_a), tab_b));
+    }
+
+    #[::core::prelude::v1::test]
     fn displaced_tab_restore_carries_restored_launch_policy_and_prepared_origin() {
         let policy = RestoredLaunchPolicy { restored_start: None, replay_at_end: true };
         let near_end = TabPlayback {
@@ -1924,6 +2001,17 @@ impl DisplacedRestore {
     }
 }
 
+/// Whether a shared-mode destination Watch tab matching the loaded video ID is
+/// still owned by a different tab and must restore its own saved state.
+fn shared_same_video_owner_changed(
+    independent_tab_playback: bool,
+    playing_matches: bool,
+    shared_load_owner: Option<u64>,
+    destination_tab_id: u64,
+) -> bool {
+    !independent_tab_playback && playing_matches && shared_load_owner != Some(destination_tab_id)
+}
+
 fn tab_playback_from_player(pl: &Player, video: &VideoItem) -> TabPlayback {
     TabPlayback {
         id: video.id.clone(),
@@ -2633,6 +2721,9 @@ pub struct AppView {
     /// after them, in the order they were opened, like a browser: (tab id, count)
     bg_opened: (u64, usize),
     independent_tab_playback: bool,
+    /// Tab whose page currently owns the shared player's load. Switching between
+    /// same-video tabs still restores the destination's saved playback state.
+    shared_load_owner: Option<u64>,
     pub route: Route,
     /// space is down: released quickly it toggles pause, held it plays at 2x
     space_down: bool,
@@ -2761,6 +2852,7 @@ impl AppView {
     /// Stops the shared player, closing its PiP window first.
     fn stop_shared_video(&mut self, cx: &mut Context<Self>) {
         let p = player(cx);
+        self.shared_load_owner = None;
         if p.read(cx).video.is_none() {
             return;
         }
@@ -3095,6 +3187,10 @@ impl AppView {
             crate::incognito::active(),
             settings.always_restore_previous_session,
         );
+        let shared_load_owner = (!independent_tab_playback
+            && start_inert.is_none()
+            && matches!(start, Route::Watch { .. } | Route::Shorts(_)))
+            .then(|| tabs[active_tab].id);
         let mut view = Self {
             tabs,
             active_tab,
@@ -3102,6 +3198,7 @@ impl AppView {
             next_inert_key: 1,
             bg_opened: (0, 0),
             independent_tab_playback,
+            shared_load_owner,
             had_mini_video: false,
             route: start,
             page,
@@ -3555,6 +3652,10 @@ impl AppView {
                 build_page(&self.route, window, cx)
             };
         }
+        self.shared_load_owner = (!self.independent_tab_playback
+            && self.inert.is_none()
+            && matches!(self.route, Route::Watch { .. } | Route::Shorts(_)))
+            .then(|| self.tabs[self.active_tab].id);
         window.set_window_title(&format!("{} - RustTube", self.route.title()));
         window.focus(&self.focus, cx);
         self.publish_pending_media(cx);
@@ -3603,6 +3704,9 @@ impl AppView {
             InertActivation::MaterializePaused => build_page_with_pause(&route, true, window, cx),
             InertActivation::KeepPlaceholder => unreachable!(),
         };
+        if !self.independent_tab_playback {
+            self.shared_load_owner = self.tabs.get(self.active_tab).map(|t| t.id);
+        }
         self.note_video_page();
     }
 
@@ -3646,6 +3750,9 @@ impl AppView {
         self.forward.clear();
         crate::ui::slot::clear_slot(cx);
         self.page = build_page(&route, window, cx);
+        if !self.independent_tab_playback {
+            self.shared_load_owner = self.tabs.get(self.active_tab).map(|t| t.id);
+        }
         self.note_video_page();
         window.set_window_title(&format!("{} - RustTube", self.route.title()));
         window.focus(&self.focus, cx);
@@ -3694,6 +3801,9 @@ impl AppView {
         self.route = route.clone();
         crate::ui::slot::clear_slot(cx);
         self.page = build_page(&route, window, cx);
+        if !self.independent_tab_playback {
+            self.shared_load_owner = self.tabs.get(self.active_tab).map(|t| t.id);
+        }
         self.note_video_page();
         window.set_window_title(&format!("{} - RustTube", self.route.title()));
         window.focus(&self.focus, cx);
@@ -4100,6 +4210,7 @@ impl AppView {
         for p in players {
             p.update(cx, |pl, cx| pl.stop(cx));
         }
+        self.shared_load_owner = None;
         crate::incognito::set(on);
         crate::ui::notifications::sync_badge(cx, false);
         self.history.clear();
@@ -4316,6 +4427,13 @@ impl AppView {
             self.history.remove(0);
         }
         self.forward.clear();
+        if !self.independent_tab_playback && self.inert.is_none() {
+            if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+                self.shared_load_owner = self.tabs.get(self.active_tab).map(|t| t.id);
+            } else if player(cx).read(cx).video.is_none() {
+                self.shared_load_owner = None;
+            }
+        }
         // a new page starts a new run of background tabs
         self.bg_opened = (0, 0);
         window.set_window_title(&format!("{} - RustTube", self.route.title()));
@@ -4401,6 +4519,7 @@ impl AppView {
         let old_was_inert = self.inert.is_some();
         let was_explicit_miniplayer = self.explicit_miniplayer;
         let next = self.tabs[index].clone();
+        let next_id = next.id;
         let activation = next
             .inert
             .as_ref()
@@ -4522,9 +4641,19 @@ impl AppView {
         self.history = next.history;
         self.forward = next.forward;
         // a watch page for another video than the one playing is built again,
-        // which starts its video (the same as going back to it)
+        // which starts its video (the same as going back to it); in shared mode
+        // the same video also reloads destination state when another tab owns it.
         let playing = player(cx).read(cx).video.as_ref().map(|v| v.id.clone());
-        let mut stale = matches!(&self.route, Route::Watch { id, .. } if playing.as_deref() != Some(id.as_str()));
+        let playing_matches = matches!(&self.route, Route::Watch { id, .. } if playing.as_deref() == Some(id.as_str()));
+        let mut stale = matches!(&self.route, Route::Watch { .. }) && !playing_matches;
+        if shared_same_video_owner_changed(
+            self.independent_tab_playback,
+            playing_matches,
+            self.shared_load_owner,
+            next_id,
+        ) {
+            stale = true;
+        }
         if self.independent_tab_playback {
             if stale {
                 if let Some(id) = playing.as_ref() {
@@ -4572,6 +4701,13 @@ impl AppView {
         if matches!(self.route, Route::Shorts(_)) {
             if let Ok(page) = self.page.clone().downcast::<shorts::ShortsPage>() {
                 page.update(cx, |page, cx| page.resume(cx));
+            }
+        }
+        if !self.independent_tab_playback && self.inert.is_none() {
+            if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+                self.shared_load_owner = Some(next_id);
+            } else if player(cx).read(cx).video.is_none() {
+                self.shared_load_owner = None;
             }
         }
         crate::ui::slot::clear_slot(cx);
@@ -4635,6 +4771,9 @@ impl AppView {
             self.switch_tab(to, window, cx);
         }
         let tab = self.tabs.remove(index);
+        if self.shared_load_owner == Some(tab.id) {
+            self.shared_load_owner = None;
+        }
         let closed_video = tab.playback.as_ref().map(|p| p.id.clone());
         let had_own_player = tab.player.is_some();
         if let Some(player) = tab.player {
@@ -5054,6 +5193,13 @@ impl AppView {
             };
         } else if let Ok(watch_page) = self.page.clone().downcast::<watch::WatchPage>() {
             watch_page.update(cx, |page, cx| page.ensure_loaded(cx));
+        }
+        if !self.independent_tab_playback && self.inert.is_none() {
+            if matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
+                self.shared_load_owner = self.tabs.get(self.active_tab).map(|t| t.id);
+            } else if player(cx).read(cx).video.is_none() {
+                self.shared_load_owner = None;
+            }
         }
         if cx.global::<UiState>().fullscreen && !matches!(self.route, Route::Watch { .. } | Route::Shorts(_)) {
             toggle_fullscreen(window, cx);

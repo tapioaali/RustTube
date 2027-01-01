@@ -154,8 +154,8 @@ pub(crate) enum WatchInitAction {
     Seek,
     /// Same video already loaded, preserve its current playing/paused state.
     Reuse,
-    /// Different video with saved tab/displacement state carried back into the
-    /// load (restored launch policy and/or ordinary paused vs prepared page).
+    /// Displaced/evicted tab (possibly the same shared video now owned by another
+    /// tab) with saved tab/displacement state carried back into the load.
     Resume,
 }
 
@@ -187,7 +187,9 @@ pub(crate) fn watch_resume_init_action(
     has_start: bool,
     has_resume: bool,
 ) -> WatchInitAction {
-    if has_resume && !same_video {
+    if has_resume {
+        // Shared-player ownership can move between tabs showing the same video,
+        // so saved state must reload even when the video ID already matches.
         WatchInitAction::Resume
     } else {
         watch_init_action(same_video, initially_paused, has_start)
@@ -238,11 +240,48 @@ pub(crate) fn autoplay_warmup_poll(
     }
 }
 
+/// Accumulates only intervals during which playback is actually running, so
+/// paused/buffering/loading gaps do not count toward the warmup delay.
+pub(crate) fn autoplay_warmup_tick(
+    accumulated: std::time::Duration,
+    elapsed: std::time::Duration,
+    state: AutoplayWarmupPoll,
+) -> std::time::Duration {
+    if state == AutoplayWarmupPoll::Start { accumulated + elapsed } else { accumulated }
+}
+
+/// Final warmup guard: the timer threshold is only enough if playback is still
+/// active at that moment (a pause after ready playback must not prefetch).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn autoplay_warmup_can_prefetch(
+    page_current: bool,
+    video_matches: bool,
+    error: bool,
+    eof: bool,
+    paused: bool,
+    buffering: bool,
+    loading: bool,
+    playback_ready: bool,
+) -> bool {
+    autoplay_warmup_poll(
+        page_current,
+        video_matches,
+        error,
+        eof,
+        paused,
+        buffering,
+        loading,
+        playback_ready,
+    ) == AutoplayWarmupPoll::Start
+}
+
 /// Warms the autoplay candidate after eight seconds of real playback. In
 /// paused-page mode the page may be prepared and paused for a long time, so the
-/// prefetch waits for explicit playback to actually start and stops when the
-/// page is no longer current/visible, the video changes/unloads, or the player
-/// errors or ends. The autoplay-next candidate is still set regardless.
+/// prefetch waits for explicit playback to actually start, counts only active
+/// playback time, and stops when the page is no longer current/visible, the
+/// video changes/unloads, or the player errors or ends. The final guard also
+/// rechecks active playback so a pause during the delay cannot prefetch. The
+/// autoplay-next candidate is still set regardless.
 fn schedule_autoplay_prefetch(
     video_id: String,
     candidate_id: String,
@@ -260,6 +299,8 @@ fn schedule_autoplay_prefetch(
     }
     let page_id = cx.entity_id();
     cx.spawn(async move |this, cx| {
+        let mut played = std::time::Duration::ZERO;
+        let mut last_tick = std::time::Instant::now();
         loop {
             let watch_id = video_id.clone();
             let player = pl.clone();
@@ -279,23 +320,34 @@ fn schedule_autoplay_prefetch(
                 )
             });
             match state {
-                Ok(AutoplayWarmupPoll::Start) => break,
                 Ok(AutoplayWarmupPoll::Stop) | Err(_) => return,
-                Ok(AutoplayWarmupPoll::Wait) => {}
+                Ok(state) => {
+                    let now = std::time::Instant::now();
+                    played = autoplay_warmup_tick(played, now.duration_since(last_tick), state);
+                    last_tick = now;
+                    if played >= std::time::Duration::from_secs(8) {
+                        break;
+                    }
+                }
             }
             cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
         }
-        cx.background_executor().timer(std::time::Duration::from_secs(8)).await;
         let watch_id = video_id.clone();
         let player = pl.clone();
         let still_here = this
             .update(cx, |_, cx| {
                 let p = player.read(cx);
-                crate::ui::app::is_current_page(page_id, cx)
-                    && crate::ui::app::showing_watch_page(&watch_id, cx)
-                    && p.video.as_ref().is_some_and(|v| v.id == watch_id)
-                    && p.error.is_none()
-                    && !p.eof
+                autoplay_warmup_can_prefetch(
+                    crate::ui::app::is_current_page(page_id, cx)
+                        && crate::ui::app::showing_watch_page(&watch_id, cx),
+                    p.video.as_ref().is_some_and(|v| v.id == watch_id),
+                    p.error.is_some(),
+                    p.eof,
+                    p.paused,
+                    p.buffering,
+                    p.loading,
+                    p.playback_ready,
+                )
             })
             .unwrap_or(false);
         if still_here {
@@ -2989,8 +3041,9 @@ mod tests {
 #[cfg(test)]
 mod paused_page_tests {
     use super::{
-        AutoplayWarmupPoll, WatchInitAction, autoplay_warmup_poll, autoplay_warmup_waits_for_play,
-        watch_info_needs_retry, watch_init_action, watch_resume_init_action,
+        AutoplayWarmupPoll, WatchInitAction, autoplay_warmup_can_prefetch, autoplay_warmup_poll,
+        autoplay_warmup_tick, autoplay_warmup_waits_for_play, watch_info_needs_retry,
+        watch_init_action, watch_resume_init_action,
     };
     use crate::store::VideoOpenMode;
 
@@ -3021,9 +3074,14 @@ mod paused_page_tests {
         // Fresh suspended opens keep their original actions.
         assert_eq!(watch_resume_init_action(false, true, false, false), WatchInitAction::PlayPaused);
         assert_eq!(watch_resume_init_action(false, false, false, false), WatchInitAction::Play);
-        // Same-ID reuse still pauses/seeks the loaded engine in place.
-        assert_eq!(watch_resume_init_action(true, true, false, true), WatchInitAction::EnsurePaused);
-        assert_eq!(watch_resume_init_action(true, true, true, true), WatchInitAction::EnsurePausedAndSeek);
+        // Same-ID shared-ownership transfer restores the destination's saved
+        // state instead of pausing/seeking the engine in place.
+        assert_eq!(watch_resume_init_action(true, true, false, true), WatchInitAction::Resume);
+        assert_eq!(watch_resume_init_action(true, true, true, true), WatchInitAction::Resume);
+        assert_eq!(watch_resume_init_action(true, false, true, true), WatchInitAction::Resume);
+        // Without saved state, same-ID reuse still pauses/seeks in place.
+        assert_eq!(watch_init_action(true, true, false), WatchInitAction::EnsurePaused);
+        assert_eq!(watch_init_action(true, true, true), WatchInitAction::EnsurePausedAndSeek);
     }
 
     #[::core::prelude::v1::test]
@@ -3075,6 +3133,33 @@ mod paused_page_tests {
         assert_eq!(poll(true, true, false, false, false, false, false, false), AutoplayWarmupPoll::Wait);
         // Ready, unpaused, buffered playback starts the 8-second warmup timer.
         assert_eq!(poll(true, true, false, false, false, false, false, true), AutoplayWarmupPoll::Start);
+    }
+
+    #[::core::prelude::v1::test]
+    fn autoplay_warmup_counts_only_active_playback_and_rechecks_pause_after_delay() {
+        use std::time::Duration;
+        let start = AutoplayWarmupPoll::Start;
+        let wait = AutoplayWarmupPoll::Wait;
+        // Only Start intervals accumulate; paused/buffering gaps are ignored.
+        assert_eq!(autoplay_warmup_tick(Duration::ZERO, Duration::from_secs(3), start), Duration::from_secs(3));
+        assert_eq!(autoplay_warmup_tick(Duration::from_secs(3), Duration::from_secs(5), wait), Duration::from_secs(3));
+        assert_eq!(autoplay_warmup_tick(Duration::from_secs(3), Duration::from_secs(5), start), Duration::from_secs(8));
+        // The post-delay guard rejects a page that paused/buffered/stopped being ready.
+        assert!(autoplay_warmup_can_prefetch(true, true, false, false, false, false, false, true));
+        for (paused, buffering, loading, ready) in [
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, true, true),
+            (false, false, false, false),
+        ] {
+            assert!(
+                !autoplay_warmup_can_prefetch(true, true, false, false, paused, buffering, loading, ready),
+                "paused={paused} buffering={buffering} loading={loading} ready={ready}"
+            );
+        }
+        assert!(!autoplay_warmup_can_prefetch(false, true, false, false, false, false, false, true));
+        assert!(!autoplay_warmup_can_prefetch(true, true, true, false, false, false, false, true));
+        assert!(!autoplay_warmup_can_prefetch(true, true, false, true, false, false, false, true));
     }
 }
 

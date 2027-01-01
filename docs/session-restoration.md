@@ -92,15 +92,22 @@ remain separately bounded.
   through the restored-paused path so stale-long offsets still clamp and held
   Replay survives return and Play; ordinary already-played paused tabs reload as
   ordinary paused playback so deliberate paused seeks persist on quit/close.
+  Shared-player ownership is tracked per tab, so switching between tabs that show
+  the same video ID restores the destination's own position, pause state,
+  prepared-origin state and restored Replay policy instead of reusing the
+  outgoing tab's engine state. Restored offsets whose first metadata lookup still
+  has an unusable duration remain pending across displacement/eviction so a later
+  known duration can still clamp them and hold Replay.
   Explicit Play, playlist Play All/Shuffle and ended/queue continuations still
   play normally. Prepared loads pass `pause=yes` into the first `loadfile`, keep
   the pause through retry/fallback/stale-stream/renderer recovery and ignore
   stale unpause events until explicit Play. Pending media-session metadata is
   cleared when a paused page takes over the selected tab. Hover stream prefetch
   remains automatic-only; autoplay-next prefetch warming waits for actual
-  ready, unpaused, non-buffering playback in paused-page mode, stops polling on
-  error/eof/unload or a cached/inactive page, and still computes and honors the
-  candidate at end. History side effects are deliberate: preparing a paused page
+  ready, unpaused, non-buffering playback in paused-page mode, counts only active
+  playback time toward the eight-second delay, stops polling on error/eof/unload
+  or a cached/inactive page, rechecks active playback after the delay, and still
+  computes and honors the candidate at end. History side effects are deliberate: preparing a paused page
   records/refreshes the watch-history metadata entry, but progress/ledger writes,
   remote playback reports and SponsorBlock actions stay dormant until explicit
   Play, so an existing resume position cannot be overwritten during preparation.
