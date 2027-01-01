@@ -1050,6 +1050,8 @@
   "Connect your browser sign-in to see YouTube notifications.": "YouTube の通知を表示するには、ブラウザログインを接続してください。",
   "Browser sign-in expired": "ブラウザログインの有効期限が切れました",
   "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube がこのブラウザセッションを受け付けなくなりました。通知を表示するには再度接続してください。",
+  "Couldn't load more notifications.": "これ以上通知を読み込めませんでした。",
+  "The inbox changed. Refresh to continue.": "受信トレイが変更されました。続行するには更新してください。",
   "No notifications": "通知はありません",
   "You're all caught up.": "すべて確認済みです。"
 }

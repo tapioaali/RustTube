@@ -744,6 +744,12 @@ pub fn open_in_new_tab(route: Route, switch: bool, window: &mut Window, cx: &mut
     }
 }
 
+pub(crate) fn open_notification_tab(route: Route, switch: bool, window: &mut Window, cx: &mut App) {
+    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+        app.update(cx, |a, cx| a.new_tab_inner(route, switch, true, window, cx));
+    }
+}
+
 pub fn play_restored_tab(key: String, window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| a.play_restored_tab(&key, window, cx));
@@ -1333,6 +1339,7 @@ pub(crate) struct InertTab {
     /// the ledger and intentionally carry no raw start).
     pub start: Option<f64>,
     pub kind: InertKind,
+    short: bool,
 }
 
 impl InertTab {
@@ -1351,24 +1358,33 @@ impl InertTab {
             replay: matches!(action, crate::session::RestoreAction::ReplayAtEnd(_)),
             start: None,
             kind: InertKind::Restored,
+            short: false,
         }
     }
 
     fn pending(route: &Route, key: String) -> Option<Self> {
-        let Route::Watch { id, playlist, start } = route else { return None };
+        let (id, playlist, start, short) = match route {
+            Route::Watch { id, playlist, start } => (id, playlist.clone(), *start, false),
+            Route::Shorts(Some(id)) => (id, None, None, true),
+            _ => return None,
+        };
         Some(Self {
             key,
             video_id: id.clone(),
-            playlist: playlist.clone(),
+            playlist,
             playlist_title: None,
             title: known_title(id),
             replay: false,
-            start: *start,
+            start,
             kind: InertKind::PendingOpen,
+            short,
         })
     }
 
     fn route(&self) -> Route {
+        if self.short {
+            return Route::Shorts(Some(self.video_id.clone()));
+        }
         Route::Watch {
             id: self.video_id.clone(),
             playlist: self.playlist.clone(),
@@ -3702,14 +3718,14 @@ impl AppView {
     // ───── tabs ─────
 
     pub fn new_tab(&mut self, route: Route, switch: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_tab_inner(route, switch, PlaybackIntent::Ordinary, window, cx);
+        self.new_tab_inner(route, switch, false, window, cx);
     }
 
     fn new_tab_inner(
         &mut self,
         route: Route,
         switch: bool,
-        intent: PlaybackIntent,
+        from_notification: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3730,7 +3746,11 @@ impl AppView {
         let play_automatic = store::settings_snapshot().play_videos_automatically_when_opened && self.session_pending.is_none();
         let pending_inert = {
             let next_key = &mut self.next_inert_key;
-            watch_open_inert(&route, play_automatic, intent, || next_pending_key(next_key))
+            if from_notification && !play_automatic && matches!(&route, Route::Shorts(Some(_))) {
+                InertTab::pending(&route, next_pending_key(next_key))
+            } else {
+                watch_open_inert(&route, play_automatic, PlaybackIntent::Ordinary, || next_pending_key(next_key))
+            }
         };
         let mut tab = Tab::new(id, route, false);
         tab.inert = pending_inert;
