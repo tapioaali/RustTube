@@ -1050,6 +1050,8 @@
   "Connect your browser sign-in to see YouTube notifications.": "اربط تسجيل الدخول عبر المتصفح لعرض إشعارات YouTube.",
   "Browser sign-in expired": "انتهت صلاحية تسجيل الدخول عبر المتصفح",
   "YouTube no longer accepts this browser session. Connect it again to see notifications.": "لم يعد YouTube يقبل جلسة المتصفح هذه. اربطها مرة أخرى لعرض الإشعارات.",
+  "Couldn't load more notifications.": "تعذّر تحميل المزيد من الإشعارات.",
+  "The inbox changed. Refresh to continue.": "تغيّر صندوق الوارد. حدّث الصفحة للمتابعة.",
   "No notifications": "لا توجد إشعارات",
   "You're all caught up.": "لقد اطّلعت على كل شيء."
 }

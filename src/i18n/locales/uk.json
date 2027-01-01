@@ -1050,6 +1050,8 @@
   "Connect your browser sign-in to see YouTube notifications.": "Підключіть вхід через браузер, щоб бачити сповіщення YouTube.",
   "Browser sign-in expired": "Термін входу через браузер минув",
   "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube більше не приймає цей сеанс браузера. Підключіть його знову, щоб бачити сповіщення.",
+  "Couldn't load more notifications.": "Не вдалося завантажити більше сповіщень.",
+  "The inbox changed. Refresh to continue.": "Вхідні змінилися. Оновіть сторінку, щоб продовжити.",
   "No notifications": "Немає сповіщень",
   "You're all caught up.": "Ви все переглянули."
 }

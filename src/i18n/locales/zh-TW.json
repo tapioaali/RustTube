@@ -1050,6 +1050,8 @@
   "Connect your browser sign-in to see YouTube notifications.": "連接瀏覽器登入以查看 YouTube 通知。",
   "Browser sign-in expired": "瀏覽器登入已過期",
   "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube 不再接受此瀏覽器工作階段。請重新連接以查看通知。",
+  "Couldn't load more notifications.": "無法載入更多通知。",
+  "The inbox changed. Refresh to continue.": "收件匣已變更。請重新整理後繼續。",
   "No notifications": "沒有通知",
   "You're all caught up.": "全部看完了。"
 }

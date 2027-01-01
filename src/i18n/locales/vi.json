@@ -1050,6 +1050,8 @@
   "Connect your browser sign-in to see YouTube notifications.": "Kết nối phiên đăng nhập trình duyệt để xem thông báo YouTube.",
   "Browser sign-in expired": "Phiên đăng nhập trình duyệt đã hết hạn",
   "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube không còn chấp nhận phiên trình duyệt này. Hãy kết nối lại để xem thông báo.",
+  "Couldn't load more notifications.": "Không thể tải thêm thông báo.",
+  "The inbox changed. Refresh to continue.": "Hộp thư đến đã thay đổi. Hãy làm mới trang để tiếp tục.",
   "No notifications": "Không có thông báo",
   "You're all caught up.": "Bạn đã xem hết."
 }

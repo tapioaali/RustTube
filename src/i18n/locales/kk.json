@@ -1050,6 +1050,8 @@
   "Connect your browser sign-in to see YouTube notifications.": "YouTube хабарламаларын көру үшін шолғыш арқылы кіріңіз.",
   "Browser sign-in expired": "Шолғыш арқылы кіру мерзімі өтті",
   "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube бұл шолғыш сеансын енді қабылдамайды. Хабарламаларды көру үшін қайта қосыңыз.",
+  "Couldn't load more notifications.": "Қосымша хабарламаларды жүктеу мүмкін болмады.",
+  "The inbox changed. Refresh to continue.": "Кіріс жәшігі өзгерді. Жалғастыру үшін бетті жаңартыңыз.",
   "No notifications": "Хабарламалар жоқ",
   "You're all caught up.": "Барлығын қарап шықтыңыз."
 }

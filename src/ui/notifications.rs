@@ -195,11 +195,14 @@ fn spawn_poll(cx: &mut App, session: Notifications, generation: u64) {
     .detach();
 }
 
+const MAX_CONSECUTIVE_EMPTY_PAGES: usize = 3;
+
 pub struct NotificationsPage {
     session: Option<Notifications>,
     items: Load<Arc<Vec<NotificationItem>>>,
     continuation: Option<String>,
     seen_continuations: HashSet<String>,
+    consecutive_empty_pages: usize,
     loading_more: bool,
     more_failure: Option<MoreFailure>,
     serial: u64,
@@ -227,6 +230,7 @@ impl NotificationsPage {
             items: Load::Loading,
             continuation: None,
             seen_continuations: HashSet::new(),
+            consecutive_empty_pages: 0,
             loading_more: false,
             more_failure: None,
             serial: 0,
@@ -268,6 +272,7 @@ impl NotificationsPage {
         self.items = Load::Loading;
         self.continuation = None;
         self.seen_continuations.clear();
+        self.consecutive_empty_pages = 0;
         self.loading_more = false;
         self.more_failure = None;
         self.scroll.reset(0);
@@ -294,6 +299,7 @@ impl NotificationsPage {
                 }
                 match result {
                     Ok(page) => {
+                        this.consecutive_empty_pages = usize::from(page.items.is_empty());
                         this.items = Load::Ready(Arc::new(page.items));
                         this.continuation = page.continuation;
                     }
@@ -364,11 +370,20 @@ impl NotificationsPage {
                 if let Load::Ready(items) = &mut self.items {
                     let items = Arc::make_mut(items);
                     let mut seen: HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
+                    let previous_len = items.len();
                     items.extend(page.items.into_iter().filter(|item| seen.insert(item.id.clone())));
+                    if items.len() == previous_len {
+                        self.consecutive_empty_pages += 1;
+                    } else {
+                        self.consecutive_empty_pages = 0;
+                    }
                 }
                 self.seen_continuations.insert(token);
                 self.continuation = page.continuation;
-                if self.continuation.as_ref().is_some_and(|next| self.seen_continuations.contains(next)) {
+                if self.continuation.as_ref().is_some_and(|next| {
+                    self.consecutive_empty_pages >= MAX_CONSECUTIVE_EMPTY_PAGES
+                        || self.seen_continuations.contains(next)
+                }) {
                     self.continuation = None;
                     self.more_failure = Some(MoreFailure::Refresh);
                 }
@@ -578,6 +593,50 @@ mod pagination_tests {
             assert!(!inbox.loading_more);
             assert!(inbox.begin_more().is_none());
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn empty_inbox_stops_auto_loading_even_with_fresh_cursors() {
+        let mut inbox = NotificationsPage::empty();
+        inbox.items = Load::Ready(Arc::new(Vec::new()));
+        inbox.continuation = Some("a".into());
+        let top = Viewport(0.);
+        for next in ["b", "c", "d"] {
+            assert!(inbox.should_load_more(true, &top));
+            let token = inbox.begin_more().unwrap();
+            inbox.finish_more(token, Ok(feed(&[], Some(next))));
+        }
+        assert!(inbox.more_failure == Some(MoreFailure::Refresh));
+        assert!(!inbox.should_load_more(true, &top));
+        assert!(inbox.begin_more().is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn fresh_cursors_stop_after_three_pages_without_new_rows() {
+        let mut inbox = NotificationsPage::empty();
+        inbox.items = Load::Ready(Arc::new(Vec::new()));
+        inbox.continuation = Some("a".into());
+        let top = Viewport(0.);
+        let bottom = Viewport(1800.);
+
+        assert!(inbox.should_load_more(true, &top));
+        let token = inbox.begin_more().unwrap();
+        inbox.finish_more(token, Ok(feed(&[], Some("b"))));
+        assert!(inbox.should_load_more(true, &top));
+        let token = inbox.begin_more().unwrap();
+        inbox.finish_more(token, Ok(feed(&["one"], Some("c"))));
+
+        for (next, ids) in [("d", &["one"][..]), ("e", &[][..]), ("f", &["one"][..])] {
+            assert!(inbox.should_load_more(false, &bottom));
+            let token = inbox.begin_more().unwrap();
+            inbox.finish_more(token, Ok(feed(ids, Some(next))));
+        }
+        assert!(inbox.more_failure == Some(MoreFailure::Refresh));
+        assert!(!inbox.should_load_more(false, &bottom));
+        assert!(inbox.begin_more().is_none());
+        inbox.clear_feed();
+        assert_eq!(inbox.consecutive_empty_pages, 0);
+        assert!(inbox.more_failure.is_none());
     }
 
     #[::core::prelude::v1::test]

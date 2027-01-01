@@ -1050,6 +1050,8 @@
   "Connect your browser sign-in to see YouTube notifications.": "Conecte seu login do navegador para ver as notificações do YouTube.",
   "Browser sign-in expired": "Login do navegador expirou",
   "YouTube no longer accepts this browser session. Connect it again to see notifications.": "O YouTube não aceita mais esta sessão do navegador. Conecte-a novamente para ver as notificações.",
+  "Couldn't load more notifications.": "Não foi possível carregar mais notificações.",
+  "The inbox changed. Refresh to continue.": "A caixa de entrada mudou. Atualize a página para continuar.",
   "No notifications": "Nenhuma notificação",
   "You're all caught up.": "Você está em dia."
 }

@@ -1050,6 +1050,8 @@
   "Connect your browser sign-in to see YouTube notifications.": "YouTube bildirimlerini görmek için tarayıcı oturumunuzu bağlayın.",
   "Browser sign-in expired": "Tarayıcı oturumunun süresi doldu",
   "YouTube no longer accepts this browser session. Connect it again to see notifications.": "YouTube artık bu tarayıcı oturumunu kabul etmiyor. Bildirimleri görmek için yeniden bağlayın.",
+  "Couldn't load more notifications.": "Daha fazla bildirim yüklenemedi.",
+  "The inbox changed. Refresh to continue.": "Gelen kutusu değişti. Devam etmek için sayfayı yenile.",
   "No notifications": "Bildirim yok",
   "You're all caught up.": "Her şeyi gördünüz."
 }
