@@ -4,7 +4,9 @@ use crate::i18n::{t, tf};
 use super::*;
 use crate::api::innertube;
 use crate::api::{auth, types::{PlaylistItem, VideoItem}};
-use crate::player::controller::{KeyboardFeedback, Player, new_tab_player, player, set_active_player, tab_players};
+use crate::player::controller::{
+    KeyboardFeedback, Player, RestoredLaunchPolicy, new_tab_player, player, set_active_player, tab_players,
+};
 use crate::player::view::PlayerView;
 use crate::store;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -535,12 +537,16 @@ mod session_tab_tests {
             queue_pos: Some(1),
             time: Some(0.0),
             paused: true,
+            prepared_paused: true,
+            restored: None,
         };
         let restore = displaced_tab_restore(&route, Some(&paused_at_zero)).expect("matching tab restores");
         assert_eq!(restore.queue, paused_at_zero.queue);
         assert_eq!(restore.queue_pos, Some(1));
         assert_eq!(restore.start, Some(0.0), "raw zero is preserved, not treated as missing");
         assert!(restore.paused);
+        assert!(restore.prepared_paused);
+        assert!(restore.restored.is_none());
 
         let playing_mid = TabPlayback {
             id: "v1".into(),
@@ -548,12 +554,15 @@ mod session_tab_tests {
             queue_pos: None,
             time: Some(12.5),
             paused: false,
+            prepared_paused: false,
+            restored: None,
         };
         let restore = displaced_tab_restore(&route, Some(&playing_mid)).unwrap();
         assert!(restore.queue.is_empty());
         assert_eq!(restore.queue_pos, None);
         assert_eq!(restore.start, Some(12.5));
         assert!(!restore.paused);
+        assert!(!restore.prepared_paused);
 
         // An unresolved prepared page omits the start so the route timestamp or
         // restored ledger policy is preserved instead of forcing zero.
@@ -571,6 +580,66 @@ mod session_tab_tests {
         assert!(displaced_tab_restore(&route, None).is_none());
         assert!(displaced_tab_restore(&route, Some(&TabPlayback { id: "other".into(), ..playing_mid })).is_none());
         assert!(displaced_tab_restore(&Route::Home, Some(&TabPlayback { id: "v1".into(), ..paused_at_zero })).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn displaced_tab_restore_carries_restored_launch_policy_and_prepared_origin() {
+        let policy = RestoredLaunchPolicy { restored_start: None, replay_at_end: true };
+        let near_end = TabPlayback {
+            id: "v1".into(),
+            queue: Vec::new(),
+            queue_pos: None,
+            time: Some(30.0),
+            paused: true,
+            prepared_paused: true,
+            restored: Some(policy.clone()),
+        };
+        let route = watch("v1", None, None);
+        let restore = displaced_tab_restore(&route, Some(&near_end)).unwrap();
+        assert_eq!(restore.start, Some(30.0));
+        assert_eq!(restore.restored, Some(policy));
+        let resumed = restore.resume();
+        assert!(resumed.prepared_paused);
+        assert_eq!(resumed.restored, restore.restored);
+
+        // A stale-long raw restored offset displaced before metadata resolution
+        // travels with its prepared position so the reload can re-clamp it.
+        let pending = TabPlayback {
+            id: "v1".into(),
+            queue: Vec::new(),
+            queue_pos: None,
+            time: Some(123.0),
+            paused: true,
+            prepared_paused: true,
+            restored: Some(RestoredLaunchPolicy { restored_start: Some(123.0), replay_at_end: false }),
+        };
+        let restore = displaced_tab_restore(&route, Some(&pending)).unwrap();
+        assert_eq!(restore.start, Some(123.0));
+        assert_eq!(restore.restored, pending.restored);
+        let resumed = restore.resume();
+        assert!(resumed.prepared_paused);
+        assert_eq!(resumed.restored, pending.restored);
+
+        // Ordinary already-played paused tabs carry prepared_paused=false so
+        // paused seeks persist after reactivation.
+        let ordinary_paused = TabPlayback {
+            id: "v1".into(),
+            queue: Vec::new(),
+            queue_pos: None,
+            time: Some(42.0),
+            paused: true,
+            prepared_paused: false,
+            restored: None,
+        };
+        let resumed = displaced_tab_restore(&route, Some(&ordinary_paused)).unwrap().resume();
+        assert!(!resumed.prepared_paused);
+        assert!(resumed.restored.is_none());
+
+        // Explicit zero survives the restored-policy round trip.
+        let zero = TabPlayback { time: Some(0.0), restored: near_end.restored.clone(), ..near_end };
+        let restore = displaced_tab_restore(&route, Some(&zero)).unwrap();
+        assert_eq!(restore.start, Some(0.0));
+        assert_eq!(restore.restored.as_ref().map(|p| p.replay_at_end), Some(true));
     }
 
     #[::core::prelude::v1::test]
@@ -1820,7 +1889,7 @@ fn startup_session_restore(has_pending: bool, incognito: bool, always_restore: b
     })
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 struct TabPlayback {
     id: String,
     queue: Vec<crate::api::types::VideoItem>,
@@ -1829,6 +1898,11 @@ struct TabPlayback {
     /// timestamp or restored ledger position policy on reactivation.
     time: Option<f64>,
     paused: bool,
+    /// Still an unplayed prepared paused page: side effects stay dormant until
+    /// explicit Play. False for an ordinary already-played paused tab.
+    prepared_paused: bool,
+    /// Restored descriptor launch policy (raw clamp offset and near-end Replay).
+    restored: Option<RestoredLaunchPolicy>,
 }
 
 /// What a displaced shared-engine tab must restore when it is shown again.
@@ -1840,6 +1914,26 @@ struct DisplacedRestore {
     /// filtering is not reapplied. `None` leaves the route timestamp/ledger alone.
     start: Option<f64>,
     paused: bool,
+    prepared_paused: bool,
+    restored: Option<RestoredLaunchPolicy>,
+}
+
+impl DisplacedRestore {
+    fn resume(&self) -> watch::WatchResume {
+        watch::WatchResume { prepared_paused: self.prepared_paused, restored: self.restored.clone() }
+    }
+}
+
+fn tab_playback_from_player(pl: &Player, video: &VideoItem) -> TabPlayback {
+    TabPlayback {
+        id: video.id.clone(),
+        queue: pl.queue.clone(),
+        queue_pos: pl.queue_pos,
+        time: pl.tab_playback_position(),
+        paused: pl.paused,
+        prepared_paused: pl.tab_prepared_paused(),
+        restored: pl.tab_restored_policy(),
+    }
 }
 
 fn displaced_tab_restore(route: &Route, playback: Option<&TabPlayback>) -> Option<DisplacedRestore> {
@@ -1852,6 +1946,8 @@ fn displaced_tab_restore(route: &Route, playback: Option<&TabPlayback>) -> Optio
         queue_pos: pb.queue_pos,
         start: pb.time.map(|time| time.max(0.0)),
         paused: pb.paused,
+        prepared_paused: pb.prepared_paused,
+        restored: pb.restored.clone(),
     })
 }
 
@@ -2634,13 +2730,11 @@ impl AppView {
     /// stop it when it is still playing in the mini player (#282).
     fn remember_tab_video(&mut self, video_id: &str, cx: &mut Context<Self>) {
         let pl = player(cx).read(cx);
-        let playback = pl.video.as_ref().filter(|v| v.id == video_id).map(|v| TabPlayback {
-            id: v.id.clone(),
-            queue: pl.queue.clone(),
-            queue_pos: pl.queue_pos,
-            time: pl.tab_playback_position(),
-            paused: pl.paused,
-        });
+        let playback = pl
+            .video
+            .as_ref()
+            .filter(|v| v.id == video_id)
+            .map(|v| tab_playback_from_player(&pl, v));
         self.tabs[self.active_tab].playback = playback;
     }
 
@@ -4339,13 +4433,11 @@ impl AppView {
             if let Route::Watch { id, .. } = &cur.route {
                 let id = id.clone();
                 let pl = player(cx).read(cx);
-                cur.playback = pl.video.as_ref().filter(|v| v.id == id).map(|v| TabPlayback {
-                    id: v.id.clone(),
-                    queue: pl.queue.clone(),
-                    queue_pos: pl.queue_pos,
-                    time: pl.tab_playback_position(),
-                    paused: pl.paused,
-                });
+                cur.playback = pl
+                    .video
+                    .as_ref()
+                    .filter(|v| v.id == id)
+                    .map(|v| tab_playback_from_player(&pl, v));
             }
         }
         // Switching to an inert pending destination in shared mode stops an
@@ -4442,13 +4534,15 @@ impl AppView {
             stale |= matches!(&self.route, Route::Shorts(_)) && playing.is_none();
         }
         let mut saved_paused = None;
+        let mut resumed = None;
         if stale {
-            // put back this displaced tab's queue and raw saved position
-            // (including zero), carrying its intended pause state into the first load
+            // put back this displaced tab's queue, raw saved position (including
+            // zero), pause intent and restored launch policy into the first load
             if let Some(restore) = displaced_tab_restore(&self.route, next.playback.as_ref()) {
                 player(cx).update(cx, |p, _| p.replace_queue(restore.queue.clone(), restore.queue_pos));
                 apply_displaced_start(&mut self.route, &restore);
                 saved_paused = Some(restore.paused);
+                resumed = Some(restore.resume());
             }
         }
         let prepare_paused = activation_prepares_paused(
@@ -4466,7 +4560,9 @@ impl AppView {
                 p
             }
             _ => {
-                if prepare_paused {
+                if stale && resumed.is_some() {
+                    build_page_resumed(&self.route.clone(), prepare_paused, resumed, window, cx)
+                } else if prepare_paused {
                     build_page_with_pause(&self.route.clone(), true, window, cx)
                 } else {
                     build_page(&self.route.clone(), window, cx)
@@ -4522,13 +4618,7 @@ impl AppView {
                 if matches!(&tab.route, Route::Watch { id, .. } if id != &video.id) {
                     tab.route = Route::Watch { id: video.id.clone(), playlist: None, start: None };
                 }
-                tab.playback = Some(TabPlayback {
-                    id: video.id.clone(),
-                    queue: playback.queue.clone(),
-                    queue_pos: playback.queue_pos,
-                    time: playback.tab_playback_position(),
-                    paused: playback.paused,
-                });
+                tab.playback = Some(tab_playback_from_player(&playback, video));
             }
             player.update(cx, |p, cx| p.release_tab_engine(cx));
         }
@@ -7564,9 +7654,21 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
 }
 
 fn build_page_with_pause(route: &Route, initially_paused: bool, window: &mut Window, cx: &mut App) -> AnyView {
+    build_page_resumed(route, initially_paused, None, window, cx)
+}
+
+fn build_page_resumed(
+    route: &Route,
+    initially_paused: bool,
+    resume: Option<watch::WatchResume>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
     match route {
         Route::Watch { id, playlist, start } => cx
-            .new(|cx| watch::WatchPage::new_with_pause(id.clone(), playlist.clone(), *start, initially_paused, window, cx))
+            .new(|cx| {
+                watch::WatchPage::new_with_resume(id.clone(), playlist.clone(), *start, initially_paused, resume, window, cx)
+            })
             .into(),
         _ => build_page(route, window, cx),
     }

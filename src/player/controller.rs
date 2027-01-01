@@ -36,6 +36,16 @@ pub enum PlayerEvent {
     Feedback,
 }
 
+/// Restored-descriptor launch policy carried across shared displacement and
+/// independent-engine eviction (#159).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RestoredLaunchPolicy {
+    /// Raw restored offset still awaiting duration resolution/clamping, if any.
+    pub(crate) restored_start: Option<f64>,
+    /// Near-end playback must hold at Replay instead of auto-advancing.
+    pub(crate) replay_at_end: bool,
+}
+
 /// What a key (or a click on the video) just did, shown over the video the way
 /// youtube.com does (see `view::feedback_layers`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -347,6 +357,9 @@ pub struct Player {
     restored_replay_at_end: bool,
     /// Raw restored launch offset awaiting duration resolution/clamping.
     restored_start: Option<f64>,
+    /// This load originated from a restored descriptor and carries its launch
+    /// policy across shared displacement / independent-engine eviction (#159).
+    restored_launch: bool,
     /// This load started paused for a prepared page or restored/evicted tab (#159);
     /// its authoritative position stays in `prepared_position` until playback runs.
     prepared_load: bool,
@@ -620,6 +633,7 @@ impl Player {
             show_stats: false,
             restored_replay_at_end: false,
             restored_start: None,
+            restored_launch: false,
             prepared_load: false,
             prepared_position: None,
             prepared_paused: false,
@@ -1077,6 +1091,7 @@ impl Player {
                     && self.error.is_none()
                     && self.streams.is_some()
                     && !self.prepared_paused
+                    && !(self.prepared_load && self.paused)
                 {
                     if let Some((action, started)) = self.playback_timing.take() {
                         eprintln!("[player] {action} to playback restart: {} ms", started.elapsed().as_millis());
@@ -1664,13 +1679,20 @@ impl Player {
         if self.prepared_paused {
             return;
         }
-        if let Some(v) = &self.video {
-            if self.time > 0.0 || (force && (self.playback_ready || self.last_progress_save > 0.0 || self.eof)) {
-                // the periodic save goes to a background thread; a forced one (switching
-                // videos, the end, quitting) is written before going on
-                store::history_progress_queued(&v.id, self.time, self.duration, force);
-                self.last_progress_save = self.time;
-            }
+        let write = progress_write_allowed(
+            self.prepared_paused,
+            self.time,
+            force,
+            self.playback_ready,
+            self.last_progress_save,
+            self.eof,
+            self.prepared_load,
+        );
+        if write && let Some(v) = &self.video {
+            // the periodic save goes to a background thread; a forced one (switching
+            // videos, the end, quitting) is written before going on
+            store::history_progress_queued(&v.id, self.time, self.duration, force);
+            self.last_progress_save = self.time;
         }
         self.checkpoint_session_position(force);
     }
@@ -1706,7 +1728,11 @@ impl Player {
         if video_id.is_empty() || !self.time.is_finite() || self.time < 0.0 {
             return;
         }
-        let trusted = self.playback_ready || self.eof || (force && self.time > 0.0 && self.error.is_none());
+        let trusted = self.playback_ready
+            || self.eof
+            || (force
+                && (self.time > 0.0 || (self.prepared_load && !self.prepared_paused))
+                && self.error.is_none());
         if !trusted || (self.loading && !self.eof) {
             return;
         }
@@ -1757,14 +1783,23 @@ impl Player {
         tab_position_for(self.video.is_some(), self.prepared_load, self.prepared_position, self.time)
     }
 
+    /// Whether a displaced/evicted tab is still an unplayed prepared paused page.
+    pub(crate) fn tab_prepared_paused(&self) -> bool {
+        self.prepared_paused
+    }
+
+    /// Restored launch policy a displaced/evicted restored tab must carry back.
+    pub(crate) fn tab_restored_policy(&self) -> Option<RestoredLaunchPolicy> {
+        restored_policy_for(self.restored_launch, self.restored_start, self.restored_replay_at_end)
+    }
+
     /// Explicit Play from a restored/playlist descriptor. `start` is always passed
     /// through so the legacy near-start/end resume filter and history fallback are
     /// never consulted for restored playback. `replay_at_end` holds near-end playback
     /// for Replay rather than auto-advancing.
     pub fn play_restored(&mut self, video: VideoItem, start: Option<f64>, replay_at_end: bool, cx: &mut Context<Self>) {
-        self.play(video, start, cx);
-        self.restored_start = start;
-        self.restored_replay_at_end = replay_at_end;
+        let policy = RestoredLaunchPolicy { restored_start: start, replay_at_end };
+        self.play_with_options(video, start, false, false, Some(policy), cx);
     }
 
     /// Restored-tab launch into the prepared paused state (#159): keeps ledger
@@ -1777,9 +1812,8 @@ impl Player {
         replay_at_end: bool,
         cx: &mut Context<Self>,
     ) {
-        self.play_with_pause(video, start, true, cx);
-        self.restored_start = start;
-        self.restored_replay_at_end = replay_at_end;
+        let policy = RestoredLaunchPolicy { restored_start: start, replay_at_end };
+        self.play_with_options(video, start, true, true, Some(policy), cx);
     }
 
     /// Ordinary resume of a displaced tab that was paused when it was left, or a
@@ -1787,16 +1821,43 @@ impl Player {
     /// so the outgoing file is never unpaused and the returned video never starts
     /// and then pauses.
     pub(crate) fn play_paused(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
-        self.play_with_pause(video, start, true, cx);
+        self.play_with_options(video, start, true, true, None, cx);
+    }
+
+    /// Reload a displaced/evicted tab with its carried launch state. An ordinary
+    /// already-played paused tab reloads paused without the dormant prepared-page
+    /// suppression; a restored tab keeps its raw clamp/Replay policy while the
+    /// preserved route position (including explicit zero) stays authoritative.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn play_resumed(
+        &mut self,
+        video: VideoItem,
+        start: Option<f64>,
+        initial_pause: bool,
+        prepared_paused: bool,
+        restored: Option<RestoredLaunchPolicy>,
+        cx: &mut Context<Self>,
+    ) {
+        self.play_with_options(video, start, initial_pause, prepared_paused, restored, cx);
     }
 
     pub fn play(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
-        self.play_with_pause(video, start, false, cx);
+        self.play_with_options(video, start, false, false, None, cx);
     }
 
-    fn play_with_pause(&mut self, video: VideoItem, start: Option<f64>, initial_pause: bool, cx: &mut Context<Self>) {
-        self.restored_replay_at_end = false;
-        self.restored_start = None;
+    fn play_with_options(
+        &mut self,
+        video: VideoItem,
+        start: Option<f64>,
+        initial_pause: bool,
+        prepared_paused: bool,
+        restored: Option<RestoredLaunchPolicy>,
+        cx: &mut Context<Self>,
+    ) {
+        let launch = LaunchState::for_load(start, initial_pause, prepared_paused, restored);
+        self.restored_replay_at_end = launch.restored_replay_at_end;
+        self.restored_start = launch.restored_start;
+        self.restored_launch = launch.restored_launch;
         self.rotation = rotation_for_video(self.video.as_ref().map(|current| current.id.as_str()), &video.id, self.rotation);
         self.remember_played(&video);
         self.autoplay_next = None;
@@ -1808,9 +1869,9 @@ impl Player {
         self.finish_playback_history();
         self.release_checkpoint_owner();
         let pause_plan = PausePlan::for_load(initial_pause);
-        self.prepared_load = initial_pause;
-        self.prepared_paused = initial_pause;
-        self.prepared_position = if initial_pause { start } else { None };
+        self.prepared_load = launch.prepared_load;
+        self.prepared_paused = launch.prepared_paused;
+        self.prepared_position = launch.prepared_position;
         let Some(mpv) = self.ensure_mpv(cx) else {
             self.video = Some(video);
             self.claim_checkpoint_owner(self.foreground);
@@ -1959,31 +2020,31 @@ impl Player {
                         // a live stream starts at the live edge, like youtube.com: never
                         // where an earlier visit left it, which is minutes or hours behind
                         let live = p.streams.as_ref().is_some_and(|i| i.is_live);
-                        let mut resume = if live {
+                        let initial_resume = if live {
                             None
                         } else {
                             start.or_else(|| s.resume_playback.then(|| store::resume_position(&id)).flatten())
                         };
-                        if live {
-                            p.restored_start = None;
-                            p.restored_replay_at_end = false;
-                        } else if let Some(raw_start) = p.restored_start.take() {
-                            // The real stream duration has now resolved: clamp restored
-                            // offsets (including stale-long rows without a stored duration)
-                            // and turn near-end results into held Replay.
-                            let resolved_duration = p
-                                .streams
-                                .as_ref()
-                                .map(|i| i.length_secs as f64)
-                                .filter(|d| d.is_finite() && *d > 0.0)
-                                .unwrap_or(p.duration);
-                            if resolved_duration.is_finite() && resolved_duration > 0.0 {
-                                p.duration = resolved_duration;
-                            }
-                            let (clamped, replay) = resolve_restored_start(Some(raw_start), resolved_duration, p.restored_replay_at_end);
-                            resume = clamped;
-                            p.restored_replay_at_end = replay;
+                        // The real stream duration has now resolved: clamp restored
+                        // offsets (including stale-long rows without a stored duration)
+                        // and turn near-end results into held Replay.
+                        let resolved_duration = p
+                            .streams
+                            .as_ref()
+                            .map(|i| i.length_secs as f64)
+                            .filter(|d| d.is_finite() && *d > 0.0)
+                            .unwrap_or(p.duration);
+                        if !live && p.restored_start.is_some() && resolved_duration.is_finite() && resolved_duration > 0.0 {
+                            p.duration = resolved_duration;
                         }
+                        let resume = resolve_metadata_resume(
+                            live,
+                            initial_resume,
+                            resolved_duration,
+                            &mut p.restored_start,
+                            &mut p.restored_replay_at_end,
+                            &mut p.restored_launch,
+                        );
                         if p.prepared_load {
                             p.prepared_position = if live {
                                 None
@@ -3146,6 +3207,7 @@ impl Player {
         self.set_playback_ready(false, cx);
         self.restored_replay_at_end = false;
         self.restored_start = None;
+        self.restored_launch = false;
         self.finish_playback_history();
         self.prepared_load = false;
         self.prepared_position = None;
@@ -3832,6 +3894,67 @@ fn tab_position_for(has_video: bool, prepared_load: bool, prepared_position: Opt
     }
 }
 
+/// Launch/prepared state derived for a new load (#159). Kept pure so displacement,
+/// eviction, metadata-resolution and progress-dormancy policy are regression-testable.
+#[derive(Clone, Debug, PartialEq)]
+struct LaunchState {
+    prepared_load: bool,
+    prepared_position: Option<f64>,
+    prepared_paused: bool,
+    restored_start: Option<f64>,
+    restored_replay_at_end: bool,
+    restored_launch: bool,
+}
+
+impl LaunchState {
+    fn for_load(
+        start: Option<f64>,
+        initial_pause: bool,
+        prepared_paused: bool,
+        restored: Option<RestoredLaunchPolicy>,
+    ) -> Self {
+        Self {
+            prepared_load: initial_pause,
+            prepared_position: if initial_pause { start } else { None },
+            prepared_paused: initial_pause && prepared_paused,
+            restored_launch: restored.is_some(),
+            restored_start: restored.as_ref().and_then(|p| p.restored_start),
+            restored_replay_at_end: restored.as_ref().is_some_and(|p| p.replay_at_end),
+        }
+    }
+
+    #[cfg(test)]
+    fn restored_policy(&self) -> Option<RestoredLaunchPolicy> {
+        restored_policy_for(self.restored_launch, self.restored_start, self.restored_replay_at_end)
+    }
+}
+
+fn restored_policy_for(
+    restored_launch: bool,
+    restored_start: Option<f64>,
+    replay_at_end: bool,
+) -> Option<RestoredLaunchPolicy> {
+    restored_launch.then_some(RestoredLaunchPolicy { restored_start, replay_at_end })
+}
+
+/// Whether a progress save may write history/ledger data. Unplayed prepared pages
+/// stay dormant until explicit Play, while an ordinary already-played paused tab
+/// reloaded after displacement/eviction must persist paused seeks (including zero).
+fn progress_write_allowed(
+    prepared_paused: bool,
+    time: f64,
+    force: bool,
+    playback_ready: bool,
+    last_progress_save: f64,
+    eof: bool,
+    prepared_load: bool,
+) -> bool {
+    if prepared_paused {
+        return false;
+    }
+    time > 0.0 || (force && (playback_ready || last_progress_save > 0.0 || eof || prepared_load))
+}
+
 /// Options passed to mpv's `loadfile`. `paused` is the initial pause state of
 /// this load, including paused tab returns, so a paused load never starts playing.
 fn loadfile_options(
@@ -4143,6 +4266,32 @@ fn clamp_seek(t: f64, duration: f64) -> f64 {
     }
 }
 
+/// Applies resolved stream metadata to a load's restored/prepared launch state.
+/// A live stream discards restored policy; a pending raw restored offset is
+/// clamped against the real duration (possibly becoming held Replay); otherwise
+/// the ordinary resume computed from the route/history stays in effect.
+fn resolve_metadata_resume(
+    live: bool,
+    initial_resume: Option<f64>,
+    resolved_duration: f64,
+    restored_start: &mut Option<f64>,
+    restored_replay_at_end: &mut bool,
+    restored_launch: &mut bool,
+) -> Option<f64> {
+    if live {
+        *restored_start = None;
+        *restored_replay_at_end = false;
+        *restored_launch = false;
+        return None;
+    }
+    if let Some(raw_start) = restored_start.take() {
+        let (clamped, replay) = resolve_restored_start(Some(raw_start), resolved_duration, *restored_replay_at_end);
+        *restored_replay_at_end = replay;
+        return clamped;
+    }
+    initial_resume
+}
+
 /// Re-evaluates a restored launch offset against the real resolved duration.
 /// Missing/zero duration preserves the originally requested offset/replay flag;
 /// a known short duration clamps stale-long offsets to the end and reports Replay.
@@ -4450,6 +4599,138 @@ mod queue_and_caption_tests {
         assert_eq!(caption_pref("en-orig"), "en");
         assert_eq!(caption_pref("en-nP7-2PuUl7o"), "en");
         assert_eq!(caption_pref("pt-BR"), "pt");
+    }
+}
+
+#[cfg(test)]
+mod paused_page_restore_tests {
+    use super::{
+        LaunchState, RestoredLaunchPolicy, progress_write_allowed, resolve_metadata_resume,
+    };
+
+    #[test]
+    fn near_end_restored_paused_policy_survives_reactivation_and_blocks_autoplay_advance() {
+        // Restored near-end paused page prepared its Replay hold and raw policy.
+        let initial = LaunchState::for_load(
+            Some(30.0),
+            true,
+            true,
+            Some(RestoredLaunchPolicy { restored_start: Some(30.0), replay_at_end: true }),
+        );
+        assert!(initial.prepared_paused);
+        assert!(initial.restored_replay_at_end);
+        let carried = initial.restored_policy().expect("restored launch policy is captured");
+        assert_eq!(carried, RestoredLaunchPolicy { restored_start: Some(30.0), replay_at_end: true });
+
+        // Switching away/eviction and returning restores through the saved policy,
+        // preserving the prepared position and held-Replay flag instead of play_paused.
+        let returned = LaunchState::for_load(Some(30.0), true, true, Some(carried));
+        assert_eq!(returned.prepared_position, Some(30.0));
+        assert!(returned.restored_replay_at_end);
+        assert!(returned.prepared_paused);
+
+        // Explicit Play releases the prepared-pause dormancy but the restored
+        // near-end Replay policy must still hold instead of auto-advancing to Up next.
+        let mut after_play = returned.clone();
+        after_play.prepared_paused = false;
+        assert!(
+            after_play.restored_replay_at_end,
+            "autoplay-next must not advance a restored near-end page held for Replay"
+        );
+    }
+
+    #[test]
+    fn stale_long_restored_offset_is_reclamped_after_displacement_and_metadata_resolution() {
+        // Ledger row has no duration, so the restored paused page launches at raw 123s.
+        let initial = LaunchState::for_load(
+            Some(123.0),
+            true,
+            true,
+            Some(RestoredLaunchPolicy { restored_start: Some(123.0), replay_at_end: false }),
+        );
+        assert_eq!(initial.prepared_position, Some(123.0));
+        let carried = initial.restored_policy().unwrap();
+
+        // Displaced before metadata resolves, then returned with the carried policy.
+        let mut returned = LaunchState::for_load(Some(123.0), true, true, Some(carried));
+        let mut restored_start = returned.restored_start;
+        let mut replay_at_end = returned.restored_replay_at_end;
+        let mut restored_launch = returned.restored_launch;
+        let resume = resolve_metadata_resume(
+            false,
+            Some(123.0),
+            30.0,
+            &mut restored_start,
+            &mut replay_at_end,
+            &mut restored_launch,
+        );
+        assert_eq!(resume, Some(30.0), "stale-long offset clamps to the real duration");
+        assert_eq!((restored_start, replay_at_end), (None, true), "clamped end becomes held Replay");
+        returned.prepared_position = Some(resume.unwrap().max(0.0));
+        returned.restored_start = restored_start;
+        returned.restored_replay_at_end = replay_at_end;
+        returned.restored_launch = restored_launch;
+        assert_eq!(returned.prepared_position, Some(30.0));
+        assert_eq!(
+            returned.restored_policy(),
+            Some(RestoredLaunchPolicy { restored_start: None, replay_at_end: true })
+        );
+    }
+
+    #[test]
+    fn ordinary_paused_reload_persists_seeks_while_fresh_prepared_page_stays_dormant() {
+        // A fresh unplayed paused page suppresses progress/ledger writes even after seek.
+        let fresh = LaunchState::for_load(Some(42.0), true, true, None);
+        assert!(fresh.prepared_paused);
+        assert!(!progress_write_allowed(
+            fresh.prepared_paused,
+            42.0,
+            true,
+            false,
+            0.0,
+            false,
+            fresh.prepared_load,
+        ));
+
+        // An ordinary already-played paused tab reloaded after displacement/eviction
+        // is no longer a dormant prepared page; a paused seek persists on quit/close.
+        let resumed = LaunchState::for_load(Some(42.0), true, false, None);
+        assert!(!resumed.prepared_paused);
+        assert!(resumed.prepared_load);
+        assert!(progress_write_allowed(
+            resumed.prepared_paused,
+            42.0,
+            true,
+            false,
+            0.0,
+            false,
+            resumed.prepared_load,
+        ));
+        // Explicit-zero paused seek on that ordinary tab is also persisted.
+        assert!(progress_write_allowed(
+            resumed.prepared_paused,
+            0.0,
+            true,
+            false,
+            0.0,
+            false,
+            resumed.prepared_load,
+        ));
+    }
+
+    #[test]
+    fn restored_policy_preserves_explicit_zero_prepared_position() {
+        let zero = LaunchState::for_load(
+            Some(0.0),
+            true,
+            true,
+            Some(RestoredLaunchPolicy { restored_start: Some(0.0), replay_at_end: false }),
+        );
+        assert_eq!(zero.prepared_position, Some(0.0));
+        assert_eq!(
+            zero.restored_policy(),
+            Some(RestoredLaunchPolicy { restored_start: Some(0.0), replay_at_end: false })
+        );
     }
 }
 

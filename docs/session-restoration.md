@@ -84,17 +84,23 @@ remain separately bounded.
   restore prompt is resolved materializes only that tab paused, preserving
   playlist context, deep-link timestamps, restored ledger position/clamp and
   near-end Replay semantics; inactive placeholders remain inert. Shared
-  displacement and independent engine eviction/restore carry pause intent and
-  the explicit prepared position (including raw zero; unresolved positions keep
-  the route timestamp/ledger policy) without double preparation. Explicit Play,
-  playlist Play All/Shuffle and ended/queue continuations still play normally.
-  Prepared loads pass `pause=yes` into the first `loadfile`, keep the pause
-  through retry/fallback/stale-stream/renderer recovery and ignore stale unpause
-  events until explicit Play. Pending media-session metadata is cleared when a
-  paused page takes over the selected tab. Hover stream prefetch remains
-  automatic-only; autoplay-next prefetch warming waits for actual playback in
-  paused-page mode while the candidate is still computed and honored at end.
-  History side effects are deliberate: preparing a paused page records/refreshes
-  the watch-history metadata entry, but progress/ledger writes, remote playback
-  reports and SponsorBlock actions stay dormant until explicit Play, so an
-  existing resume position cannot be overwritten during preparation.
+  displacement and independent engine eviction/restore carry pause intent, the
+  restored launch policy (raw offset awaiting metadata clamp and near-end Replay
+  hold), whether the tab is still an unplayed prepared page, and the explicit
+  prepared position (including raw zero; unresolved positions keep the route
+  timestamp/ledger policy) without double preparation. Restored tabs reload
+  through the restored-paused path so stale-long offsets still clamp and held
+  Replay survives return and Play; ordinary already-played paused tabs reload as
+  ordinary paused playback so deliberate paused seeks persist on quit/close.
+  Explicit Play, playlist Play All/Shuffle and ended/queue continuations still
+  play normally. Prepared loads pass `pause=yes` into the first `loadfile`, keep
+  the pause through retry/fallback/stale-stream/renderer recovery and ignore
+  stale unpause events until explicit Play. Pending media-session metadata is
+  cleared when a paused page takes over the selected tab. Hover stream prefetch
+  remains automatic-only; autoplay-next prefetch warming waits for actual
+  ready, unpaused, non-buffering playback in paused-page mode, stops polling on
+  error/eof/unload or a cached/inactive page, and still computes and honors the
+  candidate at end. History side effects are deliberate: preparing a paused page
+  records/refreshes the watch-history metadata entry, but progress/ledger writes,
+  remote playback reports and SponsorBlock actions stay dormant until explicit
+  Play, so an existing resume position cannot be overwritten during preparation.
