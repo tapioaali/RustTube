@@ -504,6 +504,9 @@ impl Renderer {
             &crate::perf::GPU_GL_FINISH_US,
             t0.elapsed().as_micros() as u64,
         );
+        if gpui::rt162::enabled() {
+            gpui::rt162::record("gl_finish", t0.elapsed().as_micros() as u64, 0, 0);
+        }
 
         let (data, sample_size) = if analysis_ms == 0 {
             self.sample = None;
@@ -708,6 +711,7 @@ pub(super) fn render_loop<F: Fn(MpvEvent) + Send + Sync + 'static>(
         } else {
             flags & RENDER_UPDATE_FRAME != 0
         };
+        let started = gpui::rt162::enabled().then(Instant::now);
         match renderer.render(f, rctx, w, h, r.analysis_interval_ms.load(Ordering::Relaxed)) {
             Ok(Some(mut frame)) => {
                 crate::perf::add(&crate::perf::MPV_FRAMES, 1);
@@ -720,12 +724,20 @@ pub(super) fn render_loop<F: Fn(MpvEvent) + Send + Sync + 'static>(
                     let mut slot = r.frame.lock();
                     if slot.is_some() {
                         r.mailbox_drops.fetch_add(1, Ordering::Relaxed);
+                        gpui::rt162::record("overwrite", slot.as_ref().unwrap().picture_serial, frame.picture_serial, 0);
+                    }
+                    if let Some(started) = started {
+                        let image = frame.image.as_ref().and_then(|image| image.macos_image());
+                        gpui::rt162::record("publish", frame.picture_serial,
+                            image.map_or(0, |image| Arc::as_ptr(image) as u64),
+                            started.elapsed().as_micros() as u64);
                     }
                     *slot = Some(frame);
                 }
                 frame_cb(MpvEvent::Frame);
             }
             Ok(None) => {
+                gpui::rt162::record("pool_skip", 0, 0, 0);
                 r.pool_skips.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => {

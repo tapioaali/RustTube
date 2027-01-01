@@ -761,6 +761,7 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        let trace_start = gpui::rt162::enabled().then(std::time::Instant::now);
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -807,9 +808,20 @@ impl MetalRenderer {
             }
         };
 
+        static SUBMISSION: AtomicU64 = AtomicU64::new(1);
+        let submission = trace_start.map_or(0, |start| {
+            let id = SUBMISSION.fetch_add(1, Ordering::Relaxed);
+            let image = scene.surfaces.iter().find_map(|surface| surface.image_surface.as_ref());
+            gpui::rt162::record("submit", id, image.map_or(0, |image| Arc::as_ptr(image) as u64),
+                start.elapsed().as_micros() as u64);
+            id
+        });
         let presented = RcBlock::new(
             move |drawable: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
                 let time = unsafe { drawable.as_ref().presentedTime() };
+                if submission != 0 {
+                    gpui::rt162::record("presented", submission, (time * 1_000_000_000.0) as u64, 0);
+                }
                 PRESENTED.fetch_add(1, Ordering::Relaxed);
                 if time > 0.0 {
                     PRESENTED_TIME_NS.store((time * 1_000_000_000.0) as u64, Ordering::Relaxed);

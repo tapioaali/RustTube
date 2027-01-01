@@ -23,6 +23,8 @@ extern crate self as gpui;
 pub mod colors;
 pub mod prelude;
 pub mod profiler;
+#[doc(hidden)]
+pub mod rt162;
 
 #[macro_use]
 mod action;

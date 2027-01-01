@@ -366,6 +366,7 @@ pub struct PlayerView {
     /// shown in the picture-in-picture window
     pub pip: bool,
     show_until: Instant,
+    controls_hide_task: Option<Task<()>>,
     hovering: bool,
     menu: Option<Menu>,
     /// the whole player, measured each frame (captions sit above the controls)
@@ -416,6 +417,7 @@ impl PlayerView {
             mini,
             pip: false,
             show_until: Instant::now() + Duration::from_secs(3),
+            controls_hide_task: None,
             hovering: false,
             menu: None,
             root_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -447,25 +449,67 @@ impl PlayerView {
     }
 
     fn poke(&mut self, cx: &mut Context<Self>) {
+        self.poke_controls(true, cx);
+    }
+
+    fn poke_controls(&mut self, redraw: bool, cx: &mut Context<Self>) {
         let hide = Duration::from_millis(store::settings_snapshot().controls_hide_ms.max(800));
         self.show_until = Instant::now() + hide;
-        cx.notify();
+        static CANDIDATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let candidate = *CANDIDATE.get_or_init(|| std::env::var_os("RT162_CANDIDATE").is_some());
+        gpui::rt162::record("poke", 0, 0, 0);
+        if !candidate || redraw || !self.controls_shown {
+            gpui::rt162::record("poke_notify", 0, 0, 0);
+            cx.notify();
+        }
+        if candidate {
+            if self.controls_hide_task.is_none() {
+                gpui::rt162::record("timer_create", 0, 0, 0);
+                self.controls_hide_task = Some(cx.spawn(async move |this, cx| {
+                    let mut wait = hide + Duration::from_millis(100);
+                    loop {
+                        cx.background_executor().timer(wait).await;
+                        let Ok(Some(remaining)) = this.update(cx, |v, cx| {
+                            gpui::rt162::record("timer_fire", 0, 0, 0);
+                            let remaining = (v.show_until + Duration::from_millis(100))
+                                .saturating_duration_since(Instant::now());
+                            if !remaining.is_zero() {
+                                return Some(remaining);
+                            }
+                            v.hide_controls(cx);
+                            v.controls_hide_task.take();
+                            None
+                        }) else {
+                            break;
+                        };
+                        wait = remaining;
+                    }
+                }));
+            }
+            return;
+        }
         let until = self.show_until;
+        gpui::rt162::record("timer_create", 0, 0, 0);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(hide + Duration::from_millis(100)).await;
             let _ = this.update(cx, |v, cx| {
+                gpui::rt162::record("timer_fire", 0, 0, 0);
                 if v.show_until == until {
-                    // the pointer goes with the controls while it's over the video,
-                    // and comes back with them when the mouse moves
-                    let paused = v.player.read(cx).paused;
-                    if v.hovering && !v.mini && !v.controls_visible(paused) {
-                        cx.hide_cursor_until_mouse_moves();
-                    }
-                    cx.notify();
+                    v.hide_controls(cx);
+                } else {
+                    gpui::rt162::record("timer_stale", 0, 0, 0);
                 }
             });
         })
         .detach();
+    }
+
+    fn hide_controls(&self, cx: &mut Context<Self>) {
+        let paused = self.player.read(cx).paused;
+        if self.hovering && !self.mini && !self.controls_visible(paused) {
+            cx.hide_cursor_until_mouse_moves();
+        }
+        cx.notify();
     }
 
     fn frac_in(b: Bounds<Pixels>, x: Pixels) -> f32 {
@@ -598,6 +642,10 @@ impl Render for PlayerView {
         // when poke's timer fires: unpausing or closing the menu with the keyboard
         // hides the controls too, without a mouse move to start a timer (#381).
         let shown = self.controls_visible(paused);
+        gpui::rt162::record("player_draw", shown as u64, 0, 0);
+        if shown != self.controls_shown {
+            gpui::rt162::record("visibility", shown as u64, 0, 0);
+        }
         if self.controls_shown && !shown && !mini && (self.hovering || window.is_fullscreen()) {
             cx.hide_cursor_until_mouse_moves();
         }
@@ -839,6 +887,10 @@ impl Render for PlayerView {
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                gpui::rt162::record("player_move", 0, 0, 0);
+                let old_hover = this.hover_frac;
+                let was_dragging = this.drag_seek.is_some() || this.drag_vol || this.drag_speed
+                    || this.drag_cap.is_some() || this.drag_align.is_some();
                 // the button was let go somewhere we didn't see
                 if ev.pressed_button != Some(MouseButton::Left) {
                     this.finish_pointer_press(cx);
@@ -891,7 +943,7 @@ impl Render for PlayerView {
                 } else {
                     this.hover_frac = Self::over_seek_bar(this.seek_bounds.get(), ev.position).then(|| Self::frac_in(this.seek_bounds.get(), ev.position.x));
                 }
-                this.poke(cx);
+                this.poke_controls(was_dragging || this.hover_frac != old_hover, cx);
             }))
             // a press anywhere the seek preview shows (just above/below the
             // thin bar) seeks there, the same as pressing the bar itself. The

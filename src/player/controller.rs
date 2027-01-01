@@ -994,6 +994,7 @@ impl Player {
                 let _g = scopeguard(move || crate::perf::add(&crate::perf::UI_HANDLE_US, t0.elapsed().as_micros() as u64));
                 if let Some(m) = &self.mpv {
                     if let Some(f) = m.take_frame() {
+                        gpui::rt162::record("take", f.picture_serial, 0, 0);
                         // A seek or reload can redraw an empty surface before
                         // the first decoded picture at the new position arrives.
                         if self.hold_picture == Some(f.picture_serial) {
