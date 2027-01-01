@@ -82,6 +82,7 @@ pub struct Settings {
     /// ordinary video opens start playback immediately; when off they wait on a
     /// thumbnail/Play placeholder until explicit Play (#148)
     pub play_videos_automatically_when_opened: bool,
+    pub always_restore_previous_session: bool,
     pub resume_playback: bool,
     pub volume: f64,
     /// libmpv `hwdec`: "auto" (direct where supported), "auto-copy" or "no"
@@ -311,6 +312,7 @@ impl Default for Settings {
             last_speed: None,
             autoplay_next: true,
             play_videos_automatically_when_opened: true,
+            always_restore_previous_session: false,
             resume_playback: true,
             volume: 80.0,
             hwdec: default_hwdec(),
@@ -2055,6 +2057,26 @@ mod settings_tests {
         }).unwrap());
         assert!(!stored_round_trip.play_videos_automatically_when_opened);
         assert!(!stored_round_trip.autoplay_next);
+    }
+
+    #[test]
+    fn always_restore_setting_defaults_off_and_round_trips() {
+        let old = settings_from_value(serde_json::json!({}));
+        assert!(!old.always_restore_previous_session);
+
+        let malformed = settings_from_value(serde_json::json!({
+            "always_restore_previous_session": "true",
+            "play_videos_automatically_when_opened": false,
+        }));
+        assert!(!malformed.always_restore_previous_session);
+        assert!(!malformed.play_videos_automatically_when_opened);
+
+        for enabled in [false, true] {
+            let settings = Settings { always_restore_previous_session: enabled, ..Settings::default() };
+            let stored = serde_json::to_value(settings).unwrap();
+            assert_eq!(stored["always_restore_previous_session"], enabled);
+            assert_eq!(settings_from_value(stored).always_restore_previous_session, enabled);
+        }
     }
 
     #[test]

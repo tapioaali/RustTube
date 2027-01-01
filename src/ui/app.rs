@@ -297,11 +297,38 @@ mod session_tab_tests {
     }
 
     #[::core::prelude::v1::test]
-    fn restore_dialog_is_suppressed_in_incognito() {
-        assert!(restore_dialog_visible(true, false));
-        assert!(!restore_dialog_visible(true, true));
-        assert!(!restore_dialog_visible(false, false));
-        assert!(!restore_dialog_visible(false, true));
+    fn startup_session_restoration_respects_availability_incognito_and_preference() {
+        use StartupSessionRestore::{Automatic, Prompt};
+        use crate::session::{LoadedSnapshot, SessionTab, empty_snapshot};
+
+        let mut snapshot = empty_snapshot(1);
+        for unavailable in [
+            LoadedSnapshot::Missing,
+            LoadedSnapshot::Valid(snapshot.clone()),
+            LoadedSnapshot::Corrupt("invalid JSON".into()),
+            LoadedSnapshot::Unsupported(snapshot.version + 1),
+        ] {
+            for always_restore in [false, true] {
+                assert_eq!(
+                    startup_session_restore(unavailable.offerable().is_some(), false, always_restore),
+                    None,
+                );
+            }
+        }
+        snapshot.tabs.push(SessionTab {
+            key: "tab-1".into(),
+            video_id: "abcdefghijk".into(),
+            playlist: None,
+            playlist_title: None,
+            title: None,
+            pinned: false,
+        });
+        let available = LoadedSnapshot::Valid(snapshot).offerable().is_some();
+        assert_eq!(startup_session_restore(available, false, false), Some(Prompt));
+        assert_eq!(startup_session_restore(available, false, true), Some(Automatic));
+        for always_restore in [false, true] {
+            assert_eq!(startup_session_restore(available, true, always_restore), None);
+        }
     }
 
     fn watch(id: &str, playlist: Option<&str>, start: Option<f64>) -> Route {
@@ -1224,6 +1251,9 @@ mod favorite_playlist_tests {
 pub fn open_dialog(d: Dialog, window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| {
+            if defer_dialog_for_restore(a.dialog.as_ref(), &d, &mut a.deferred_update_dialog) {
+                return;
+            }
             a.dialog_input.update(cx, |i, cx| i.set_value("", window, cx));
             if let Dialog::TextPrompt { placeholder, .. } = &d {
                 a.dialog_input.update(cx, |input, cx| input.set_placeholder(t(placeholder).to_string(), window, cx));
@@ -1233,6 +1263,31 @@ pub fn open_dialog(d: Dialog, window: &mut Window, cx: &mut App) {
             a.dialog = Some(d);
             cx.notify();
         });
+    }
+}
+
+fn defer_dialog_for_restore(active: Option<&Dialog>, requested: &Dialog, deferred_update: &mut bool) -> bool {
+    if !matches!(active, Some(Dialog::RestoreSession)) {
+        return false;
+    }
+    // Keep the startup decision visible and show any update once it is answered.
+    *deferred_update |= matches!(requested, Dialog::Update);
+    true
+}
+
+#[cfg(test)]
+mod restore_dialog_tests {
+    use super::{Dialog, defer_dialog_for_restore};
+
+    #[test]
+    fn restore_dialog_takes_precedence_over_update_dialog() {
+        let mut deferred_update = false;
+        assert!(!defer_dialog_for_restore(None, &Dialog::Update, &mut deferred_update));
+        assert!(!deferred_update);
+        assert!(defer_dialog_for_restore(Some(&Dialog::RestoreSession), &Dialog::Update, &mut deferred_update));
+        assert!(deferred_update);
+        assert!(defer_dialog_for_restore(Some(&Dialog::RestoreSession), &Dialog::SignIn, &mut deferred_update));
+        assert!(deferred_update);
     }
 }
 
@@ -1427,8 +1482,18 @@ fn restored_playback_player(independent_tab_playback: bool) -> RestoredPlaybackP
     if independent_tab_playback { RestoredPlaybackPlayer::ActiveTab } else { RestoredPlaybackPlayer::Shared }
 }
 
-fn restore_dialog_visible(has_pending: bool, incognito: bool) -> bool {
-    has_pending && !incognito
+#[derive(Debug, PartialEq, Eq)]
+enum StartupSessionRestore {
+    Prompt,
+    Automatic,
+}
+
+fn startup_session_restore(has_pending: bool, incognito: bool, always_restore: bool) -> Option<StartupSessionRestore> {
+    (has_pending && !incognito).then_some(if always_restore {
+        StartupSessionRestore::Automatic
+    } else {
+        StartupSessionRestore::Prompt
+    })
 }
 
 #[derive(Clone)]
@@ -2172,6 +2237,7 @@ pub struct AppView {
     sidebar_cache: Option<SidebarData>,
     last_bounds_save: std::time::Instant,
     dialog: Option<Dialog>,
+    deferred_update_dialog: bool,
     /// the signed-in account's playlists for the Save dialog (None while loading)
     yt_playlists: Option<Vec<PlaylistItem>>,
     yt_playlist_session: Option<std::sync::Arc<()>>,
@@ -2183,6 +2249,7 @@ pub struct AppView {
     yt_saved: std::collections::HashMap<(String, String), (bool, bool)>,
     dialog_input: Entity<InputState>,
     focus: FocusHandle,
+    restore_yes_focus: FocusHandle,
     pending_watch_sync: Option<String>,
     login: LoginFlow,
     web_login: WebLoginFlow,
@@ -2515,9 +2582,10 @@ impl AppView {
         let session_writes_allowed = loaded_session.writes_allowed();
         let session_pending = loaded_session.offerable().cloned();
         let session_generation = loaded_session.snapshot().map(|s| s.generation).unwrap_or(0);
-        let play_automatically = store::settings_snapshot().play_videos_automatically_when_opened;
-        // A deep link arriving while the restore prompt is pending stays inert too:
-        // no WatchPage/player/media fetch before the user decides. With
+        let settings = store::settings_snapshot();
+        let play_automatically = settings.play_videos_automatically_when_opened;
+        // A startup deep link is staged inert alongside a pending session:
+        // no WatchPage/player/media fetch during restoration. With
         // play-on-open off, an ordinary startup link is pending until Play while
         // preserving its timestamp in memory.
         let (start, start_inert) = match watch_start_inert(&start, session_pending.is_some(), play_automatically) {
@@ -2594,9 +2662,12 @@ impl AppView {
         }
         tabs.push(first);
         next_tab_id += 1;
-        let dialog = restore_dialog_visible(session_pending.is_some(), crate::incognito::active())
-            .then_some(Dialog::RestoreSession);
-        let view = Self {
+        let startup_restore = startup_session_restore(
+            session_pending.is_some(),
+            crate::incognito::active(),
+            settings.always_restore_previous_session,
+        );
+        let mut view = Self {
             tabs,
             active_tab,
             next_tab_id,
@@ -2627,7 +2698,8 @@ impl AppView {
             images,
             sidebar_cache: None,
             last_bounds_save: std::time::Instant::now(),
-            dialog,
+            dialog: None,
+            deferred_update_dialog: false,
             yt_playlists: None,
             yt_playlist_session: None,
             favorite_membership: None,
@@ -2635,6 +2707,7 @@ impl AppView {
             yt_saved: Default::default(),
             dialog_input,
             focus,
+            restore_yes_focus: cx.focus_handle(),
             pending_watch_sync: None,
             login: LoginFlow::default(),
             web_login: WebLoginFlow::default(),
@@ -2650,7 +2723,15 @@ impl AppView {
             session_pending,
             session_writes_allowed,
         };
-        view.publish_pending_media(cx);
+        match startup_restore {
+            Some(StartupSessionRestore::Prompt) => {
+                view.dialog = Some(Dialog::RestoreSession);
+                window.focus(&view.restore_yes_focus, cx);
+                view.publish_pending_media(cx);
+            }
+            Some(StartupSessionRestore::Automatic) => view.restore_pending_session(window, cx),
+            None => view.publish_pending_media(cx),
+        }
         view
     }
 
@@ -2765,13 +2846,6 @@ impl AppView {
         let snapshot = self.build_session_snapshot(generation, cx);
         self.session_generation = generation;
         let _ = store::session_snapshot_submit(snapshot);
-    }
-
-    fn dismiss_session_prompt(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.dialog, Some(Dialog::RestoreSession)) {
-            self.dialog = None;
-            cx.notify();
-        }
     }
 
     /// Restore previous session: recreates saved descriptors in order (inert),
@@ -2911,7 +2985,7 @@ impl AppView {
         self.next_tab_id = next_tab_id;
         self.active_tab = active_tab;
         self.bg_opened = (0, 0);
-        self.dialog = None;
+        self.finish_restore_dialog();
         self.session_pending = None;
         let selected = self.tabs[active_tab].clone();
         self.route = selected.route.clone();
@@ -2940,6 +3014,10 @@ impl AppView {
         // Record restored + appended staged descriptors (new generation).
         self.capture_session_snapshot(cx);
         cx.notify();
+    }
+
+    fn finish_restore_dialog(&mut self) {
+        self.dialog = std::mem::take(&mut self.deferred_update_dialog).then_some(Dialog::Update);
     }
 
     /// Start fresh atomically replaces the prior snapshot, preserving permanent pins
@@ -2996,7 +3074,7 @@ impl AppView {
         self.session_generation = generation;
         self.session_pending = None;
         if matches!(self.dialog, Some(Dialog::RestoreSession)) {
-            self.dialog = None;
+            self.finish_restore_dialog();
         }
         // Active tab may now be inert (pinned restored) or normal.
         let selected = self.tabs[self.active_tab].clone();
@@ -4792,7 +4870,14 @@ impl AppView {
 
     // ───── keyboard ─────
 
-    fn capture_fullscreen_escape(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn capture_modal_keys_and_fullscreen_escape(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.dialog, Some(Dialog::RestoreSession)) {
+            cx.stop_propagation();
+            if ev.keystroke.key == "enter" && ev.keystroke.modifiers == Default::default() && !ev.is_held {
+                self.restore_pending_session(window, cx);
+            }
+            return;
+        }
         if ev.keystroke.key == "escape"
             && cx.global::<UiState>().fullscreen
             && !self.dl_panel
@@ -4898,11 +4983,6 @@ impl AppView {
             return;
         }
         if k == "escape" {
-            if matches!(self.dialog, Some(Dialog::RestoreSession)) {
-                // Escape/close means Decide later: suppress for this run and keep pending.
-                self.dismiss_session_prompt(cx);
-                return;
-            }
             if self.dialog.is_some() {
                 self.dialog = None;
                 cx.notify();
@@ -6192,57 +6272,15 @@ impl AppView {
         div().flex().flex_col().child(hero).child(body).into_any_element()
     }
 
-    fn render_session_banner(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if crate::incognito::active()
-            || self.session_pending.is_none()
-            || matches!(self.dialog, Some(Dialog::RestoreSession))
-        {
-            return None;
-        }
-        let p = pal(cx);
-        let count = self.session_pending.as_ref().map(|s| s.tabs.len()).unwrap_or(0);
-        Some(
-            div()
-                .id("session-banner")
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .h(px(32.))
-                .px_4()
-                .bg(p.surface2)
-                .border_b_1()
-                .border_color(p.border)
-                .text_xs()
-                .text_color(p.text2)
-                .child(icon("history").size_4().text_color(p.text2))
-                .child(div().child(tf!("Previous session with {0} video tabs is available.", count)))
-                .child(
-                    div()
-                        .id("session-banner-restore")
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.link)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(p.hover))
-                        .child(t("Restore previous session"))
-                        .on_click(cx.listener(|this, _, window, cx| this.restore_pending_session(window, cx))),
-                )
-                .into_any_element(),
-        )
-    }
-
     fn render_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if matches!(self.dialog, Some(Dialog::RestoreSession))
-            && !restore_dialog_visible(self.session_pending.is_some(), crate::incognito::active())
+            && (self.session_pending.is_none() || crate::incognito::active())
         {
             return None;
         }
         let p = pal(cx);
         let d = self.dialog.as_ref()?;
+        let restore = matches!(d, Dialog::RestoreSession);
         let wide = matches!(d, Dialog::SignIn | Dialog::WebSignIn);
         let hero = matches!(d, Dialog::Update);
         let body: AnyElement = match d {
@@ -6438,58 +6476,62 @@ impl AppView {
                 .into_any_element(),
             Dialog::Update => self.render_update(cx),
             Dialog::RestoreSession => {
-                let count = self.session_pending.as_ref().map(|s| s.tabs.len()).unwrap_or(0);
-                let titles: Vec<String> = self
-                    .session_pending
-                    .as_ref()
-                    .map(|s| {
-                        s.tabs
-                            .iter()
-                            .take(4)
-                            .map(|t| t.title.clone().unwrap_or_else(|| t.video_id.clone()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let checked = store::settings_snapshot().always_restore_previous_session;
                 div()
                     .id("session-restore-dialog")
                     .flex()
                     .flex_col()
                     .gap_3()
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(t("Restore previous session?")))
-                    .child(div().text_sm().text_color(p.text2).child(tf!("{0} video tabs were open last time.", count)))
-                    .children(titles.into_iter().map(|title| {
-                        div().text_xs().text_color(p.text2).truncate().child(format!(". {title}"))
-                    }))
+                    .child(
+                        div()
+                            .id("session-always-restore")
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(p.text2)
+                            .hover(|s| s.text_color(p.text))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size_4()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(p.text2)
+                                    .when(checked, |d| d.bg(p.link).child(icon("check").size_3().text_color(white()))),
+                            )
+                            .child(div().min_w_0().child(t("Always restore previous session if available")))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                store::update_settings(|s| {
+                                    s.always_restore_previous_session = !s.always_restore_previous_session;
+                                });
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_wrap()
+                            .justify_end()
                             .gap_2()
-                            .pt_2()
                             .child(
-                                div()
-                                    .id("session-decide-later")
-                                    .text_sm()
-                                    .text_color(p.text2)
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(p.text))
-                                    .child(t("Decide later"))
-                                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_session_prompt(cx))),
+                                pill("session-start-fresh", None, "No", cx)
+                                    .on_click(cx.listener(|this, _, window, cx| this.start_fresh_session(window, cx))),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        pill("session-start-fresh", None, "Start fresh", cx).on_click(cx.listener(|this, _, window, cx| this.start_fresh_session(window, cx))),
-                                    )
-                                    .child(
-                                        pill("session-restore", Some("history"), "Restore previous session", cx)
-                                            .bg(p.link)
-                                            .text_color(white())
-                                            .on_click(cx.listener(|this, _, window, cx| this.restore_pending_session(window, cx))),
-                                    ),
+                                pill("session-restore", None, "Yes", cx)
+                                    .track_focus(&self.restore_yes_focus)
+                                    .bg(p.link)
+                                    .text_color(white())
+                                    .border_2()
+                                    .border_color(p.link)
+                                    .focus(move |s| s.border_color(p.text))
+                                    .on_click(cx.listener(|this, _, window, cx| this.restore_pending_session(window, cx))),
                             ),
                     )
                     .into_any_element()
@@ -6520,11 +6562,10 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .bg(hsla(0., 0., 0., 0.5))
+                    .when(restore, |d| d.px_4())
                     .occlude()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if matches!(this.dialog, Some(Dialog::RestoreSession)) {
-                            this.dismiss_session_prompt(cx);
-                        } else {
+                        if !matches!(this.dialog, Some(Dialog::RestoreSession)) {
                             this.dialog = None;
                             cx.notify();
                         }
@@ -6534,7 +6575,8 @@ impl AppView {
                             .id("dialog")
                             .w(px(if hero { 520. } else if wide { 420. } else { 380. }))
                             .max_h(px(if hero { 640. } else { 520. }))
-                            .when(!hero, |d| d.overflow_y_scroll().p_5())
+                            .when(restore, |d| d.max_w_full().p_5())
+                            .when(!hero && !restore, |d| d.overflow_y_scroll().p_5())
                             .when(hero, |d| d.overflow_hidden())
                             .rounded(px(if hero { 20. } else { 12. }))
                             .bg(p.surface2)
@@ -6699,7 +6741,7 @@ impl Render for AppView {
             .bg(p.bg)
             .text_color(p.text)
             .font_family(".SystemUIFont")
-            .capture_key_down(cx.listener(Self::capture_fullscreen_escape))
+            .capture_key_down(cx.listener(Self::capture_modal_keys_and_fullscreen_escape))
             .on_key_down(cx.listener(Self::on_key))
             .on_key_up(cx.listener(Self::on_key_up))
             .on_mouse_down(
@@ -6808,7 +6850,7 @@ impl Render for AppView {
                             .on_click(|_, _, cx| set_incognito(false, cx)),
                     )
             });
-            root = root.child(self.render_topbar(window, cx)).children(self.render_tabs(cx)).children(incognito_banner).children(self.render_session_banner(cx)).child(
+            root = root.child(self.render_topbar(window, cx)).children(self.render_tabs(cx)).children(incognito_banner).child(
                 div()
                     .flex()
                     .flex_1()
