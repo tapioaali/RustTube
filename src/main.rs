@@ -207,6 +207,11 @@ fn main() {
                 cx.new(|_| ui::app::Shell::new(app))
             })
             .expect("failed to open window");
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("RT162_ACTIVATE").is_some() {
+                cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+                cx.activate(true);
+            }
             perf::mark("window open");
             ui::app_icon::apply(cx);
             links::register_scheme();
