@@ -355,6 +355,15 @@ evidence. Retry with the same exact SHA and staging root, adding
 `--redistribution-approval <review.json>` to the command above. A blocked review,
 build or upload is reported separately from integration; record the exact SHA,
 checksum, release URL if verified, and outstanding Mac testing in the handoff.
+Any draft approval record is not approval: it must not be passed to the
+publisher until the owner reviews and approves it. For the exact
+`f6de0f7` archive, the factual locked-dependency, vendored-code, embedded-asset
+and notice inventory is recorded in
+[docs/experimental/macos-intel-dev-redistribution-166.md](docs/experimental/macos-intel-dev-redistribution-166.md)
+with its companion
+[CRATE TSV](docs/experimental/macos-intel-dev-redistribution-166-crates.tsv).
+That evidence records notice gaps and does not itself establish compliance or
+owner approval.
 
 Publication uses `tapioaali/RustTube` only, with tags
 `dev-macos-intel-<full-sha>`. It reconciles the draft, validates names, sizes and
@@ -367,33 +376,158 @@ at `48082f11181aca65732020c22e7ab56b6fdd7056`), independent of upload order.
 
 ### Owner updater on Intel Big Sur
 
-With explicit owner authorization, copy `Update RustTube.command`,
-`update-dev.rb` and `deploy-bigsur-remote.sh` from `tools/macos-vm` into a
-directory such as `~/Applications/RustTube Dev Updater/`. Keep these trusted
-scripts together and run `chmod +x` on the `.command` file. Big Sur system
-Ruby, Perl, curl and standard shell tools are used; Apple's Command Line Tools
-must already supply working `lipo`, `vtool` and `otool`. The updater requires
-public HTTPS access to GitHub.
+Routine integration is **publication-only**: it may build, verify and publish
+an approved Intel Dev release, but it must not install or update the physical
+Mac, open or test the updater there, or terminate apps. Installing the Desktop
+updater and any physical-Mac no-op/update/rollback/Gatekeeper test require
+explicit one-time owner authorization. This does not create standing agent
+access to the physical Mac. The updater itself requires no Windows, Docker or
+SSH during normal use; it uses Big Sur system Ruby (2.6), Perl, curl and
+standard shell tools, Apple's Command Line Tools must already supply working
+`lipo`, `vtool` and `otool`, and it requires public HTTPS access to GitHub.
 
-Double-click `Update RustTube.command`. It discovers the highest-sequence
-complete public Intel Dev release and quits without touching a running copy if
-its SHA is current. Existing instances installed with the SSH tool migrate
-using their recorded `CURRENT_COMMIT`; a bundle without recognized deployment
-metadata requires manual identification and preservation before installation.
-An update validates the exact archive before the local transaction and
-retains the previous bundle and user data. If launch fails it attempts to
-restore the previous bundle when no process is running at the stable path;
-otherwise inspect the retained state.
+#### Desktop bootstrap (one-time, owner-authorized)
+
+With explicit owner authorization, place the three trusted files from the same
+exact source revision together directly in `~/Desktop` on the physical Intel
+Big Sur Mac:
+
+- `Update RustTube.command`
+- `update-dev.rb`
+- `deploy-bigsur-remote.sh`
+
+Keep them together because `update-dev.rb` resolves `deploy-bigsur-remote.sh`
+next to itself. Copy the LF bytes from the trusted source revision (do not
+copy Windows CRLF working-tree files), do not replace existing unrelated
+Desktop files, and make only the `.command` executable:
+
+```sh
+install -m 755 "<trusted-source>/tools/macos-vm/Update RustTube.command" \
+  "$HOME/Desktop/Update RustTube.command"
+install -m 644 "<trusted-source>/tools/macos-vm/update-dev.rb" \
+  "$HOME/Desktop/update-dev.rb"
+install -m 644 "<trusted-source>/tools/macos-vm/deploy-bigsur-remote.sh" \
+  "$HOME/Desktop/deploy-bigsur-remote.sh"
+```
+
+Verify the installed location, permissions, line endings/type and source
+hashes against the trusted repository revision before use:
+
+```sh
+cd "$HOME/Desktop"
+ls -l "Update RustTube.command" update-dev.rb deploy-bigsur-remote.sh
+file "Update RustTube.command"
+mdls -name kMDItemContentType -name kMDItemKind "Update RustTube.command"
+xattr -l "Update RustTube.command" update-dev.rb deploy-bigsur-remote.sh
+shasum -a 256 "Update RustTube.command" update-dev.rb deploy-bigsur-remote.sh
+# In the trusted checkout, compare `git show <exact-sha>:tools/macos-vm/<name> | shasum -a 256`
+# for each file; hashes must match exactly.
+```
+
+Expected for the `.command`: mode `-rwxr-xr-x`, `Bourne-Again shell script text
+executable`, content type `com.apple.terminal.shell-script` / kind
+`Terminal shell script`, shebang `#!/bin/bash` with LF line endings, and no
+`com.apple.quarantine` xattr when copied locally. Verify the updater reads
+status and preserves the existing Mac state:
+
+```sh
+"$HOME/Desktop/Update RustTube.command" --status
+/usr/bin/ruby -c "$HOME/Desktop/update-dev.rb"
+```
+
+`--status` is read-only and reports `RECOVERY_REQUIRED`, `DEV_APP`, current
+and retained previous commits/timestamps/hashes, and running Dev app PIDs. On
+the #166 physical Big Sur installation the three files were verified in
+`~/Desktop` from exact Git blobs (hashes `44c983c9...` for the `.command`,
+`0b9df551...` for `update-dev.rb`, `c5dac52d...` for `deploy-bigsur-remote.sh`),
+mode 755/644/644, no quarantine xattr, with `--status` exit 0 and direct
+executable and `/bin/bash` launches both working.
+
+#### Launch, blocked release and Gatekeeper behavior
+
+Finder double-clicking a `.command` opens Terminal and runs it. Non-visible
+checks can confirm the executable/shebang/UTI/no-quarantine state; a visible
+double-click on the Mac or any Gatekeeper prompt is an owner interaction and
+must not be forced or bypassed by an agent. If a visible check is needed,
+report the exact owner step (Finder or Terminal double-click/launch on the Mac)
+rather than guessing or weakening security. These are Dev artifacts without
+Developer ID signing or notarization. A downloaded app bundle may be
+quarantined and Gatekeeper may reject launch; preserve quarantine and security
+settings, never disable Gatekeeper or remove quarantine to make an update pass,
+and stop and report any Gatekeeper block.
+
+Run `Update RustTube.command` with no arguments (including by double-click). It
+discovers the highest-sequence complete public Intel Dev prerelease and:
+
+- **No complete public release exists (publication blocked):** it exits 1 with
+  `RustTube Dev update stopped: no complete public Intel Dev release` and makes
+  no deployment; current/previous metadata, bundles and user data are untouched.
+  In #166 the fork had 0 releases/no `dev-macos-intel-*` tag; the installed
+  updater produced exactly this message and the existing deployment metadata
+  stayed byte-identical.
+- **Installed SHA is current:** it prints `RustTube Dev is current (<sha>)` and
+  exits without touching a running copy.
+- **Update is needed:** it validates the matching tag, anonymous asset
+  downloads, sizes/digests, manifest, `SHA256SUMS`, archive members and
+  embedded `SOURCE_SHA`, then runs the local transaction. Existing instances
+  installed with the SSH tool migrate using their recorded `CURRENT_COMMIT`; a
+  bundle without recognized deployment metadata requires manual identification
+  and preservation before installation. An update retains the previous bundle
+  and user data. If launch fails it attempts to restore the previous bundle
+  when no process is running at the stable path; otherwise inspect the
+  retained state.
 
 From Terminal, use the same command with `--status` to inspect installed and
 retained commits, `--recover` if a journal requires recovery, or `--rollback`
 to swap in the retained version (then launch manually). Do not remove a
 journal or overwrite either bundle during recovery. See the transaction details
-below for deferred shutdown, lock and recovery behavior.
+below for deferred shutdown, lock and recovery behavior. Destructive/failure
+scenarios belong in isolated fixtures, not the owner's live profile.
 
-These are Dev artifacts without Developer ID signing or notarization. A
-download may be quarantined and Gatekeeper may reject launch. Preserve
-quarantine and security settings; stop and report any Gatekeeper block.
+#### Published-release verification commands
+
+Publication is coordinator-owned and only runs after the owner supplies a
+genuine approval record for the exact archive. After publication, verify the
+tag, complete public prerelease assets, anonymous download, checksum and
+manifest before testing the updater on the Mac:
+
+```sh
+TAG="dev-macos-intel-<full-40-hex-sha>"
+SHA="<full-40-hex-sha>"
+gh release view "$TAG" --repo tapioaali/RustTube \
+  --json tagName,name,isDraft,isPrerelease,url,assets
+git ls-remote https://github.com/tapioaali/RustTube.git "refs/tags/$TAG"
+```
+
+Anonymous verification (no GitHub credentials; works in macOS or Git Bash):
+
+```sh
+TAG="dev-macos-intel-<full-40-hex-sha>"
+BASE="https://github.com/tapioaali/RustTube/releases/download/$TAG"
+WORK="$(mktemp -d)"
+cd "$WORK"
+for name in dev-manifest.json SHA256SUMS RustTube-macos-x86_64.tar.gz; do
+  curl -q --fail --location --proto '=https' --proto-redir '=https' \
+    --output "$name" "$BASE/$name"
+done
+shasum -a 256 -c SHA256SUMS
+cat dev-manifest.json
+shasum -a 256 RustTube-macos-x86_64.tar.gz
+```
+
+Expect the tag to resolve to the exact SHA, a public (not draft) prerelease
+with exactly `RustTube-macos-x86_64.tar.gz`, `SHA256SUMS` and
+`dev-manifest.json`; manifest `sha`, `channel=dev-macos-intel`,
+`target=x86_64-apple-darwin`, `minimum_os=11.0`, positive `sequence`, and
+`asset.size`/`asset.sha256` must match the downloaded archive and
+`SHA256SUMS`. On the Mac after publication, run
+`"$HOME/Desktop/Update RustTube.command" --status` to inspect current/retained
+state, then run the `.command` with no arguments: for the already-installed
+exact build it must print `RustTube Dev is current (<sha>)`; for an older
+recognized build it must verify the release, preserve the previous bundle,
+update and report launch. Verify `--status` after the update and preserve the
+previous bundle/user data. Do not use `--redistribution-approval` with the
+stored draft record.
 
 ## Manual Intel VM build and artifact retrieval
 
