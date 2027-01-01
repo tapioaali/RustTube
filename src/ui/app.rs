@@ -1251,6 +1251,9 @@ mod favorite_playlist_tests {
 pub fn open_dialog(d: Dialog, window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| {
+            if defer_dialog_for_restore(a.dialog.as_ref(), &d, &mut a.deferred_update_dialog) {
+                return;
+            }
             a.dialog_input.update(cx, |i, cx| i.set_value("", window, cx));
             if let Dialog::TextPrompt { placeholder, .. } = &d {
                 a.dialog_input.update(cx, |input, cx| input.set_placeholder(t(placeholder).to_string(), window, cx));
@@ -1260,6 +1263,31 @@ pub fn open_dialog(d: Dialog, window: &mut Window, cx: &mut App) {
             a.dialog = Some(d);
             cx.notify();
         });
+    }
+}
+
+fn defer_dialog_for_restore(active: Option<&Dialog>, requested: &Dialog, deferred_update: &mut bool) -> bool {
+    if !matches!(active, Some(Dialog::RestoreSession)) {
+        return false;
+    }
+    // Keep the startup decision visible and show any update once it is answered.
+    *deferred_update |= matches!(requested, Dialog::Update);
+    true
+}
+
+#[cfg(test)]
+mod restore_dialog_tests {
+    use super::{Dialog, defer_dialog_for_restore};
+
+    #[test]
+    fn restore_dialog_takes_precedence_over_update_dialog() {
+        let mut deferred_update = false;
+        assert!(!defer_dialog_for_restore(None, &Dialog::Update, &mut deferred_update));
+        assert!(!deferred_update);
+        assert!(defer_dialog_for_restore(Some(&Dialog::RestoreSession), &Dialog::Update, &mut deferred_update));
+        assert!(deferred_update);
+        assert!(defer_dialog_for_restore(Some(&Dialog::RestoreSession), &Dialog::SignIn, &mut deferred_update));
+        assert!(deferred_update);
     }
 }
 
@@ -2209,6 +2237,7 @@ pub struct AppView {
     sidebar_cache: Option<SidebarData>,
     last_bounds_save: std::time::Instant,
     dialog: Option<Dialog>,
+    deferred_update_dialog: bool,
     /// the signed-in account's playlists for the Save dialog (None while loading)
     yt_playlists: Option<Vec<PlaylistItem>>,
     yt_playlist_session: Option<std::sync::Arc<()>>,
@@ -2670,6 +2699,7 @@ impl AppView {
             sidebar_cache: None,
             last_bounds_save: std::time::Instant::now(),
             dialog: None,
+            deferred_update_dialog: false,
             yt_playlists: None,
             yt_playlist_session: None,
             favorite_membership: None,
@@ -2955,7 +2985,7 @@ impl AppView {
         self.next_tab_id = next_tab_id;
         self.active_tab = active_tab;
         self.bg_opened = (0, 0);
-        self.dialog = None;
+        self.finish_restore_dialog();
         self.session_pending = None;
         let selected = self.tabs[active_tab].clone();
         self.route = selected.route.clone();
@@ -2984,6 +3014,10 @@ impl AppView {
         // Record restored + appended staged descriptors (new generation).
         self.capture_session_snapshot(cx);
         cx.notify();
+    }
+
+    fn finish_restore_dialog(&mut self) {
+        self.dialog = std::mem::take(&mut self.deferred_update_dialog).then_some(Dialog::Update);
     }
 
     /// Start fresh atomically replaces the prior snapshot, preserving permanent pins
@@ -3040,7 +3074,7 @@ impl AppView {
         self.session_generation = generation;
         self.session_pending = None;
         if matches!(self.dialog, Some(Dialog::RestoreSession)) {
-            self.dialog = None;
+            self.finish_restore_dialog();
         }
         // Active tab may now be inert (pinned restored) or normal.
         let selected = self.tabs[self.active_tab].clone();
