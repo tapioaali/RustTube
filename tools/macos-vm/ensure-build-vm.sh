@@ -193,12 +193,15 @@ diagnostics() {
 
   wsl_bin=$(find_wsl)
   if [ -n "$wsl_bin" ]; then
+    printf 'DIAG_WSL_EXECUTABLE=present path=%s\n' "$wsl_bin"
     printf 'DIAG_WSL_LIST_BEGIN\n'
     "$wsl_bin" -l -v 2>&1 | tr -d '\000' | sed 's/^/DIAG_WSL: /' || true
     printf 'DIAG_WSL_LIST_END\n'
     if docker info >/dev/null 2>&1; then
       "$wsl_bin" -d docker-desktop -e sh -c 'if [ -e /dev/kvm ]; then echo kvm=present; else echo kvm=missing; fi; printf "kvm_proc_misc="; grep -c " kvm$" /proc/misc 2>/dev/null || true; printf "kvm_modules="; grep -c "^kvm" /proc/modules 2>/dev/null || true; printf "host_svm_vmx_cpus="; grep -cE "(^| )(svm|vmx)( |$)" /proc/cpuinfo 2>/dev/null || true; dmesg 2>/dev/null | grep -iE "kvm|Nested features" | tail -8' 2>&1 | tr -d '\000' | sed 's/^/DIAG_DOCKER_DESKTOP: /' || true
     fi
+  else
+    printf 'DIAG_WSL_EXECUTABLE=missing\n'
   fi
   printf 'DIAGNOSTICS_END phase=%s\n' "$phase"
 }
@@ -235,16 +238,20 @@ ensure_engine() {
 }
 
 host_kvm_present() {
-  wsl_bin=$(find_wsl)
-  [ -n "$wsl_bin" ] || return 1
-  "$wsl_bin" -d docker-desktop -e sh -c 'test -e /dev/kvm' >/dev/null 2>&1
+  "$1" -d docker-desktop -e sh -c 'test -e /dev/kvm' >/dev/null 2>&1
 }
 
 ensure_host_kvm() {
+  wsl_bin=$(find_wsl)
+  if [ -z "$wsl_bin" ]; then
+    printf 'ERROR: WSL executable not found (wsl.exe or wsl not on PATH); cannot verify /dev/kvm in the docker-desktop WSL2 distro. This is not a KVM-module diagnosis; fix PATH or the WSL installation, and do not retry container start.\n' >&2
+    diagnostics wsl-executable-missing
+    status_not_ready
+  fi
   printf 'Waiting up to %ss for /dev/kvm in docker-desktop...\n' "$KVM_TIMEOUT"
   attempt=1
   while [ "$attempt" -le "$KVM_ATTEMPTS" ]; do
-    if host_kvm_present; then
+    if host_kvm_present "$wsl_bin"; then
       printf 'HOST_KVM=present\n'
       return 0
     fi

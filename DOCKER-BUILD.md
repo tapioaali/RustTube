@@ -75,7 +75,10 @@ additional owner approval is required for these routine operations:
   `wsl -d docker-desktop -- modprobe kvm_amd` (or `kvm_intel` on Intel) is
   authorized only when `svm`/`vmx` and nested virtualization are present, and
   a bounded `docker start macos` retry is only appropriate after host
-  `/dev/kvm` exists.
+  `/dev/kvm` exists. These routine operations do not authorize stopping or
+  restarting Docker Desktop, terminating WSL distros, or running `wsl --shutdown`;
+  cold-start verification of the `.wslconfig` setting is owner-approval-gated
+  and owner-performed.
 - Fetching/checking out an owner-requested RustTube branch or commit in the
   guest clone, building, packaging, validating and transferring the artifact.
 - Attempting a verified Intel Dev prerelease after integration. Routine
@@ -100,6 +103,10 @@ Stop and ask the owner before any of the following:
   (`[wsl2] loadKernelModules=kvm_amd` on the AMD host, or `kvm_intel` on an
   Intel host), the container image/version, guest RAM/CPU/disk allocation, or
   the toolchain.
+- Restarting or shutting down the entire WSL2 environment or interrupting
+  Docker Desktop/WSL for cold-start verification, including `wsl --shutdown`,
+  terminating a WSL distro, or `docker desktop stop`/`start`. This cold-start
+  check is optional, requires explicit owner approval and is owner-performed.
 - Reinstalling the Rust toolchain or Command Line Tools, running `cargo clean`,
   deleting the build cache, or registering any GitHub self-hosted runner.
 - Modifying RustTube production code, CI workflows, the IINA stack, or existing
@@ -598,7 +605,9 @@ checks pass:
   `docker start`**, because container retries cannot create a missing or
   unloaded host KVM device. Diagnose the WSL KVM module as described in
   [WSL2 KVM module loading and recovery](#wsl2-kvm-module-loading-and-recovery)
-  before retrying.
+  before retrying. If neither `wsl.exe` nor `wsl` is found on `PATH`, it fails
+  fast with an explicit missing-WSL-executable error and does not blame the KVM
+  module or start the container.
 - Only after host `/dev/kvm` exists, it inspects the existing `macos` container
   without creating or deleting containers/volumes. If stopped, it retries
   `docker start macos` up to 6 times with a 10s delay for potentially transient
@@ -1101,10 +1110,15 @@ docker inspect macos --format '{{.State.Status}} {{json .HostConfig.Devices}}'
 
    Use `kvm_intel` on an Intel host. Do not set other WSL options as part of this
    recovery.
-3. Verify a cold start after confirming no unrelated containers or WSL distros
-   have active work:
+3. Optional, owner-approval-gated cold-start verification. Stopping Docker
+   Desktop or running `wsl --shutdown` restarts the entire WSL2 environment, so
+   agents must not run these commands and they are not required for routine
+   recovery. Only if the owner explicitly approves and performs the cold start
+   after confirming no unrelated containers or WSL distros have active work,
+   the owner can run:
 
    ```powershell
+   # Owner-performed only; requires explicit owner approval.
    docker desktop stop
    wsl --shutdown
    docker desktop start
@@ -1113,8 +1127,10 @@ docker inspect macos --format '{{.State.Status}} {{json .HostConfig.Devices}}'
 
    Expected: `/dev/kvm` exists, `kvm_amd` and `kvm` are loaded, `nested` is `1`,
    and `dmesg` shows `kvm_amd: Nested Virtualization enabled`. On the verified
-   cold restart the module loaded and `/dev/kvm` appeared at about 0.45s of VM
-   boot, before any container start.
+   owner-performed cold restart the module loaded and `/dev/kvm` appeared at
+   about 0.45s of VM boot, before any container start. Without this optional
+   owner check, the `.wslconfig` setting takes effect on the next
+   owner-initiated WSL/Docker Desktop/Windows restart.
 4. Start the existing container and verify real KVM usage plus build readiness:
 
    ```sh
@@ -1134,7 +1150,9 @@ docker inspect macos --format '{{.State.Status}} {{json .HostConfig.Devices}}'
 
 Never recreate or delete the existing `macos` container or `macos-data` volume,
 reset Docker Desktop, unregister WSL distros, or repeatedly retry `docker start`
-while host `/dev/kvm` is missing.
+while host `/dev/kvm` is missing. Only the owner may perform the optional
+cold-start verification in step 3; agents must never run `wsl --shutdown`,
+terminate WSL distros, or stop/start Docker Desktop to test this setting.
 
 ## Troubleshooting
 
@@ -1149,8 +1167,9 @@ while host `/dev/kvm` is missing.
   (`wsl -d docker-desktop -e sh -c 'ls -l /dev/kvm'` when the engine is
   running), and Docker Desktop log/VM init-log timestamps. Do not restart the
   entire WSL2 environment or change BIOS/Hyper-V/WSL/Docker settings yourself;
-  stop and ask the owner only after bounded retries and diagnostics show a
-  persistent problem, and do not assume a root cause from a single error.
+  apart from the documented narrow KVM module recovery, stop and ask the owner
+  only after bounded retries and diagnostics show a persistent problem, and do
+  not assume a root cause from a single error.
 - **Container not running or missing:** `docker ps -a --filter name=macos`; use
   `ensure-build-vm.sh` or, after confirming host `/dev/kvm` exists, start an
   existing stopped container with `docker start macos` and wait for SSH/build

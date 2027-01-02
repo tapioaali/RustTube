@@ -46,10 +46,14 @@ documented temporary `modprobe kvm_amd` or restore the `.wslconfig` setting from
 `modprobe` fails, stop and report the host nested-virtualization issue. Do not
 declare the build VM blocked after a single startup error or assume a root cause
 without non-destructive diagnostics (`docker info`/`inspect`/`logs`,
-`wsl -l -v`, `/dev/kvm` presence, Docker Desktop VM log). Never restart the
-entire WSL2 environment or change WSL/BIOS/Hyper-V/Docker/container/volume
-settings beyond the documented narrow KVM module recovery, or do so without a
-demonstrated need and owner approval.
+`wsl -l -v`, `/dev/kvm` presence, Docker Desktop VM log). The documented narrow
+KVM module recovery is limited to the temporary `modprobe` and the
+`[wsl2] loadKernelModules` `.wslconfig` entry. Cold-start verification restarts
+the entire WSL2/Docker environment (`wsl --shutdown`, terminating a WSL distro,
+or stopping/starting Docker Desktop), so it is optional, requires explicit owner
+approval and is owner-performed. Never restart the entire WSL2 environment or
+change WSL/BIOS/Hyper-V/Docker/container/volume settings beyond that narrow
+recovery without a demonstrated need and owner approval.
 
 Routine integration must never access the physical Mac. Obtain explicit owner
 authorization before installing the updater, deploying, testing or terminating

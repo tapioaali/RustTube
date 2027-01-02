@@ -71,6 +71,13 @@ assert_line_count() {
   [ "$actual" -eq "$expected" ] || fail_assert "expected $expected matching '$pattern' in $file, got $actual"
 }
 
+assert_file_equals() {
+  file="$1"
+  expected="$2"
+  actual=$(cat "$file" 2>/dev/null || true)
+  [ "$actual" = "$expected" ] || fail_assert "expected '$expected' in $file, got '$actual'"
+}
+
 write_mocks() {
   bin="$1"
   mkdir -p "$bin"
@@ -219,12 +226,30 @@ if [ "${1:-}" = "-l" ]; then
   exit 0
 fi
 if [ "${1:-}" = "-d" ]; then
-  if [ "${MOCK_HOST_KVM_PRESENT:-1}" = "1" ]; then
-    echo "kvm=mock-present"
-    exit 0
+  case "${6:-}" in
+    *kvm_proc_misc*)
+      if [ "${MOCK_HOST_KVM_PRESENT:-1}" = "0" ]; then
+        printf 'kvm=missing\nkvm_proc_misc=0\nkvm_modules=0\nhost_svm_vmx_cpus=16\n'
+      else
+        printf 'kvm=mock-present\nkvm_proc_misc=1\nkvm_modules=2\nhost_svm_vmx_cpus=16\n'
+      fi
+      exit 0 ;;
+  esac
+  count_file="$state/host_kvm_count"
+  count=0
+  [ -f "$count_file" ] && count=$(cat "$count_file")
+  count=$((count + 1))
+  printf '%s\n' "$count" > "$count_file"
+  if [ "${MOCK_HOST_KVM_PRESENT:-1}" = "0" ]; then
+    echo "kvm=missing"
+    exit 1
   fi
-  echo "kvm=missing"
-  exit 1
+  if [ -n "${MOCK_HOST_KVM_PRESENT_AFTER:-}" ] && [ "$count" -lt "$MOCK_HOST_KVM_PRESENT_AFTER" ]; then
+    echo "kvm=missing"
+    exit 1
+  fi
+  echo "kvm=mock-present"
+  exit 0
 fi
 exit 0
 EOF
@@ -332,9 +357,53 @@ test_missing_host_kvm_fails_fast_without_container_start() {
   assert_contains "$SCEN/err" "Do not retry container start while the host device is unavailable"
   assert_contains "$SCEN/out" "BUILD_VM_STATUS=not-ready"
   assert_contains "$SCEN/out" "DIAGNOSTICS_BEGIN phase=host-kvm-unavailable"
+  assert_contains "$SCEN/out" "DIAG_WSL_EXECUTABLE=present"
   assert_contains "$SCEN/out" "DIAG_DOCKER_DESKTOP: kvm=missing"
+  assert_contains "$SCEN/out" "DIAG_DOCKER_DESKTOP: kvm_proc_misc=0"
+  assert_contains "$SCEN/out" "DIAG_DOCKER_DESKTOP: kvm_modules=0"
+  assert_contains "$SCEN/out" "DIAG_DOCKER_DESKTOP: host_svm_vmx_cpus=16"
+  assert_file_equals "$SCEN/state/host_kvm_count" 2
+  assert_line_count "$SCEN/state/sleep.log" '^1$' 1
   assert_not_contains "$SCEN/state/docker.log" "start macos"
   assert_no_wsl_restart
+}
+
+test_host_kvm_appearing_on_later_poll_is_ready() {
+  new_scenario delayed-host-kvm
+  export MOCK_HOST_KVM_PRESENT_AFTER=2
+  run_script --kvm-timeout 5
+  unset MOCK_HOST_KVM_PRESENT_AFTER
+  assert_rc 0
+  assert_contains "$SCEN/out" "HOST_KVM=present"
+  assert_contains "$SCEN/out" "BUILD_VM_STATUS=ready"
+  assert_file_equals "$SCEN/state/host_kvm_count" 2
+  assert_line_count "$SCEN/state/sleep.log" '^1$' 1
+  assert_line_count "$SCEN/state/docker.log" '^start macos$' 1
+  assert_no_wsl_restart
+}
+
+test_missing_wsl_executable_fails_fast_without_container_start() {
+  new_scenario missing-wsl
+  rm -f "$SCEN/bin/wsl.exe"
+  set +e
+  PATH="$SCEN/bin:/usr/bin:/bin" MOCK_STATE_DIR="$SCEN/state" \
+    sh "$SCRIPT" --poll-interval 1 --engine-timeout 2 --kvm-timeout 10 \
+      --ssh-timeout 2 --start-attempts 3 --retry-delay 2 \
+      > "$SCEN/out" 2> "$SCEN/err"
+  RC=$?
+  set -e
+  assert_rc 1
+  assert_contains "$SCEN/err" "WSL executable not found"
+  assert_not_contains "$SCEN/err" "/dev/kvm is missing in the docker-desktop"
+  assert_not_contains "$SCEN/err" "modprobe"
+  assert_contains "$SCEN/out" "BUILD_VM_STATUS=not-ready"
+  assert_contains "$SCEN/out" "DIAGNOSTICS_BEGIN phase=wsl-executable-missing"
+  assert_contains "$SCEN/out" "DIAG_WSL_EXECUTABLE=missing"
+  assert_not_contains "$SCEN/out" "DIAG_DOCKER_DESKTOP:"
+  if [ -s "$SCEN/state/sleep.log" ]; then
+    fail_assert "missing wsl executable should fail fast without polling/sleep"
+  fi
+  assert_not_contains "$SCEN/state/docker.log" "start macos"
 }
 
 test_non_transient_start_error_not_retried() {
@@ -426,11 +495,37 @@ test_invalid_timeout_rejected() {
   assert_contains "$SCEN/err" "RETRY_DELAY must be an unsigned integer"
 }
 
+test_invalid_kvm_timeout_rejected() {
+  new_scenario invalid-kvm-timeout
+  run_script --kvm-timeout nope
+  assert_rc 1
+  assert_contains "$SCEN/err" "KVM_TIMEOUT must be an unsigned integer"
+  run_script --kvm-timeout 0
+  assert_rc 1
+  assert_contains "$SCEN/err" "KVM_TIMEOUT must be >= 1"
+  export RUSTTUBE_KVM_READY_TIMEOUT=nope
+  run_script
+  unset RUSTTUBE_KVM_READY_TIMEOUT
+  assert_rc 1
+  assert_contains "$SCEN/err" "KVM_TIMEOUT must be an unsigned integer"
+  export RUSTTUBE_KVM_READY_TIMEOUT=0
+  run_script
+  unset RUSTTUBE_KVM_READY_TIMEOUT
+  assert_rc 1
+  assert_contains "$SCEN/err" "KVM_TIMEOUT must be >= 1"
+  if [ -s "$SCEN/state/sleep.log" ]; then
+    fail_assert "invalid KVM timeout should fail before polling/sleep"
+  fi
+  assert_not_contains "$SCEN/state/docker.log" "start macos"
+}
+
 run_test "already ready reports readiness without starting anything" test_already_ready
 run_test "delayed Docker engine starts desktop once and polls" test_engine_delayed_starts_desktop_once
 run_test "transient KVM start errors retry then succeed" test_transient_kvm_start_errors_retry_then_succeed
 run_test "persistent KVM start error is bounded and diagnosed" test_persistent_kvm_error_bounded_and_diagnosed
 run_test "missing host /dev/kvm fails before container start" test_missing_host_kvm_fails_fast_without_container_start
+run_test "host /dev/kvm appearing on a later poll is accepted" test_host_kvm_appearing_on_later_poll_is_ready
+run_test "missing WSL executable fails fast without container start" test_missing_wsl_executable_fails_fast_without_container_start
 run_test "non-transient container start error is not retried" test_non_transient_start_error_not_retried
 run_test "missing container is not recreated" test_missing_container_not_recreated
 run_test "SSH readiness polls until ready" test_ssh_delayed_then_ready
@@ -438,6 +533,7 @@ run_test "SSH/build readiness failure reports not-ready with diagnostics" test_s
 run_test "SSH auth/host-key failure fails fast" test_ssh_auth_failure_fails_fast
 run_test "running container without /dev/kvm fails with guidance" test_running_container_missing_kvm_fails_with_guidance
 run_test "invalid numeric option is rejected" test_invalid_timeout_rejected
+run_test "invalid KVM timeout option and environment are rejected" test_invalid_kvm_timeout_rejected
 
 echo "Tests run: $TESTS_RUN, failed: $TESTS_FAILED"
 if [ "$TESTS_FAILED" -ne 0 ]; then
