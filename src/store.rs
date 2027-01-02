@@ -39,6 +39,19 @@ pub enum SubscriptionFilter {
     Live,
 }
 
+/// How an ordinary video open behaves (#159).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoOpenMode {
+    /// Start playback immediately.
+    #[default]
+    Automatic,
+    /// Load the watch page, metadata and paused player without starting playback.
+    PausedPage,
+    /// Keep the lightweight thumbnail placeholder until the user presses Play.
+    Deferred,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -79,9 +92,14 @@ pub struct Settings {
     pub remember_speed: bool,
     pub last_speed: Option<f64>,
     pub autoplay_next: bool,
-    /// ordinary video opens start playback immediately; when off they wait on a
-    /// thumbnail/Play placeholder until explicit Play (#148)
-    pub play_videos_automatically_when_opened: bool,
+    /// How ordinary video opens behave: play immediately, load the page paused,
+    /// or wait on the thumbnail placeholder until explicit Play (#159). Older
+    /// builds stored this as `play_videos_automatically_when_opened`.
+    #[serde(
+        alias = "play_videos_automatically_when_opened",
+        deserialize_with = "deserialize_video_open_mode"
+    )]
+    pub video_open_mode: VideoOpenMode,
     pub always_restore_previous_session: bool,
     pub resume_playback: bool,
     pub volume: f64,
@@ -272,6 +290,30 @@ where
     })
 }
 
+/// Older settings stored only a boolean (`true` = play now, `false` = wait for
+/// Play). Accept both forms so an update keeps the user's behavior (#159).
+fn deserialize_video_open_mode<'de, D>(deserializer: D) -> std::result::Result<VideoOpenMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Legacy(bool),
+        Mode(String),
+    }
+    Ok(match Stored::deserialize(deserializer)? {
+        Stored::Legacy(true) => VideoOpenMode::Automatic,
+        Stored::Legacy(false) => VideoOpenMode::Deferred,
+        Stored::Mode(mode) => match mode.as_str() {
+            "automatic" => VideoOpenMode::Automatic,
+            "paused-page" => VideoOpenMode::PausedPage,
+            "deferred" => VideoOpenMode::Deferred,
+            _ => VideoOpenMode::default(),
+        },
+    })
+}
+
 impl Default for Settings {
     fn default() -> Self {
         let mut sb = HashMap::new();
@@ -311,7 +353,7 @@ impl Default for Settings {
             remember_speed: true,
             last_speed: None,
             autoplay_next: true,
-            play_videos_automatically_when_opened: true,
+            video_open_mode: VideoOpenMode::Automatic,
             always_restore_previous_session: false,
             resume_playback: true,
             volume: 80.0,
@@ -445,10 +487,7 @@ fn load_settings() -> Settings {
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .filter(|v| v.is_object());
     let raw = from_file.or_else(|| {
-        load_setting_json::<serde_json::Value>("settings").map(|v| match v {
-            serde_json::Value::String(t) => serde_json::from_str(&t).unwrap_or(serde_json::Value::Null),
-            v => v,
-        })
+        load_setting_json::<serde_json::Value>("settings").map(stored_settings_value)
     });
     let Some(raw) = raw else { return Settings::default() };
     let s = settings_from_value(raw);
@@ -459,8 +498,35 @@ fn load_settings() -> Settings {
     s
 }
 
+fn stored_settings_value(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(t) => serde_json::from_str(&t).unwrap_or(serde_json::Value::Null),
+        v => v,
+    }
+}
+
+/// Normalizes the `#159` opening preference before serde or field-by-field
+/// salvage runs: a valid new enum value wins, otherwise the legacy boolean maps
+/// true -> automatic and false -> deferred, and a missing value stays automatic.
+fn migrate_video_open_mode(raw: &mut serde_json::Value) {
+    let serde_json::Value::Object(stored) = raw else { return };
+    let current = stored
+        .get("video_open_mode")
+        .and_then(|v| serde_json::from_value::<VideoOpenMode>(v.clone()).ok());
+    let legacy = stored
+        .get("play_videos_automatically_when_opened")
+        .and_then(serde_json::Value::as_bool)
+        .map(|on| if on { VideoOpenMode::Automatic } else { VideoOpenMode::Deferred });
+    let mode = current.or(legacy).unwrap_or_default();
+    stored.remove("play_videos_automatically_when_opened");
+    if let Ok(value) = serde_json::to_value(mode) {
+        stored.insert("video_open_mode".into(), value);
+    }
+}
+
 /// Builds settings from stored JSON, keeping every field that parses.
-pub(crate) fn settings_from_value(raw: serde_json::Value) -> Settings {
+pub(crate) fn settings_from_value(mut raw: serde_json::Value) -> Settings {
+    migrate_video_open_mode(&mut raw);
     if let Ok(s) = serde_json::from_value::<Settings>(raw.clone()) {
         return s;
     }
@@ -2030,33 +2096,119 @@ mod settings_tests {
     }
 
     #[test]
-    fn play_videos_when_opened_defaults_on_and_round_trips_independently_of_autoplay_next() {
+    fn video_open_mode_defaults_to_automatic_and_round_trips_all_modes() {
         let old = settings_from_value(serde_json::json!({}));
-        assert!(old.play_videos_automatically_when_opened);
+        assert_eq!(old.video_open_mode, VideoOpenMode::Automatic);
         assert!(old.autoplay_next);
 
-        let mut off = Settings::default();
-        off.play_videos_automatically_when_opened = false;
-        // autoplay-next is a separate preference and keeps its own value
-        off.autoplay_next = true;
-        let restored = settings_from_value(serde_json::to_value(off).unwrap());
-        assert!(!restored.play_videos_automatically_when_opened);
-        assert!(restored.autoplay_next);
+        for mode in [VideoOpenMode::Automatic, VideoOpenMode::PausedPage, VideoOpenMode::Deferred] {
+            let settings = Settings { video_open_mode: mode, ..Settings::default() };
+            let stored = serde_json::to_value(settings).unwrap();
+            assert_eq!(
+                stored["video_open_mode"],
+                match mode {
+                    VideoOpenMode::Automatic => "automatic",
+                    VideoOpenMode::PausedPage => "paused-page",
+                    VideoOpenMode::Deferred => "deferred",
+                }
+            );
+            assert!(stored.get("play_videos_automatically_when_opened").is_none());
+            assert_eq!(settings_from_value(stored).video_open_mode, mode);
+        }
+    }
 
-        // a stored false survives loading and disabling autoplay-next does not
-        // change the play-on-open preference
+    #[test]
+    fn video_open_mode_migrates_legacy_boolean_and_prefers_a_valid_new_value() {
+        // Old preference: true played automatically, false waited for Play.
+        assert_eq!(
+            settings_from_value(serde_json::json!({"play_videos_automatically_when_opened": true})).video_open_mode,
+            VideoOpenMode::Automatic
+        );
+        assert_eq!(
+            settings_from_value(serde_json::json!({"play_videos_automatically_when_opened": false})).video_open_mode,
+            VideoOpenMode::Deferred
+        );
+        // Missing preference keeps the automatic default; malformed legacy is ignored.
+        assert_eq!(settings_from_value(serde_json::json!({})).video_open_mode, VideoOpenMode::Automatic);
+        assert_eq!(
+            settings_from_value(serde_json::json!({"play_videos_automatically_when_opened": "false"})).video_open_mode,
+            VideoOpenMode::Automatic
+        );
+        // A valid new value wins over a conflicting legacy value.
+        for (mode, legacy) in [
+            (VideoOpenMode::PausedPage, false),
+            (VideoOpenMode::PausedPage, true),
+            (VideoOpenMode::Deferred, true),
+            (VideoOpenMode::Automatic, false),
+        ] {
+            let stored = serde_json::json!({
+                "video_open_mode": mode,
+                "play_videos_automatically_when_opened": legacy
+            });
+            assert_eq!(settings_from_value(stored).video_open_mode, mode);
+        }
+        // An invalid new value falls back to the legacy boolean, then default.
+        assert_eq!(
+            settings_from_value(serde_json::json!({
+                "video_open_mode": "bogus",
+                "play_videos_automatically_when_opened": false
+            })).video_open_mode,
+            VideoOpenMode::Deferred
+        );
+        assert_eq!(
+            settings_from_value(serde_json::json!({"video_open_mode": "bogus"})).video_open_mode,
+            VideoOpenMode::Automatic
+        );
+        // The legacy database value may be stored as a JSON string; load_settings
+        // unwraps it before settings_from_value.
+        let db_legacy = stored_settings_value(serde_json::json!(
+            r#"{"play_videos_automatically_when_opened": false}"#
+        ));
+        assert_eq!(settings_from_value(db_legacy).video_open_mode, VideoOpenMode::Deferred);
+        // Direct serde deserialization of an old settings file also keeps the choice.
+        let direct: Settings = serde_json::from_str(r#"{"play_videos_automatically_when_opened":false}"#).unwrap();
+        assert_eq!(direct.video_open_mode, VideoOpenMode::Deferred);
+    }
+
+    #[test]
+    fn video_open_mode_migration_survives_malformed_neighboring_fields() {
+        let legacy = settings_from_value(serde_json::json!({
+            "always_restore_previous_session": "true",
+            "default_quality": "high",
+            "hide_shorts": true,
+            "play_videos_automatically_when_opened": false,
+        }));
+        assert!(!legacy.always_restore_previous_session);
+        assert_eq!(legacy.default_quality, Settings::default().default_quality);
+        assert!(legacy.hide_shorts);
+        assert_eq!(legacy.video_open_mode, VideoOpenMode::Deferred);
+
+        let explicit = settings_from_value(serde_json::json!({
+            "video_open_mode": "paused-page",
+            "always_restore_previous_session": "not-a-bool",
+            "blocked_keywords": ["keep me"],
+        }));
+        assert_eq!(explicit.video_open_mode, VideoOpenMode::PausedPage);
+        assert!(!explicit.always_restore_previous_session);
+        assert_eq!(explicit.blocked_keywords, vec!["keep me".to_string()]);
+    }
+
+    #[test]
+    fn video_open_mode_stays_independent_of_autoplay_next() {
+        for mode in [VideoOpenMode::Automatic, VideoOpenMode::PausedPage, VideoOpenMode::Deferred] {
+            for autoplay_next in [false, true] {
+                let settings = Settings { video_open_mode: mode, autoplay_next, ..Settings::default() };
+                let restored = settings_from_value(serde_json::to_value(settings).unwrap());
+                assert_eq!(restored.video_open_mode, mode);
+                assert_eq!(restored.autoplay_next, autoplay_next);
+            }
+        }
         let stored = settings_from_value(serde_json::json!({
             "play_videos_automatically_when_opened": false,
-            "autoplay_next": false
+            "autoplay_next": true
         }));
-        assert!(!stored.play_videos_automatically_when_opened);
-        assert!(!stored.autoplay_next);
-        let stored_round_trip = settings_from_value(serde_json::to_value(Settings {
-            autoplay_next: false,
-            ..stored
-        }).unwrap());
-        assert!(!stored_round_trip.play_videos_automatically_when_opened);
-        assert!(!stored_round_trip.autoplay_next);
+        assert_eq!(stored.video_open_mode, VideoOpenMode::Deferred);
+        assert!(stored.autoplay_next);
     }
 
     #[test]
@@ -2069,7 +2221,7 @@ mod settings_tests {
             "play_videos_automatically_when_opened": false,
         }));
         assert!(!malformed.always_restore_previous_session);
-        assert!(!malformed.play_videos_automatically_when_opened);
+        assert_eq!(malformed.video_open_mode, VideoOpenMode::Deferred);
 
         for enabled in [false, true] {
             let settings = Settings { always_restore_previous_session: enabled, ..Settings::default() };

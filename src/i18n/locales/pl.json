@@ -171,8 +171,6 @@
   "Default speed": "Domyślna prędkość",
   "Remember speed per channel": "Pamiętaj prędkość dla każdego kanału",
   "Autoplay next video": "Automatycznie odtwarzaj następny film",
-  "Play videos automatically when opened": "Automatycznie odtwarzaj filmy po otwarciu",
-  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Gdy wyłączone, nowa karta wideo pokazuje miniaturę i czeka na Odtwórz",
   "Resume where you left off": "Wznawiaj od miejsca przerwania",
   "Loop videos by default": "Domyślnie zapętlaj filmy",
   "Read further ahead": "Read further ahead",
@@ -1053,5 +1051,10 @@
   "Couldn't load more notifications.": "Nie udało się wczytać kolejnych powiadomień.",
   "The inbox changed. Refresh to continue.": "Skrzynka odbiorcza się zmieniła. Odśwież stronę, aby kontynuować.",
   "No notifications": "Brak powiadomień",
-  "You're all caught up.": "Wszystko nadrobione."
+  "You're all caught up.": "Wszystko nadrobione.",
+  "When opening a video": "Przy otwieraniu filmu",
+  "Play right away, load the page paused, or wait until you press Play": "Odtwarzaj od razu, wczytaj stronę wstrzymaną lub czekaj na naciśnięcie Odtwórz",
+  "Play automatically": "Odtwarzaj automatycznie",
+  "Load video page without playing": "Wczytaj stronę filmu bez odtwarzania",
+  "Load only when Play is pressed": "Wczytuj dopiero po naciśnięciu Odtwórz"
 }

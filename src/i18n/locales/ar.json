@@ -171,8 +171,6 @@
   "Default speed": "السرعة الافتراضية",
   "Remember speed per channel": "تذكّر السرعة لكل قناة",
   "Autoplay next video": "تشغيل الفيديو التالي تلقائياً",
-  "Play videos automatically when opened": "تشغيل الفيديوهات تلقائياً عند فتحها",
-  "When off, a newly opened video tab shows its thumbnail and waits for Play": "عند الإيقاف، يعرض تبويب الفيديو الجديد صورته المصغرة وينتظر الضغط على تشغيل",
   "Resume where you left off": "المتابعة من حيث توقفت",
   "Loop videos by default": "تكرار الفيديوهات افتراضياً",
   "Read further ahead": "Read further ahead",
@@ -1053,5 +1051,10 @@
   "Couldn't load more notifications.": "تعذّر تحميل المزيد من الإشعارات.",
   "The inbox changed. Refresh to continue.": "تغيّر صندوق الوارد. حدّث الصفحة للمتابعة.",
   "No notifications": "لا توجد إشعارات",
-  "You're all caught up.": "لقد اطّلعت على كل شيء."
+  "You're all caught up.": "لقد اطّلعت على كل شيء.",
+  "When opening a video": "عند فتح فيديو",
+  "Play right away, load the page paused, or wait until you press Play": "شغّل فوراً، أو حمّل الصفحة متوقفة، أو انتظر حتى تضغط تشغيل",
+  "Play automatically": "تشغيل تلقائي",
+  "Load video page without playing": "تحميل صفحة الفيديو دون تشغيل",
+  "Load only when Play is pressed": "التحميل فقط عند الضغط على تشغيل"
 }

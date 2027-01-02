@@ -36,6 +36,16 @@ pub enum PlayerEvent {
     Feedback,
 }
 
+/// Restored-descriptor launch policy carried across shared displacement and
+/// independent-engine eviction (#159).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RestoredLaunchPolicy {
+    /// Raw restored offset still awaiting duration resolution/clamping, if any.
+    pub(crate) restored_start: Option<f64>,
+    /// Near-end playback must hold at Replay instead of auto-advancing.
+    pub(crate) replay_at_end: bool,
+}
+
 /// What a key (or a click on the video) just did, shown over the video the way
 /// youtube.com does (see `view::feedback_layers`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -347,11 +357,38 @@ pub struct Player {
     restored_replay_at_end: bool,
     /// Raw restored launch offset awaiting duration resolution/clamping.
     restored_start: Option<f64>,
+    /// This load originated from a restored descriptor and carries its launch
+    /// policy across shared displacement / independent-engine eviction (#159).
+    restored_launch: bool,
+    /// This load started paused for a prepared page or restored/evicted tab (#159);
+    /// its authoritative position stays in `prepared_position` until playback runs.
+    prepared_load: bool,
+    /// Launch/resume position of a prepared load, including an explicit zero.
+    /// `None` means the route/ledger policy still decides (for example while an
+    /// ordinary resume has not resolved yet or a live stream has no position).
+    prepared_position: Option<f64>,
+    /// The prepared load is still sitting where it was prepared and no explicit
+    /// Play has released it. Progress, ledger checkpoints, remote reporting and
+    /// SponsorBlock side effects stay dormant while this is true.
+    prepared_paused: bool,
+    /// Unavailable playlist continuation retained while a prepared paused page
+    /// waits for explicit Play, then consumed to schedule the delayed skip.
+    unavailable_skip: UnavailableSkipState,
+    watch_launch: Option<WatchLaunch>,
+    /// Launch offset for the current load's in-flight stream lookup. A same-video
+    /// paused takeover or explicit prepared seek updates it so a still-pending
+    /// metadata callback resolves the latest authoritative position instead of the
+    /// outgoing tab's captured start (#159).
+    pending_start: Option<f64>,
     /// Stable identity for local-ledger checkpoint ownership arbitration.
     checkpoint_owner: u64,
     /// Ledger updated_at baseline/reference from this owner's last claim or write;
     /// older/unchanged positions are ignored by paused-resume reconciliation.
     checkpoint_baseline: Option<i64>,
+    /// Test-only guard so headless player regressions exercise transport and
+    /// timers without loading libmpv or fetching network media.
+    #[cfg(test)]
+    test_disable_engine: bool,
 }
 
 static NEXT_CHECKPOINT_OWNER: AtomicU64 = AtomicU64::new(1);
@@ -609,8 +646,17 @@ impl Player {
             show_stats: false,
             restored_replay_at_end: false,
             restored_start: None,
+            restored_launch: false,
+            prepared_load: false,
+            prepared_position: None,
+            prepared_paused: false,
+            unavailable_skip: UnavailableSkipState::default(),
+            watch_launch: None,
+            pending_start: None,
             checkpoint_owner: NEXT_CHECKPOINT_OWNER.fetch_add(1, AtomicOrdering::Relaxed),
             checkpoint_baseline: None,
+            #[cfg(test)]
+            test_disable_engine: false,
         }
         .with_cx(cx)
     }
@@ -772,6 +818,10 @@ impl Player {
     }
 
     fn ensure_mpv(&mut self, cx: &mut Context<Self>) -> Option<Arc<Mpv>> {
+        #[cfg(test)]
+        if self.test_disable_engine {
+            return None;
+        }
         if let Some(m) = &self.mpv {
             return Some(m.clone());
         }
@@ -942,7 +992,12 @@ impl Player {
             m.set_flag("mute", self.muted || self.muted_by_sb);
             m.set_f64("speed", self.speed);
             if self.video.is_some() {
-                self.load_current(Some(self.time), true, cx);
+                let position = if self.prepared_load {
+                    self.prepared_position
+                } else {
+                    Some(self.time)
+                };
+                self.load_current(position, true, cx);
             }
         }
         toast(
@@ -1053,7 +1108,13 @@ impl Player {
                 self.frame_progress = None;
                 self.stale_recovery_tried = false;
                 let seek_completed = self.seeking;
-                if !self.loading && !self.buffering && self.error.is_none() && self.streams.is_some() {
+                if !self.loading
+                    && !self.buffering
+                    && self.error.is_none()
+                    && self.streams.is_some()
+                    && !self.prepared_paused
+                    && !(self.prepared_load && self.paused)
+                {
                     if let Some((action, started)) = self.playback_timing.take() {
                         eprintln!("[player] {action} to playback restart: {} ms", started.elapsed().as_millis());
                     }
@@ -1130,8 +1191,10 @@ impl Player {
                         // A pause property event from the outgoing file can still be
                         // queued while the next load is starting. The new load's
                         // initial pause was already chosen by play/play_paused.
-                        if !self.loading {
-                            self.update_paused(b);
+                        // A stale unpause event must also not release a prepared page
+                        // before explicit Play.
+                        if !self.loading && !(self.prepared_paused && !b) {
+                            self.update_paused(b, cx);
                             self.frame_progress = None;
                         }
                     }
@@ -1219,6 +1282,16 @@ impl Player {
         let position = self.mpv.as_ref().and_then(|mpv| mpv.get_f64("time-pos")).unwrap_or(self.time);
         // a live stream has no start to loop back to (youtube.com offers no Loop there)
         let looping = self.loop_video && !live;
+        if self.prepared_paused {
+            // A prepared paused page that reaches its end (for example a restored
+            // near-end Replay) holds there without auto-advancing, reporting or
+            // releasing playback until explicit Play.
+            self.eof = true;
+            self.time = position;
+            self.sync_idle(cx);
+            cx.notify();
+            return;
+        }
         if live && self.live_rejoins < 5 {
             // A live HLS playlist can stop refreshing mid-stream (the URL
             // expired, a reload failed) and mpv reports the end. Ask YouTube
@@ -1271,13 +1344,97 @@ impl Player {
     /// A removed or private video doesn't hold up the rest of the queue: its message
     /// shows for a moment, then the next one plays.
     fn skip_unavailable(&mut self, cx: &mut Context<Self>) {
-        let Some(pos) = self.queue_pos.filter(|p| p + 1 < self.queue.len()) else { return };
-        let serial = self.load_serial;
+        self.unavailable_skip.failed = true;
+        // Record the failed load and entry even when it has no successor or queue
+        // position yet: a direct playlist watch link can finish its stream lookup
+        // before watch details initializes the queue, and playlist pagination can
+        // append a successor while a prepared paused page waits. The successor is
+        // resolved against the live queue when the timer fires (#159).
+        let candidate = self.video.as_ref().map(|current| {
+            let bound = self
+                .queue_pos
+                .and_then(|pos| self.queue.get(pos))
+                .is_some_and(|entry| entry.id == current.id);
+            UnavailableSkip {
+                serial: self.load_serial,
+                queue_serial: self.queue_serial,
+                entry: current.id.clone(),
+                awaiting_queue: !bound,
+            }
+        });
+        // An unplayed prepared paused page retains the continuation until explicit
+        // Play releases the prepared pause; no timer runs before that (#159).
+        if let Some(skip) = self.unavailable_skip.on_unavailable(candidate, self.prepared_paused) {
+            self.schedule_unavailable_skip(UNAVAILABLE_SKIP_DELAY, skip, cx);
+        }
+    }
+
+    /// Lets this load's own watch-details playlist response establish the queue
+    /// association for an unavailable failure that happened before the queue
+    /// existed (#159). Unrelated queue or load replacement leaves the retained
+    /// failure stale instead of binding it to the replacement queue.
+    pub(crate) fn on_playlist_queue_merged(
+        &mut self,
+        entry: &str,
+        queue_serial_before: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let current_video = self.video.as_ref().map(|v| v.id.clone());
+        let queue_entry = self
+            .queue_pos
+            .and_then(|pos| self.queue.get(pos))
+            .map(|v| v.id.clone());
+        let Some(skip) = self.unavailable_skip.on_playlist_queue(
+            self.load_serial,
+            queue_serial_before,
+            self.queue_serial,
+            entry,
+            current_video.as_deref(),
+            queue_entry.as_deref(),
+            self.prepared_paused,
+        ) else {
+            return;
+        };
+        // Explicit Play already released the prepared pause (or this was an
+        // ordinary open): schedule the delayed continuation now. While still
+        // paused the bound continuation stays pending for explicit Play.
+        if self.error.is_some()
+            && unavailable_skip_position(
+                self.load_serial,
+                self.queue_serial,
+                self.video.as_ref().map(|v| v.id.as_str()),
+                &self.queue,
+                self.queue_pos,
+                &skip,
+                true,
+                self.prepared_paused,
+            )
+            .is_some()
+        {
+            self.schedule_unavailable_skip(UNAVAILABLE_SKIP_DELAY, skip, cx);
+        }
+    }
+
+    fn schedule_unavailable_skip(&mut self, delay: Duration, skip: UnavailableSkip, cx: &mut Context<Self>) {
+        let launch = self.unavailable_skip.launch;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(3)).await;
+            cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |p, cx| {
-                if p.load_serial == serial && p.queue_pos == Some(pos) && p.error.is_some() {
-                    p.play_queue_index(pos + 1, cx);
+                if p.unavailable_skip.launch != launch {
+                    return;
+                }
+                let successor = unavailable_skip_successor(
+                    p.load_serial,
+                    p.queue_serial,
+                    p.video.as_ref().map(|v| v.id.as_str()),
+                    &p.queue,
+                    p.queue_pos,
+                    &skip,
+                    p.error.is_some(),
+                    p.prepared_paused,
+                );
+                if let Some(next) = successor {
+                    p.play_queue_index(next, cx);
                 }
             });
         })
@@ -1407,6 +1564,15 @@ impl Player {
         cx.notify();
     }
 
+    pub(crate) fn detach_watch_queue(&mut self, cx: &mut Context<Self>) {
+        self.unavailable_skip.pending = None;
+        if !self.queue.is_empty() {
+            // Bump the queue generation so delayed skips and playlist pagination
+            // scheduled under its old ownership cannot affect standalone playback.
+            self.clear_queue(cx);
+        }
+    }
+
     /// Drops watched videos (90% played, see `store::is_watched`) from the
     /// queue, keeping the one that is playing. Returns how many were removed.
     pub fn remove_watched(&mut self, watched: &HashSet<String>, cx: &mut Context<Self>) -> usize {
@@ -1453,6 +1619,10 @@ impl Player {
         self.queue_scroll_y = None;
         cx.emit(PlayerEvent::QueueChanged);
         cx.notify();
+    }
+
+    pub(crate) fn queue_serial(&self) -> u64 {
+        self.queue_serial
     }
 
     pub fn save_queue_scroll(&mut self, y: Pixels) {
@@ -1510,6 +1680,11 @@ impl Player {
     }
 
     fn on_time(&mut self, cx: &mut Context<Self>) {
+        // A prepared paused page is open, but the viewer has not pressed Play yet:
+        // do not advance history/ledger checkpoints, remote reports or SponsorBlock.
+        if self.prepared_paused {
+            return;
+        }
         let t = self.time;
         if !self.loading && !self.paused && !self.buffering && !self.eof {
             if self.live_rejoins > 0 && self.streams_fetched_at.is_some_and(|st| st.elapsed() >= Duration::from_secs(30)) {
@@ -1617,13 +1792,26 @@ impl Player {
     }
 
     pub(crate) fn save_progress(&mut self, force: bool) {
-        if let Some(v) = &self.video {
-            if self.time > 0.0 || (force && (self.playback_ready || self.last_progress_save > 0.0 || self.eof)) {
-                // the periodic save goes to a background thread; a forced one (switching
-                // videos, the end, quitting) is written before going on
-                store::history_progress_queued(&v.id, self.time, self.duration, force);
-                self.last_progress_save = self.time;
-            }
+        // Opening a paused page records the watch-history entry in `history_add`,
+        // but must not write playback progress or the ledger before explicit Play:
+        // doing so could replace an existing resume position with 0 or a timestamp.
+        if self.prepared_paused {
+            return;
+        }
+        let write = progress_write_allowed(
+            self.prepared_paused,
+            self.time,
+            force,
+            self.playback_ready,
+            self.last_progress_save,
+            self.eof,
+            self.prepared_load,
+        );
+        if write && let Some(v) = &self.video {
+            // the periodic save goes to a background thread; a forced one (switching
+            // videos, the end, quitting) is written before going on
+            store::history_progress_queued(&v.id, self.time, self.duration, force);
+            self.last_progress_save = self.time;
         }
         self.checkpoint_session_position(force);
     }
@@ -1659,7 +1847,11 @@ impl Player {
         if video_id.is_empty() || !self.time.is_finite() || self.time < 0.0 {
             return;
         }
-        let trusted = self.playback_ready || self.eof || (force && self.time > 0.0 && self.error.is_none());
+        let trusted = self.playback_ready
+            || self.eof
+            || (force
+                && (self.time > 0.0 || (self.prepared_load && !self.prepared_paused))
+                && self.error.is_none());
         if !trusted || (self.loading && !self.eof) {
             return;
         }
@@ -1688,6 +1880,11 @@ impl Player {
 
     /// Starts playing a video. Fetches streams, SponsorBlock segments and resumes progress.
     fn set_playback_ready(&mut self, ready: bool, cx: &mut Context<Self>) {
+        if ready {
+            // Playback has actually started; the live clock is now authoritative.
+            self.prepared_load = false;
+            self.prepared_position = None;
+        }
         if self.playback_ready != ready {
             self.playback_ready = ready;
             if !ready && self.foreground {
@@ -1697,30 +1894,214 @@ impl Player {
         }
     }
 
+    /// Position a displaced/evicted tab should restore. Prepared paused pages keep
+    /// their launch/resume position (including an explicit zero) while unresolved
+    /// ones return `None` so the route timestamp or restored ledger policy applies;
+    /// ordinary playback keeps its historical raw clock value.
+    pub(crate) fn tab_playback_position(&self) -> Option<f64> {
+        tab_position_for(self.video.is_some(), self.prepared_load, self.prepared_position, self.time)
+    }
+
+    /// Whether a displaced/evicted tab is still an unplayed prepared paused page.
+    pub(crate) fn tab_prepared_paused(&self) -> bool {
+        self.prepared_paused
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_engine_for_test(&mut self) {
+        self.test_disable_engine = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_unavailable_for_test(&mut self, cx: &mut Context<Self>) {
+        self.error = Some("Video unavailable".into());
+        self.skip_unavailable(cx);
+    }
+
+    /// Restored launch policy a displaced/evicted restored tab must carry back.
+    pub(crate) fn tab_restored_policy(&self) -> Option<RestoredLaunchPolicy> {
+        restored_policy_for(self.restored_launch, self.restored_start, self.restored_replay_at_end)
+    }
+
     /// Explicit Play from a restored/playlist descriptor. `start` is always passed
     /// through so the legacy near-start/end resume filter and history fallback are
     /// never consulted for restored playback. `replay_at_end` holds near-end playback
     /// for Replay rather than auto-advancing.
     pub fn play_restored(&mut self, video: VideoItem, start: Option<f64>, replay_at_end: bool, cx: &mut Context<Self>) {
-        self.play(video, start, cx);
-        self.restored_start = start;
-        self.restored_replay_at_end = replay_at_end;
+        let policy = RestoredLaunchPolicy { restored_start: start, replay_at_end };
+        self.play_with_options(video, start, false, false, Some(policy), cx);
     }
 
-    /// Ordinary resume of a displaced tab that was paused when it was left: the
-    /// initial pause is passed into the first loadfile so the outgoing file is
-    /// never unpaused and the returned video never starts and then pauses.
+    /// Restored-tab launch into the prepared paused state (#159): keeps ledger
+    /// clamping/near-end Replay semantics while passing `pause=yes` to the first
+    /// loadfile and never starting playback.
+    pub(crate) fn play_restored_paused(
+        &mut self,
+        video: VideoItem,
+        start: Option<f64>,
+        replay_at_end: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let policy = RestoredLaunchPolicy { restored_start: start, replay_at_end };
+        self.play_with_options(video, start, true, true, Some(policy), cx);
+    }
+
+    /// Ordinary resume of a displaced tab that was paused when it was left, or a
+    /// paused-page open (#159): the initial pause is passed into the first loadfile
+    /// so the outgoing file is never unpaused and the returned video never starts
+    /// and then pauses.
     pub(crate) fn play_paused(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
-        self.play_with_pause(video, start, true, cx);
+        self.play_with_options(video, start, true, true, None, cx);
+    }
+
+    /// Reload a displaced/evicted tab with its carried launch state. An ordinary
+    /// already-played paused tab reloads paused without the dormant prepared-page
+    /// suppression; a restored tab keeps its raw clamp/Replay policy while the
+    /// preserved route position (including explicit zero) stays authoritative.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn play_resumed(
+        &mut self,
+        video: VideoItem,
+        start: Option<f64>,
+        initial_pause: bool,
+        prepared_paused: bool,
+        restored: Option<RestoredLaunchPolicy>,
+        cx: &mut Context<Self>,
+    ) {
+        self.play_with_options(video, start, initial_pause, prepared_paused, restored, cx);
+    }
+
+    /// Takes over an already-loaded same-video shared engine for a fresh paused
+    /// page (#159). The incoming page gets its own dormant prepared launch state
+    /// instead of inheriting the outgoing tab's EOF/Replay and progress policy.
+    /// The outgoing tab's remote playback reporter is retired and replaced with a
+    /// fresh dormant one so B's takeover pause/seek stay silent until B plays.
+    pub(crate) fn prepare_reused_paused_page(&mut self, start: Option<f64>, cx: &mut Context<Self>) {
+        let outgoing_report_started = self
+            .history_report
+            .as_ref()
+            .is_some_and(crate::api::web::PlaybackReport::is_started);
+        match reused_report_retirement(outgoing_report_started) {
+            ReusedReportRetirement::FinalPing => self.finish_playback_history(),
+            ReusedReportRetirement::DropDormant => {
+                // Drop the unstarted report first so finish_playback_history cannot
+                // emit a final ping, while still persisting local progress.
+                self.history_report = None;
+                self.finish_playback_history();
+            }
+        }
+        let effective_start = reused_paused_position(
+            start,
+            self.streams.is_some(),
+            self.prepared_load,
+            self.prepared_position,
+            self.time,
+        );
+        initialize_reused_paused_page(
+            &mut self.eof,
+            &mut self.prepared_load,
+            &mut self.prepared_position,
+            &mut self.pending_start,
+            &mut self.prepared_paused,
+            &mut self.restored_start,
+            &mut self.restored_replay_at_end,
+            &mut self.restored_launch,
+            effective_start,
+        );
+        self.history_report = self
+            .video
+            .as_ref()
+            .and_then(|v| crate::api::web::PlaybackReport::new(v.id.clone(), self.load_serial));
+        if !self.paused {
+            self.set_paused(true, cx);
+        }
+        if let Some(t) = start {
+            self.seek_to(t);
+        }
+        self.sync_idle(cx);
+        cx.notify();
+    }
+
+    /// A same-video page may reuse the media lookup (even its failure), but its
+    /// playlist response and delayed continuation belong to the new watch launch.
+    pub(crate) fn claim_watch_page(
+        &mut self,
+        page: EntityId,
+        playlist: Option<&str>,
+        local_queue: Option<&[VideoItem]>,
+        reused: bool,
+        queue_open: WatchQueueOpen,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(video) = self.video.as_ref().map(|video| video.id.clone()) else { return };
+        let previous = self.watch_launch.replace(WatchLaunch {
+            page,
+            video: video.clone(),
+            playlist: playlist.map(str::to_owned),
+        });
+        if !reused
+            || previous.as_ref().is_some_and(|old| {
+                old.page == page || (queue_open == WatchQueueOpen::FollowPlayer && old.video != video)
+            })
+        {
+            return;
+        }
+        self.unavailable_skip.launch += 1;
+        self.unavailable_skip.pending = None;
+        let playlist_changed = previous.as_ref().is_some_and(|old| old.playlist.as_deref() != playlist);
+        // A standalone route cannot identify the outgoing queue by playlist ID.
+        // Shuffled playlists have no list parameter, and a restored queue may
+        // no longer carry its shuffle flag. Keep anonymous queues only when
+        // following the player or starting an explicitly installed queue.
+        let anonymous_queue = playlist.is_none() && !self.queue.is_empty();
+        if queue_open == WatchQueueOpen::Route && (playlist_changed || anonymous_queue) {
+            if let Some(items) = local_queue {
+                self.replace_queue(items.to_vec(), items.iter().position(|v| v.id == video));
+            } else {
+                self.reset_queue();
+            }
+        }
+        if self.unavailable_skip.failed && self.error.is_some() {
+            // Associate a fresh continuation against the destination's queue,
+            // or wait for its own playlist response if the queue is still empty.
+            self.skip_unavailable(cx);
+        }
+        if queue_open == WatchQueueOpen::PlaylistPlay && (self.paused || self.prepared_paused || self.eof) {
+            // Playlist Play installed the destination queue before navigation.
+            // Release the pause after adopting the failure so any delayed skip
+            // belongs to the new queue.
+            if self.eof {
+                self.toggle_pause(cx);
+            } else {
+                self.set_paused(false, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn owns_watch_page(&self, page: EntityId) -> bool {
+        self.watch_launch.as_ref().is_some_and(|launch| launch.page == page)
     }
 
     pub fn play(&mut self, video: VideoItem, start: Option<f64>, cx: &mut Context<Self>) {
-        self.play_with_pause(video, start, false, cx);
+        self.play_with_options(video, start, false, false, None, cx);
     }
 
-    fn play_with_pause(&mut self, video: VideoItem, start: Option<f64>, initial_pause: bool, cx: &mut Context<Self>) {
-        self.restored_replay_at_end = false;
-        self.restored_start = None;
+    fn play_with_options(
+        &mut self,
+        video: VideoItem,
+        start: Option<f64>,
+        initial_pause: bool,
+        prepared_paused: bool,
+        restored: Option<RestoredLaunchPolicy>,
+        cx: &mut Context<Self>,
+    ) {
+        self.unavailable_skip.clear();
+        let launch = LaunchState::for_load(start, initial_pause, prepared_paused, restored);
+        self.restored_replay_at_end = launch.restored_replay_at_end;
+        self.restored_start = launch.restored_start;
+        self.restored_launch = launch.restored_launch;
+        self.pending_start = start;
         self.rotation = rotation_for_video(self.video.as_ref().map(|current| current.id.as_str()), &video.id, self.rotation);
         self.remember_played(&video);
         self.autoplay_next = None;
@@ -1731,11 +2112,15 @@ impl Player {
         self.save_progress(true);
         self.finish_playback_history();
         self.release_checkpoint_owner();
+        let pause_plan = PausePlan::for_load(initial_pause);
+        self.prepared_load = launch.prepared_load;
+        self.prepared_paused = launch.prepared_paused;
+        self.prepared_position = launch.prepared_position;
         let Some(mpv) = self.ensure_mpv(cx) else {
             self.video = Some(video);
             self.claim_checkpoint_owner(self.foreground);
             if initial_pause {
-                self.update_paused(true);
+                self.update_paused(true, cx);
             }
             self.sync_idle(cx);
             cx.notify();
@@ -1753,14 +2138,14 @@ impl Player {
         self.video = Some(video.clone());
         self.claim_checkpoint_owner(self.foreground);
         self.loading = true;
-        if initial_pause {
-            // A paused return must not clear the outgoing file's pause flag; the
-            // new file gets `pause=yes` in its loadfile options as well.
-            self.update_paused(true);
-        } else {
+        if pause_plan.unpause_before_stop {
             // a new video starts playing; pausing it while it loads is kept
             mpv.set_flag("pause", false);
-            self.update_paused(false);
+            self.update_paused(false, cx);
+        } else {
+            // A paused return must not clear the outgoing file's pause flag; the
+            // new file gets `pause=yes` in its loadfile options as well.
+            self.update_paused(true, cx);
         }
         self.error = None;
         self.time = 0.0;
@@ -1786,7 +2171,7 @@ impl Player {
             cx.drop_image(old, None);
         }
         let _ = mpv.command(&["stop"]);
-        if initial_pause {
+        if pause_plan.pause_after_stop {
             mpv.set_flag("pause", true);
         }
         self.apply_ab_loop();
@@ -1879,30 +2264,37 @@ impl Player {
                         // a live stream starts at the live edge, like youtube.com: never
                         // where an earlier visit left it, which is minutes or hours behind
                         let live = p.streams.as_ref().is_some_and(|i| i.is_live);
-                        let mut resume = if live {
-                            None
-                        } else {
-                            start.or_else(|| s.resume_playback.then(|| store::resume_position(&id)).flatten())
-                        };
-                        if live {
-                            p.restored_start = None;
-                            p.restored_replay_at_end = false;
-                        } else if let Some(raw_start) = p.restored_start.take() {
-                            // The real stream duration has now resolved: clamp restored
-                            // offsets (including stale-long rows without a stored duration)
-                            // and turn near-end results into held Replay.
-                            let resolved_duration = p
-                                .streams
-                                .as_ref()
-                                .map(|i| i.length_secs as f64)
-                                .filter(|d| d.is_finite() && *d > 0.0)
-                                .unwrap_or(p.duration);
-                            if resolved_duration.is_finite() && resolved_duration > 0.0 {
-                                p.duration = resolved_duration;
-                            }
-                            let (clamped, replay) = resolve_restored_start(Some(raw_start), resolved_duration, p.restored_replay_at_end);
-                            resume = clamped;
-                            p.restored_replay_at_end = replay;
+                        let stored_resume = (!live && s.resume_playback)
+                            .then(|| store::resume_position(&id))
+                            .flatten();
+                        let initial_resume = metadata_initial_resume(live, p.pending_start, stored_resume);
+                        // The real stream duration has now resolved: clamp restored
+                        // offsets (including stale-long rows without a stored duration)
+                        // and turn near-end results into held Replay.
+                        let resolved_duration = p
+                            .streams
+                            .as_ref()
+                            .map(|i| i.length_secs as f64)
+                            .filter(|d| d.is_finite() && *d > 0.0)
+                            .unwrap_or(p.duration);
+                        if !live && p.restored_start.is_some() && resolved_duration.is_finite() && resolved_duration > 0.0 {
+                            p.duration = resolved_duration;
+                        }
+                        let resume = resolve_metadata_resume(
+                            live,
+                            initial_resume,
+                            resolved_duration,
+                            &mut p.restored_start,
+                            &mut p.restored_replay_at_end,
+                            &mut p.restored_launch,
+                        );
+                        if p.prepared_load {
+                            p.prepared_position = if live {
+                                None
+                            } else {
+                                Some(resume.unwrap_or(0.0).max(0.0))
+                            };
+                            p.pending_start = p.prepared_position;
                         }
                         p.caption = if s.captions_enabled {
                             p.streams.as_ref().and_then(|i| pick_caption(i, &s.captions_lang))
@@ -1986,7 +2378,7 @@ impl Player {
                     Ok(info) if info.is_live && info.hls_url.is_some() => {
                         p.streams = Some(Arc::new(info));
                         p.streams_fetched_at = Some(Instant::now());
-                        p.load_current(resume, false, cx);
+                        p.load_current(resume, true, cx);
                     }
                     _ => {
                         // the broadcast ended: carry on as a finished video
@@ -2009,7 +2401,7 @@ impl Player {
         let Some(id) = self.video.as_ref().map(|v| v.id.clone()) else { return };
         streams::invalidate(&id);
         let serial = self.load_serial;
-        let resume = (self.time > 1.0).then_some(self.time);
+        let resume = retry_start_position(self.prepared_load, self.prepared_position, self.time, 1.0);
         cx.spawn(async move |this, cx| {
             let res = blocking(move || streams::ytdlp_streams(&id)).await;
             let _ = this.update(cx, |p, cx| {
@@ -2022,7 +2414,7 @@ impl Player {
                             p.storyboard = info.storyboard.clone();
                         }
                         p.streams = Some(Arc::new(info));
-                        p.load_current(resume, false, cx);
+                        p.load_current(resume, true, cx);
                     }
                     Err(e) => {
                         p.loading = false;
@@ -2048,6 +2440,12 @@ impl Player {
         self.frame_progress = None;
         self.fps = 0.0;
         self.set_playback_ready(false, cx);
+        if self.prepared_load {
+            if let Some(t) = start {
+                self.prepared_position = Some(t.max(0.0));
+                self.pending_start = self.prepared_position;
+            }
+        }
         let (Some(mpv), Some(info)) = (self.mpv.clone(), self.streams.clone()) else { return };
         if let Some(("open", started)) = self.playback_timing {
             eprintln!("[player] open to stream selection: {} ms ({})", started.elapsed().as_millis(), info.source);
@@ -2321,7 +2719,7 @@ impl Player {
             store::update_settings(|s| s.default_quality = q);
         }
         self.quality = q;
-        let t = self.time;
+        let t = self.prepared_position.unwrap_or(self.time);
         self.load_current(Some(t), true, cx);
     }
 
@@ -2330,7 +2728,7 @@ impl Player {
             return;
         }
         self.audio_track = lang;
-        let t = self.time;
+        let t = self.prepared_position.unwrap_or(self.time);
         self.load_current(Some(t), true, cx);
     }
 
@@ -2340,7 +2738,7 @@ impl Player {
         if let Some(old) = self.frame.take() {
             cx.drop_image(old, None);
         }
-        let t = self.time;
+        let t = self.prepared_position.unwrap_or(self.time);
         self.load_current(Some(t), true, cx);
     }
 
@@ -2458,7 +2856,7 @@ impl Player {
 
     // ───── transport controls ─────
 
-    pub fn toggle_pause(&mut self, cx: &mut App) {
+    pub fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         if self.eof {
             self.eof = false;
             self.restored_replay_at_end = false;
@@ -2473,7 +2871,7 @@ impl Player {
         self.set_paused(p, cx);
     }
 
-    pub fn set_paused(&mut self, p: bool, cx: &mut App) {
+    pub fn set_paused(&mut self, p: bool, cx: &mut Context<Self>) {
         if !p && store::settings_snapshot().resume_playback {
             if let Some(position) = self.updated_position_while_paused() {
                 self.seek_to(position);
@@ -2482,7 +2880,7 @@ impl Player {
         if let Some(m) = &self.mpv {
             m.set_flag("pause", p);
         }
-        self.update_paused(p);
+        self.update_paused(p, cx);
         self.sync_idle(cx);
     }
 
@@ -2515,7 +2913,12 @@ impl Player {
         (position.is_finite() && (position - self.last_progress_save).abs() >= 1.0).then_some(position)
     }
 
-    fn update_paused(&mut self, paused: bool) {
+    fn update_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        if !paused {
+            // Explicit Play (or mpv reporting playback) releases the prepared pause
+            // and schedules any unavailable-entry continuation that waited on it.
+            self.release_prepared_pause(cx);
+        }
         if self.paused == paused {
             return;
         }
@@ -2523,7 +2926,9 @@ impl Player {
         self.paused_since = paused.then(Instant::now);
         if !self.loading {
             if let Some(report) = &self.history_report {
-                report.progress(self.time, !paused, true);
+                if report_update_allowed(self.prepared_paused, report.is_started()) {
+                    report.progress(self.time, !paused, true);
+                }
             }
         }
         if paused && !self.loading {
@@ -2532,6 +2937,36 @@ impl Player {
         if !paused {
             // Preserve an intentional pause transition for restored/evicted tabs.
             self.checkpoint_session_position(true);
+        }
+        cx.notify();
+    }
+
+    fn release_prepared_pause(&mut self, cx: &mut Context<Self>) {
+        if !self.prepared_paused {
+            return;
+        }
+        let mut scheduled = None;
+        release_unavailable_on_play(
+            &mut self.unavailable_skip,
+            &mut self.prepared_paused,
+            |delay, skip| scheduled = Some((delay, skip)),
+        );
+        if let Some((delay, skip)) = scheduled
+            && unavailable_skip_position(
+                self.load_serial,
+                self.queue_serial,
+                self.video.as_ref().map(|v| v.id.as_str()),
+                &self.queue,
+                self.queue_pos,
+                &skip,
+                self.error.is_some(),
+                self.prepared_paused,
+            )
+            .is_some()
+        {
+            // The entry is still current; the timer resolves its live successor
+            // when it fires, so a later pagination append or queue move is honored.
+            self.schedule_unavailable_skip(delay, skip, cx);
         }
     }
 
@@ -2569,7 +3004,20 @@ impl Player {
             self.set_seek_cache_target((t < end).then_some((t, end)));
         }
         self.time = t;
-        if let Some(report) = &self.history_report {
+        if self.prepared_load {
+            self.prepared_position = Some(t);
+            self.pending_start = Some(t);
+        }
+        // An explicit position change supersedes any still-pending restored launch
+        // offset and its near-end Replay intent (#159).
+        supersede_restored_on_seek(
+            &mut self.restored_start,
+            &mut self.restored_replay_at_end,
+            &mut self.restored_launch,
+        );
+        if let Some(report) = &self.history_report
+            && report_update_allowed(self.prepared_paused, report.is_started())
+        {
             report.seek(t);
         }
         if let Some(m) = &self.mpv {
@@ -2746,7 +3194,7 @@ impl Player {
     }
 
     /// Press-and-hold: plays at 2x until `end_boost`, without touching the saved speed.
-    pub fn start_boost(&mut self, cx: &mut App) {
+    pub fn start_boost(&mut self, cx: &mut Context<Self>) {
         if self.boost.is_some() || self.video.is_none() {
             return;
         }
@@ -2847,9 +3295,13 @@ impl Player {
         self.stale_recovery_tried = true;
         let is_live = self.streams.as_ref().is_some_and(|s| s.is_live);
         let resume = if is_live {
-            (self.duration > 0.0 && self.duration - self.time > 20.0).then_some(self.time)
+            if self.prepared_load {
+                self.prepared_position
+            } else {
+                (self.duration > 0.0 && self.duration - self.time > 20.0).then_some(self.time)
+            }
         } else {
-            (self.time > 0.5).then_some(self.time)
+            retry_start_position(self.prepared_load, self.prepared_position, self.time, 0.5)
         };
         let serial = self.load_serial;
         streams::invalidate(&id);
@@ -2866,7 +3318,7 @@ impl Player {
                     Ok(info) => {
                         p.streams = Some(Arc::new(info));
                         p.streams_fetched_at = Some(Instant::now());
-                        p.load_current(resume, false, cx);
+                        p.load_current(resume, true, cx);
                     }
                     Err(e) => {
                         p.loading = false;
@@ -3043,7 +3495,14 @@ impl Player {
         self.set_playback_ready(false, cx);
         self.restored_replay_at_end = false;
         self.restored_start = None;
+        self.restored_launch = false;
         self.finish_playback_history();
+        self.prepared_load = false;
+        self.prepared_position = None;
+        self.prepared_paused = false;
+        self.unavailable_skip.clear();
+        self.watch_launch = None;
+        self.pending_start = None;
         self.release_checkpoint_owner();
         self.load_serial += 1;
         if let Some(m) = &self.mpv {
@@ -3681,6 +4140,389 @@ fn mpv_media_title_option(title: &str) -> String {
     format!("force-media-title=%{}%{title}", title.len())
 }
 
+/// Command ordering around the outgoing file's stop for the first load of a video.
+/// Paused opens leave the outgoing pause state untouched until after `stop`, then
+/// set it before `loadfile` (which also carries `pause=yes`); playing opens clear
+/// it before `stop`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PausePlan {
+    unpause_before_stop: bool,
+    pause_after_stop: bool,
+}
+
+impl PausePlan {
+    fn for_load(initial_pause: bool) -> Self {
+        if initial_pause {
+            Self { unpause_before_stop: false, pause_after_stop: true }
+        } else {
+            Self { unpause_before_stop: true, pause_after_stop: false }
+        }
+    }
+}
+
+/// Start position to retry/recover a prepared load with: preserve the prepared
+/// position (including explicit zero) instead of deriving it from a clock that
+/// may not have moved yet.
+fn retry_start_position(prepared_load: bool, prepared_position: Option<f64>, time: f64, threshold: f64) -> Option<f64> {
+    if prepared_load {
+        prepared_position
+    } else {
+        (time > threshold).then_some(time)
+    }
+}
+
+/// Position a displaced/evicted tab should save. A prepared paused load uses its
+/// launch/resume position and stays `None` while unresolved so the route
+/// timestamp or ledger policy still decides; ordinary playback keeps its clock.
+fn tab_position_for(has_video: bool, prepared_load: bool, prepared_position: Option<f64>, time: f64) -> Option<f64> {
+    if !has_video {
+        return None;
+    }
+    if prepared_load {
+        prepared_position
+    } else {
+        Some(time)
+    }
+}
+
+/// Launch/prepared state derived for a new load (#159). Kept pure so displacement,
+/// eviction, metadata-resolution and progress-dormancy policy are regression-testable.
+#[derive(Clone, Debug, PartialEq)]
+struct LaunchState {
+    prepared_load: bool,
+    prepared_position: Option<f64>,
+    prepared_paused: bool,
+    restored_start: Option<f64>,
+    restored_replay_at_end: bool,
+    restored_launch: bool,
+}
+
+impl LaunchState {
+    fn for_load(
+        start: Option<f64>,
+        initial_pause: bool,
+        prepared_paused: bool,
+        restored: Option<RestoredLaunchPolicy>,
+    ) -> Self {
+        Self {
+            prepared_load: initial_pause,
+            prepared_position: if initial_pause { start } else { None },
+            prepared_paused: initial_pause && prepared_paused,
+            restored_launch: restored.is_some(),
+            restored_start: restored.as_ref().and_then(|p| p.restored_start),
+            restored_replay_at_end: restored.as_ref().is_some_and(|p| p.replay_at_end),
+        }
+    }
+
+    #[cfg(test)]
+    fn restored_policy(&self) -> Option<RestoredLaunchPolicy> {
+        restored_policy_for(self.restored_launch, self.restored_start, self.restored_replay_at_end)
+    }
+}
+
+fn restored_policy_for(
+    restored_launch: bool,
+    restored_start: Option<f64>,
+    replay_at_end: bool,
+) -> Option<RestoredLaunchPolicy> {
+    restored_launch.then_some(RestoredLaunchPolicy { restored_start, replay_at_end })
+}
+
+/// Effective prepared position for a fresh same-video paused takeover (#159). An
+/// explicit takeover timestamp wins; otherwise once the shared engine has
+/// resolved its media, inherit its effective position (prepared launch offset or
+/// loaded clock) so displacement/return does not lose it. A still-unresolved
+/// lookup stays `None` so route timestamp or restored ledger policy decides.
+fn reused_paused_position(
+    start: Option<f64>,
+    media_resolved: bool,
+    prepared_load: bool,
+    prepared_position: Option<f64>,
+    time: f64,
+) -> Option<f64> {
+    if start.is_some() {
+        return start;
+    }
+    if !media_resolved {
+        return None;
+    }
+    if prepared_load {
+        prepared_position.or(Some(time))
+    } else {
+        Some(time)
+    }
+}
+
+/// Initializes launch state for a fresh paused page taking over an already-loaded
+/// same-video shared engine (#159). It starts with its own dormant prepared state
+/// and clears the outgoing tab's inherited EOF/Replay and progress policy.
+#[allow(clippy::too_many_arguments)]
+fn initialize_reused_paused_page(
+    eof: &mut bool,
+    prepared_load: &mut bool,
+    prepared_position: &mut Option<f64>,
+    pending_start: &mut Option<f64>,
+    prepared_paused: &mut bool,
+    restored_start: &mut Option<f64>,
+    restored_replay_at_end: &mut bool,
+    restored_launch: &mut bool,
+    start: Option<f64>,
+) {
+    let launch = LaunchState::for_load(start, true, true, None);
+    *eof = false;
+    *prepared_load = launch.prepared_load;
+    *prepared_position = launch.prepared_position;
+    *pending_start = start;
+    *prepared_paused = launch.prepared_paused;
+    *restored_start = launch.restored_start;
+    *restored_replay_at_end = launch.restored_replay_at_end;
+    *restored_launch = launch.restored_launch;
+}
+
+/// An explicit seek supersedes a still-pending restored launch offset and its
+/// near-end Replay intent so displacement/eviction cannot resurrect them (#159).
+fn supersede_restored_on_seek(
+    restored_start: &mut Option<f64>,
+    restored_replay_at_end: &mut bool,
+    restored_launch: &mut bool,
+) {
+    *restored_start = None;
+    *restored_replay_at_end = false;
+    *restored_launch = false;
+}
+
+/// Whether a progress save may write history/ledger data. Unplayed prepared pages
+/// stay dormant until explicit Play, while an ordinary already-played paused tab
+/// reloaded after displacement/eviction must persist paused seeks (including zero).
+fn progress_write_allowed(
+    prepared_paused: bool,
+    time: f64,
+    force: bool,
+    playback_ready: bool,
+    last_progress_save: f64,
+    eof: bool,
+    prepared_load: bool,
+) -> bool {
+    if prepared_paused {
+        return false;
+    }
+    time > 0.0 || (force && (playback_ready || last_progress_save > 0.0 || eof || prepared_load))
+}
+
+/// Whether remote playback reporting may emit a pause or seek update. An unplayed
+/// prepared paused page stays dormant even if a stale report is attached (#159).
+fn report_update_allowed(prepared_paused: bool, report_started: bool) -> bool {
+    report_started && !prepared_paused
+}
+
+/// How a fresh same-video paused takeover retires the outgoing tab's remote
+/// playback reporter (#159).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReusedReportRetirement {
+    /// The outgoing tab had already started reporting: finish it with a final ping.
+    FinalPing,
+    /// The outgoing report never started: drop it silently.
+    DropDormant,
+}
+
+fn reused_report_retirement(outgoing_started: bool) -> ReusedReportRetirement {
+    if outgoing_started {
+        ReusedReportRetirement::FinalPing
+    } else {
+        ReusedReportRetirement::DropDormant
+    }
+}
+
+const UNAVAILABLE_SKIP_DELAY: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchQueueOpen {
+    Route,
+    FollowPlayer,
+    PlaylistPlay,
+}
+
+struct WatchLaunch {
+    page: EntityId,
+    video: String,
+    playlist: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnavailableSkip {
+    /// The failed load (stream lookup) identity.
+    serial: u64,
+    /// The queue generation binding the failed entry; replacing the queue
+    /// invalidates the continuation, while appending or moving entries does not.
+    /// While `awaiting_queue` is true this is the generation observed at failure,
+    /// rejecting unrelated queue replacement before the playlist response binds.
+    queue_serial: u64,
+    /// The failed queue entry's video identity.
+    entry: String,
+    /// The stream lookup failed before this load's playlist response initialized
+    /// its queue position. That own response may establish the association once.
+    awaiting_queue: bool,
+}
+
+/// Tracks an unavailable playlist entry's delayed queue continuation (#159).
+/// An unplayed prepared paused page holds the continuation until explicit Play,
+/// so nothing advances or even schedules a timer prematurely.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct UnavailableSkipState {
+    pending: Option<UnavailableSkip>,
+    // The failed media can outlive a logical watch launch in shared-player mode.
+    failed: bool,
+    launch: u64,
+}
+
+impl UnavailableSkipState {
+    /// Records the unavailable entry. Returns a continuation to schedule now
+    /// when playback intent already exists, or `None` when the prepared pause
+    /// keeps it pending for explicit Play or the failed load still awaits its
+    /// own playlist response to establish the queue association.
+    fn on_unavailable(&mut self, skip: Option<UnavailableSkip>, prepared_paused: bool) -> Option<UnavailableSkip> {
+        self.pending = None;
+        let skip = skip?;
+        if prepared_paused || skip.awaiting_queue {
+            self.pending = Some(skip);
+            None
+        } else {
+            Some(skip)
+        }
+    }
+
+    /// Establishes the queue association for a failure recorded before queue
+    /// initialization, accepting only this load's own playlist response when the
+    /// load, failed entry and pre-response queue generation still match (#159).
+    /// Returns the bound continuation when playback intent already exists, or
+    /// leaves it pending for explicit Play; stale identities are invalidated.
+    #[allow(clippy::too_many_arguments)]
+    fn on_playlist_queue(
+        &mut self,
+        load_serial: u64,
+        queue_serial_before: u64,
+        queue_serial_after: u64,
+        entry: &str,
+        current_video: Option<&str>,
+        queue_entry: Option<&str>,
+        prepared_paused: bool,
+    ) -> Option<UnavailableSkip> {
+        let skip = self.pending.as_mut()?;
+        if !skip.awaiting_queue {
+            return None;
+        }
+        let bound = skip.serial == load_serial
+            && skip.queue_serial == queue_serial_before
+            && skip.entry == entry
+            && current_video == Some(entry)
+            && queue_entry == Some(entry);
+        if !bound {
+            self.pending = None;
+            return None;
+        }
+        skip.queue_serial = queue_serial_after;
+        skip.awaiting_queue = false;
+        if prepared_paused { None } else { self.pending.take() }
+    }
+
+    /// Releases the retained continuation on explicit Play so the delayed timer
+    /// is scheduled exactly once. An unbound failure stays retained until its
+    /// own playlist response can establish the queue association.
+    fn on_explicit_play(&mut self) -> Option<UnavailableSkip> {
+        if self.pending.as_ref().is_some_and(|skip| skip.awaiting_queue) {
+            return None;
+        }
+        self.pending.take()
+    }
+
+    fn clear(&mut self) {
+        self.pending = None;
+        self.failed = false;
+    }
+
+    #[cfg(test)]
+    fn pending(&self) -> Option<&UnavailableSkip> {
+        self.pending.as_ref()
+    }
+}
+
+/// Consumes a prepared-pause release on explicit Play, returning ownership of any
+/// retained unavailable-entry continuation to the scheduler callback. Shared by
+/// the real player and the regression test so scheduling cannot be bypassed.
+fn release_unavailable_on_play(
+    state: &mut UnavailableSkipState,
+    prepared_paused: &mut bool,
+    schedule: impl FnOnce(Duration, UnavailableSkip),
+) -> bool {
+    if !*prepared_paused {
+        return false;
+    }
+    *prepared_paused = false;
+    match state.on_explicit_play() {
+        Some(skip) => {
+            schedule(UNAVAILABLE_SKIP_DELAY, skip);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Resolves the live queue position of the failed entry for a pending
+/// unavailable-video continuation. The continuation is invalidated if the load,
+/// queue generation or queue entry has been replaced, or if the prepared pause
+/// has not yet been released (#159).
+#[allow(clippy::too_many_arguments)]
+fn unavailable_skip_position(
+    load_serial: u64,
+    queue_serial: u64,
+    current_video: Option<&str>,
+    queue: &[VideoItem],
+    queue_pos: Option<usize>,
+    skip: &UnavailableSkip,
+    has_error: bool,
+    prepared_paused: bool,
+) -> Option<usize> {
+    if load_serial != skip.serial
+        || skip.awaiting_queue
+        || queue_serial != skip.queue_serial
+        || !has_error
+        || prepared_paused
+        || current_video != Some(skip.entry.as_str())
+    {
+        return None;
+    }
+    let pos = queue_pos?;
+    (queue.get(pos).is_some_and(|v| v.id == skip.entry)).then_some(pos)
+}
+
+/// The queue index to play next for a delayed unavailable-entry continuation,
+/// or `None` when the continuation is stale or the failed entry has no successor
+/// in the live queue yet (#159).
+#[allow(clippy::too_many_arguments)]
+fn unavailable_skip_successor(
+    load_serial: u64,
+    queue_serial: u64,
+    current_video: Option<&str>,
+    queue: &[VideoItem],
+    queue_pos: Option<usize>,
+    skip: &UnavailableSkip,
+    has_error: bool,
+    prepared_paused: bool,
+) -> Option<usize> {
+    let pos = unavailable_skip_position(
+        load_serial,
+        queue_serial,
+        current_video,
+        queue,
+        queue_pos,
+        skip,
+        has_error,
+        prepared_paused,
+    )?;
+    let next = pos + 1;
+    (next < queue.len()).then_some(next)
+}
+
 /// Options passed to mpv's `loadfile`. `paused` is the initial pause state of
 /// this load, including paused tab returns, so a paused load never starts playing.
 fn loadfile_options(
@@ -3868,7 +4710,7 @@ mod media_title_tests {
 
 #[cfg(test)]
 mod loadfile_option_tests {
-    use super::loadfile_options;
+    use super::{PausePlan, loadfile_options, retry_start_position, tab_position_for};
 
     #[::core::prelude::v1::test]
     fn paused_first_load_passes_pause_yes_and_playing_load_passes_pause_no() {
@@ -3884,6 +4726,50 @@ mod loadfile_option_tests {
         assert!(playing.iter().any(|o| o == "pause=no"), "{playing:?}");
         assert!(playing.iter().any(|o| o == "start=12.5"), "{playing:?}");
         assert!(!playing.iter().any(|o| o == "pause=yes"), "{playing:?}");
+    }
+
+    #[::core::prelude::v1::test]
+    fn command_order_keeps_paused_loads_paused_and_playing_loads_unpaused() {
+        let paused = PausePlan::for_load(true);
+        assert!(!paused.unpause_before_stop, "paused open must not unpause the outgoing file first");
+        assert!(paused.pause_after_stop, "paused pause flag is set after stop and before loadfile");
+
+        let playing = PausePlan::for_load(false);
+        assert!(playing.unpause_before_stop);
+        assert!(!playing.pause_after_stop);
+    }
+
+    #[::core::prelude::v1::test]
+    fn retry_preserves_prepared_pause_and_position() {
+        // While a paused prepare is still loading/retrying, the start position is
+        // the chosen resume/deep-link position, including explicit zero.
+        let retry = retry_start_position(true, Some(42.0), 0.0, 1.0);
+        assert_eq!(retry, Some(42.0));
+        assert_eq!(retry_start_position(true, Some(0.0), 0.0, 1.0), Some(0.0));
+        assert_eq!(retry_start_position(true, None, 30.0, 1.0), None);
+        // Ordinary playback keeps the existing threshold behavior.
+        assert_eq!(retry_start_position(false, Some(99.0), 12.5, 1.0), Some(12.5));
+        assert_eq!(retry_start_position(false, None, 0.5, 1.0), None);
+        // The loadfile retry itself carries pause=yes and the preserved start.
+        let opts = loadfile_options(1.0, false, false, false, retry, true, None);
+        assert!(opts.iter().any(|o| o == "pause=yes"), "{opts:?}");
+        assert!(opts.iter().any(|o| o == "start=42"), "{opts:?}");
+        // An explicit Play pressed while loading clears self.paused, so the same
+        // retry path passes pause=no once the viewer asks for playback.
+        let playing = loadfile_options(1.0, false, false, false, retry, false, None);
+        assert!(playing.iter().any(|o| o == "pause=no"), "{playing:?}");
+    }
+
+    #[::core::prelude::v1::test]
+    fn displaced_tab_positions_keep_prepared_zero_and_unresolved_policy() {
+        assert_eq!(tab_position_for(false, true, Some(10.0), 0.0), None);
+        // Prepared page still resolving ordinary resume: leave the route/ledger policy.
+        assert_eq!(tab_position_for(true, true, None, 0.0), None);
+        // Prepared page with explicit zero/deep-link keeps that raw value.
+        assert_eq!(tab_position_for(true, true, Some(0.0), 0.0), Some(0.0));
+        assert_eq!(tab_position_for(true, true, Some(37.5), 0.0), Some(37.5));
+        // Ordinary playback keeps its historical raw clock including zero.
+        assert_eq!(tab_position_for(true, false, None, 0.0), Some(0.0));
     }
 }
 
@@ -3946,6 +4832,49 @@ fn clamp_seek(t: f64, duration: f64) -> f64 {
     } else {
         t.max(0.0)
     }
+}
+
+/// Initial resume offset for a resolved metadata callback. Uses the engine's
+/// latest launch start (updated by a same-video paused takeover or explicit
+/// prepared seek) rather than a value captured when an outgoing tab started the
+/// lookup (#159).
+fn metadata_initial_resume(live: bool, pending_start: Option<f64>, stored_resume: Option<f64>) -> Option<f64> {
+    if live {
+        None
+    } else {
+        pending_start.or(stored_resume)
+    }
+}
+
+/// Applies resolved stream metadata to a load's restored/prepared launch state.
+/// A live stream discards restored policy; a pending raw restored offset is
+/// clamped against the real duration (possibly becoming held Replay); otherwise
+/// the ordinary resume computed from the route/history stays in effect.
+fn resolve_metadata_resume(
+    live: bool,
+    initial_resume: Option<f64>,
+    resolved_duration: f64,
+    restored_start: &mut Option<f64>,
+    restored_replay_at_end: &mut bool,
+    restored_launch: &mut bool,
+) -> Option<f64> {
+    if live {
+        *restored_start = None;
+        *restored_replay_at_end = false;
+        *restored_launch = false;
+        return None;
+    }
+    if let Some(raw_start) = *restored_start {
+        let (clamped, replay) = resolve_restored_start(Some(raw_start), resolved_duration, *restored_replay_at_end);
+        // Keep the raw offset pending while the resolved duration is unusable so
+        // displacement/eviction before metadata resolves can still clamp it later.
+        if resolved_duration.is_finite() && resolved_duration > 0.0 {
+            *restored_start = None;
+            *restored_replay_at_end = replay;
+        }
+        return clamped;
+    }
+    initial_resume
 }
 
 /// Re-evaluates a restored launch offset against the real resolved duration.
@@ -4255,6 +5184,1153 @@ mod queue_and_caption_tests {
         assert_eq!(caption_pref("en-orig"), "en");
         assert_eq!(caption_pref("en-nP7-2PuUl7o"), "en");
         assert_eq!(caption_pref("pt-BR"), "pt");
+    }
+}
+
+#[cfg(test)]
+mod paused_page_restore_tests {
+    use super::{
+        LaunchState, RestoredLaunchPolicy, ReusedReportRetirement, UNAVAILABLE_SKIP_DELAY,
+        UnavailableSkip, UnavailableSkipState, initialize_reused_paused_page,
+        metadata_initial_resume, progress_write_allowed, release_unavailable_on_play,
+        report_update_allowed, resolve_metadata_resume, reused_paused_position,
+        reused_report_retirement, supersede_restored_on_seek, tab_position_for,
+        unavailable_skip_position, unavailable_skip_successor,
+    };
+    use crate::api::types::VideoItem;
+
+    #[test]
+    fn near_end_restored_paused_policy_survives_reactivation_and_blocks_autoplay_advance() {
+        // Restored near-end paused page prepared its Replay hold and raw policy.
+        let initial = LaunchState::for_load(
+            Some(30.0),
+            true,
+            true,
+            Some(RestoredLaunchPolicy { restored_start: Some(30.0), replay_at_end: true }),
+        );
+        assert!(initial.prepared_paused);
+        assert!(initial.restored_replay_at_end);
+        let carried = initial.restored_policy().expect("restored launch policy is captured");
+        assert_eq!(carried, RestoredLaunchPolicy { restored_start: Some(30.0), replay_at_end: true });
+
+        // Switching away/eviction and returning restores through the saved policy,
+        // preserving the prepared position and held-Replay flag instead of play_paused.
+        let returned = LaunchState::for_load(Some(30.0), true, true, Some(carried));
+        assert_eq!(returned.prepared_position, Some(30.0));
+        assert!(returned.restored_replay_at_end);
+        assert!(returned.prepared_paused);
+
+        // Explicit Play releases the prepared-pause dormancy but the restored
+        // near-end Replay policy must still hold instead of auto-advancing to Up next.
+        let mut after_play = returned.clone();
+        after_play.prepared_paused = false;
+        assert!(
+            after_play.restored_replay_at_end,
+            "autoplay-next must not advance a restored near-end page held for Replay"
+        );
+    }
+
+    #[test]
+    fn stale_long_restored_offset_is_reclamped_after_displacement_and_metadata_resolution() {
+        // Ledger row has no duration, so the restored paused page launches at raw 123s.
+        let initial = LaunchState::for_load(
+            Some(123.0),
+            true,
+            true,
+            Some(RestoredLaunchPolicy { restored_start: Some(123.0), replay_at_end: false }),
+        );
+        assert_eq!(initial.prepared_position, Some(123.0));
+        let carried = initial.restored_policy().unwrap();
+
+        // Displaced before metadata resolves, then returned with the carried policy.
+        let mut returned = LaunchState::for_load(Some(123.0), true, true, Some(carried));
+        let mut restored_start = returned.restored_start;
+        let mut replay_at_end = returned.restored_replay_at_end;
+        let mut restored_launch = returned.restored_launch;
+        let resume = resolve_metadata_resume(
+            false,
+            Some(123.0),
+            30.0,
+            &mut restored_start,
+            &mut replay_at_end,
+            &mut restored_launch,
+        );
+        assert_eq!(resume, Some(30.0), "stale-long offset clamps to the real duration");
+        assert_eq!((restored_start, replay_at_end), (None, true), "clamped end becomes held Replay");
+        returned.prepared_position = Some(resume.unwrap().max(0.0));
+        returned.restored_start = restored_start;
+        returned.restored_replay_at_end = replay_at_end;
+        returned.restored_launch = restored_launch;
+        assert_eq!(returned.prepared_position, Some(30.0));
+        assert_eq!(
+            returned.restored_policy(),
+            Some(RestoredLaunchPolicy { restored_start: None, replay_at_end: true })
+        );
+    }
+
+    #[test]
+    fn unknown_duration_keeps_restored_offset_pending_across_displacement_until_known_duration_clamps() {
+        // The ledger row has no duration yet, so the first metadata pass leaves
+        // the raw restored offset pending instead of consuming it unchanged.
+        let initial = LaunchState::for_load(
+            Some(123.0),
+            true,
+            true,
+            Some(RestoredLaunchPolicy { restored_start: Some(123.0), replay_at_end: false }),
+        );
+        let mut first = initial.clone();
+        let mut restored_start = first.restored_start;
+        let mut replay_at_end = first.restored_replay_at_end;
+        let mut restored_launch = first.restored_launch;
+        let resume = resolve_metadata_resume(
+            false,
+            Some(123.0),
+            0.0,
+            &mut restored_start,
+            &mut replay_at_end,
+            &mut restored_launch,
+        );
+        assert_eq!(resume, Some(123.0), "unknown duration returns the raw offset");
+        assert_eq!(restored_start, Some(123.0), "unknown duration must not consume the pending offset");
+        assert!(!replay_at_end, "unknown duration preserves the existing Replay flag");
+        first.prepared_position = Some(resume.unwrap().max(0.0));
+        first.restored_start = restored_start;
+        first.restored_replay_at_end = replay_at_end;
+        first.restored_launch = restored_launch;
+
+        // Displaced/evicted after that first load, the carried policy still holds
+        // the raw offset awaiting a real duration.
+        let carried = first.restored_policy().expect("raw restored offset stays pending");
+        assert_eq!(carried, RestoredLaunchPolicy { restored_start: Some(123.0), replay_at_end: false });
+
+        // Returning after metadata is available with a shorter duration clamps
+        // the stale offset and turns it into the held-Replay policy.
+        let mut returned = LaunchState::for_load(Some(123.0), true, true, Some(carried));
+        let mut restored_start = returned.restored_start;
+        let mut replay_at_end = returned.restored_replay_at_end;
+        let mut restored_launch = returned.restored_launch;
+        let resume = resolve_metadata_resume(
+            false,
+            Some(123.0),
+            30.0,
+            &mut restored_start,
+            &mut replay_at_end,
+            &mut restored_launch,
+        );
+        assert_eq!(resume, Some(30.0));
+        assert_eq!((restored_start, replay_at_end), (None, true));
+        returned.prepared_position = Some(resume.unwrap().max(0.0));
+        returned.restored_start = restored_start;
+        returned.restored_replay_at_end = replay_at_end;
+        returned.restored_launch = restored_launch;
+        assert_eq!(
+            returned.restored_policy(),
+            Some(RestoredLaunchPolicy { restored_start: None, replay_at_end: true })
+        );
+    }
+
+    #[test]
+    fn ordinary_paused_reload_persists_seeks_while_fresh_prepared_page_stays_dormant() {
+        // A fresh unplayed paused page suppresses progress/ledger writes even after seek.
+        let fresh = LaunchState::for_load(Some(42.0), true, true, None);
+        assert!(fresh.prepared_paused);
+        assert!(!progress_write_allowed(
+            fresh.prepared_paused,
+            42.0,
+            true,
+            false,
+            0.0,
+            false,
+            fresh.prepared_load,
+        ));
+
+        // An ordinary already-played paused tab reloaded after displacement/eviction
+        // is no longer a dormant prepared page; a paused seek persists on quit/close.
+        let resumed = LaunchState::for_load(Some(42.0), true, false, None);
+        assert!(!resumed.prepared_paused);
+        assert!(resumed.prepared_load);
+        assert!(progress_write_allowed(
+            resumed.prepared_paused,
+            42.0,
+            true,
+            false,
+            0.0,
+            false,
+            resumed.prepared_load,
+        ));
+        // Explicit-zero paused seek on that ordinary tab is also persisted.
+        assert!(progress_write_allowed(
+            resumed.prepared_paused,
+            0.0,
+            true,
+            false,
+            0.0,
+            false,
+            resumed.prepared_load,
+        ));
+    }
+
+    #[test]
+    fn restored_policy_preserves_explicit_zero_prepared_position() {
+        let zero = LaunchState::for_load(
+            Some(0.0),
+            true,
+            true,
+            Some(RestoredLaunchPolicy { restored_start: Some(0.0), replay_at_end: false }),
+        );
+        assert_eq!(zero.prepared_position, Some(0.0));
+        assert_eq!(
+            zero.restored_policy(),
+            Some(RestoredLaunchPolicy { restored_start: Some(0.0), replay_at_end: false })
+        );
+    }
+
+    #[test]
+    fn fresh_same_video_paused_page_does_not_inherit_previous_tabs_replay_or_progress_policy() {
+        use crate::ui::pages::watch::{WatchInitAction, watch_resume_init_action};
+
+        let take_over = |a: &LaunchState, mut eof: bool, start: Option<f64>| {
+            let mut b = a.clone();
+            let mut pending_start = None;
+            initialize_reused_paused_page(
+                &mut eof,
+                &mut b.prepared_load,
+                &mut b.prepared_position,
+                &mut pending_start,
+                &mut b.prepared_paused,
+                &mut b.restored_start,
+                &mut b.restored_replay_at_end,
+                &mut b.restored_launch,
+                start,
+            );
+            (b, eof)
+        };
+        let mid = Some(48.0);
+
+        // Tab B starts with NO saved state: only its fresh paused route timestamp
+        // selects EnsurePausedAndSeek even though shared tab A owns the video.
+        assert_eq!(
+            watch_resume_init_action(true, true, true, false),
+            WatchInitAction::EnsurePausedAndSeek
+        );
+        assert_eq!(watch_resume_init_action(true, true, false, false), WatchInitAction::EnsurePaused);
+
+        // Tab A was held at Replay: its EOF branch and restored near-end policy
+        // must not leak into fresh paused tab B.
+        let a_replay = LaunchState::for_load(
+            Some(30.0),
+            true,
+            false,
+            Some(RestoredLaunchPolicy { restored_start: None, replay_at_end: true }),
+        );
+        assert!(a_replay.restored_replay_at_end);
+        let (b, b_eof) = take_over(&a_replay, true, mid);
+        assert!(!b_eof, "fresh paused B must not inherit A's EOF Replay branch");
+        assert!(!b.restored_replay_at_end, "fresh paused B must not inherit A's held Replay policy");
+        assert_eq!(b.restored_policy(), None);
+        assert_eq!(b.prepared_position, mid);
+        assert!(b.prepared_load);
+        assert!(b.prepared_paused);
+        // Before first Play, B stays dormant even at its mid-video timestamp.
+        assert!(!progress_write_allowed(
+            b.prepared_paused,
+            48.0,
+            true,
+            false,
+            0.0,
+            false,
+            b.prepared_load,
+        ));
+        // Explicit Play (but no EOF Replay branch) starts at B's timestamp.
+        let mut after_play = b.clone();
+        after_play.prepared_paused = false;
+        assert_eq!(after_play.prepared_position, mid);
+        assert!(!after_play.restored_replay_at_end);
+        assert!(progress_write_allowed(
+            after_play.prepared_paused,
+            48.0,
+            true,
+            false,
+            0.0,
+            false,
+            after_play.prepared_load,
+        ));
+
+        // Tab A was ordinary playback without prepared_paused: fresh paused B
+        // must enable its own progress-dormant prepared policy.
+        let a_ordinary = LaunchState::for_load(None, false, false, None);
+        assert!(!a_ordinary.prepared_load);
+        assert!(!a_ordinary.prepared_paused);
+        let (b, b_eof) = take_over(&a_ordinary, false, mid);
+        assert!(!b_eof);
+        assert!(b.prepared_load);
+        assert!(b.prepared_paused);
+        assert_eq!(b.prepared_position, mid);
+        assert_eq!(b.restored_policy(), None);
+        assert!(!progress_write_allowed(
+            b.prepared_paused,
+            48.0,
+            true,
+            true,
+            0.0,
+            false,
+            b.prepared_load,
+        ));
+        // Switching away/back saves B's own state, not A's policy.
+        let saved_policy = b.restored_policy();
+        let saved_position = if b.prepared_load { b.prepared_position } else { Some(48.0) };
+        assert_eq!(saved_policy, None);
+        assert_eq!(saved_position, mid);
+        let reloaded = LaunchState::for_load(saved_position, true, true, saved_policy);
+        assert!(reloaded.prepared_paused);
+        assert_eq!(reloaded.prepared_position, mid);
+        assert_eq!(reloaded.restored_policy(), None);
+    }
+
+    #[test]
+    fn explicit_seek_supersedes_pending_restored_offset_and_replay_intent_across_displacement() {
+        // First metadata pass has no usable duration, leaving the raw restored
+        // offset and its Replay intent pending.
+        let mut initial = LaunchState::for_load(
+            Some(123.0),
+            true,
+            true,
+            Some(RestoredLaunchPolicy { restored_start: Some(123.0), replay_at_end: true }),
+        );
+        let resume = resolve_metadata_resume(
+            false,
+            Some(123.0),
+            0.0,
+            &mut initial.restored_start,
+            &mut initial.restored_replay_at_end,
+            &mut initial.restored_launch,
+        );
+        assert_eq!(resume, Some(123.0));
+        initial.prepared_position = Some(resume.unwrap().max(0.0));
+        assert_eq!(initial.restored_start, Some(123.0));
+        assert!(initial.restored_replay_at_end);
+        assert_eq!(
+            initial.restored_policy(),
+            Some(RestoredLaunchPolicy { restored_start: Some(123.0), replay_at_end: true })
+        );
+
+        // A later explicit seek updates prepared_position and supersedes the stale
+        // raw offset and Replay intent, as Player::seek does.
+        let seeked = 18.0;
+        initial.prepared_position = Some(seeked);
+        supersede_restored_on_seek(
+            &mut initial.restored_start,
+            &mut initial.restored_replay_at_end,
+            &mut initial.restored_launch,
+        );
+        assert_eq!(initial.restored_start, None);
+        assert!(!initial.restored_replay_at_end);
+        assert_eq!(initial.restored_policy(), None);
+
+        // Displacement/eviction carries the seeked prepared position and no policy.
+        let carried = initial.restored_policy();
+        let carried_start = if initial.prepared_load { initial.prepared_position } else { None };
+        assert_eq!(carried_start, Some(seeked));
+        assert_eq!(carried, None);
+
+        // Reload with a now-known shorter duration: the stale 123s offset would
+        // clamp to 30s and become held Replay, but the explicit seek wins with no
+        // Replay intent.
+        let mut returned = LaunchState::for_load(carried_start, true, true, carried);
+        let resume = resolve_metadata_resume(
+            false,
+            carried_start,
+            30.0,
+            &mut returned.restored_start,
+            &mut returned.restored_replay_at_end,
+            &mut returned.restored_launch,
+        );
+        assert_eq!(resume, Some(seeked));
+        assert_eq!((returned.restored_start, returned.restored_replay_at_end), (None, false));
+        assert_eq!(returned.restored_policy(), None);
+        returned.prepared_position = Some(resume.unwrap().max(0.0));
+        assert_eq!(returned.prepared_position, Some(seeked));
+    }
+
+    fn videos(ids: &[&str]) -> Vec<VideoItem> {
+        ids.iter().map(|id| VideoItem { id: (*id).to_string(), ..Default::default() }).collect()
+    }
+
+    #[test]
+    fn unavailable_paused_playlist_entry_schedules_delayed_advance_only_after_play() {
+        // Playlist: an unavailable entry alone in the live queue, then a successor
+        // arrives from playlist pagination while the prepared paused page waits.
+        let serial = 7u64;
+        let queue_serial = 3u64;
+        let mut queue = videos(&["unavailable"]);
+        let mut queue_pos = Some(0usize);
+        let mut state = UnavailableSkipState::default();
+        let mut prepared_paused = true;
+        let mut scheduled: Vec<(std::time::Duration, UnavailableSkip)> = Vec::new();
+        let skip = UnavailableSkip { serial, queue_serial, entry: "unavailable".into(), awaiting_queue: false };
+
+        // The unavailable lookup completes on an unplayed prepared paused page:
+        // the error stays visible and the continuation is retained even with no
+        // successor yet, without scheduling any timer.
+        assert_eq!(state.on_unavailable(Some(skip.clone()), prepared_paused), None);
+        assert_eq!(state.pending(), Some(&skip));
+        assert!(scheduled.is_empty());
+        assert_eq!(queue_pos, Some(0));
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial,
+            queue.get(queue_pos.unwrap()).map(|v| v.id.as_str()),
+            &queue,
+            queue_pos,
+            &skip,
+            true,
+            prepared_paused,
+        ), None, "no successor exists yet");
+
+        // Pagination appends the successor after the failure and before Play.
+        queue.push(VideoItem { id: "playable".into(), ..Default::default() });
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial,
+            Some("unavailable"),
+            &queue,
+            queue_pos,
+            &skip,
+            true,
+            prepared_paused,
+        ), None, "still withheld until explicit Play");
+
+        // Explicit Play releases the prepared pause and actually schedules the
+        // delayed continuation (once) instead of silently clearing the pause.
+        assert!(release_unavailable_on_play(&mut state, &mut prepared_paused, |delay, skip| {
+            scheduled.push((delay, skip));
+        }));
+        assert!(!prepared_paused);
+        assert_eq!(state.pending(), None);
+        assert_eq!(scheduled, vec![(UNAVAILABLE_SKIP_DELAY, skip.clone())]);
+        assert!(!release_unavailable_on_play(&mut state, &mut prepared_paused, |delay, skip| {
+            scheduled.push((delay, skip));
+        }));
+
+        // The queue stays on the unavailable entry until the scheduled timer
+        // fires; when it does, the live successor is resolved and played.
+        let (delay, due_skip) = scheduled[0].clone();
+        assert_eq!(delay, UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(queue_pos, Some(0));
+        let next = unavailable_skip_successor(
+            serial,
+            queue_serial,
+            Some("unavailable"),
+            &queue,
+            queue_pos,
+            &due_skip,
+            true,
+            prepared_paused,
+        )
+        .expect("late-appended successor is resolved");
+        queue_pos = Some(next);
+        assert_eq!(queue[queue_pos.unwrap()].id, "playable");
+
+        // Queue edits move the failed entry; the continuation resolves the live
+        // successor instead of rejecting the old numeric index.
+        let queue = videos(&["first", "unavailable", "second"]);
+        let moved_pos = Some(1usize);
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial,
+            Some("unavailable"),
+            &queue,
+            moved_pos,
+            &due_skip,
+            true,
+            false,
+        ), Some(2));
+
+        // Replacing the failed entry, the queue or the load invalidates it.
+        let replaced_queue = videos(&["first", "replacement", "second"]);
+        assert_eq!(unavailable_skip_position(
+            serial,
+            queue_serial,
+            Some("unavailable"),
+            &replaced_queue,
+            moved_pos,
+            &due_skip,
+            true,
+            false,
+        ), None, "queue entry at the current position was replaced");
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial + 1,
+            Some("unavailable"),
+            &queue,
+            moved_pos,
+            &due_skip,
+            true,
+            false,
+        ), None, "queue generation was replaced");
+        assert_eq!(unavailable_skip_successor(
+            serial + 1,
+            queue_serial,
+            Some("unavailable"),
+            &queue,
+            moved_pos,
+            &due_skip,
+            true,
+            false,
+        ), None, "load was replaced");
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial,
+            Some("unavailable"),
+            &queue,
+            moved_pos,
+            &due_skip,
+            false,
+            false,
+        ), None, "error no longer present");
+
+        // Without a prepared pause the continuation schedules immediately.
+        let immediate = state.on_unavailable(Some(skip.clone()), false);
+        assert_eq!(immediate, Some(skip.clone()));
+        assert_eq!(state.pending(), None);
+
+        // A new load clears a retained continuation before it can fire.
+        assert_eq!(state.on_unavailable(Some(skip), true), None);
+        state.clear();
+        assert_eq!(state.pending(), None);
+    }
+
+    #[test]
+    fn unavailable_entry_before_playlist_queue_binds_only_its_own_playlist_response() {
+        let serial = 9u64;
+        let queue_serial = 4u64;
+        let awaiting = UnavailableSkip {
+            serial,
+            queue_serial,
+            entry: "failed".into(),
+            awaiting_queue: true,
+        };
+        let mut state = UnavailableSkipState::default();
+        let mut prepared_paused = true;
+
+        // Failure before queue initialization is retained even with no queue entry.
+        assert_eq!(state.on_unavailable(Some(awaiting.clone()), prepared_paused), None);
+        assert_eq!(state.pending(), Some(&awaiting));
+        let queue = videos(&["failed", "next"]);
+        assert_eq!(unavailable_skip_position(
+            serial,
+            queue_serial,
+            Some("failed"),
+            &queue,
+            Some(0),
+            &awaiting,
+            true,
+            false,
+        ), None, "unbound failure has no queue association yet");
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial,
+            Some("failed"),
+            &queue,
+            Some(0),
+            &awaiting,
+            true,
+            false,
+        ), None, "unbound failure cannot resolve a successor yet");
+
+        // Explicit Play cannot release an unbound continuation before its own
+        // playlist response establishes the queue association.
+        let mut scheduled = Vec::new();
+        assert!(!release_unavailable_on_play(&mut state, &mut prepared_paused, |delay, skip| {
+            scheduled.push((delay, skip));
+        }));
+        assert!(scheduled.is_empty());
+        assert!(!prepared_paused);
+        assert_eq!(state.pending(), Some(&awaiting));
+
+        // An unrelated queue generation or load replacement cannot bind it.
+        let mut wrong_queue = state.clone();
+        assert_eq!(wrong_queue.on_playlist_queue(
+            serial,
+            queue_serial + 1,
+            queue_serial + 2,
+            "failed",
+            Some("failed"),
+            Some("failed"),
+            false,
+        ), None);
+        assert_eq!(wrong_queue.pending(), None);
+        let mut wrong_load = state.clone();
+        assert_eq!(wrong_load.on_playlist_queue(
+            serial + 1,
+            queue_serial,
+            queue_serial + 1,
+            "failed",
+            Some("failed"),
+            Some("failed"),
+            false,
+        ), None);
+        assert_eq!(wrong_load.pending(), None);
+
+        // The failed load's own playlist response establishes the association and,
+        // since Play already released the pause, returns the bound continuation.
+        let bound = state.on_playlist_queue(
+            serial,
+            queue_serial,
+            queue_serial + 1,
+            "failed",
+            Some("failed"),
+            Some("failed"),
+            false,
+        ).expect("own playlist response binds the continuation");
+        assert!(!bound.awaiting_queue);
+        assert_eq!(bound.queue_serial, queue_serial + 1);
+        assert_eq!(state.pending(), None);
+        assert_eq!(unavailable_skip_successor(
+            serial,
+            queue_serial + 1,
+            Some("failed"),
+            &queue,
+            Some(0),
+            &bound,
+            true,
+            false,
+        ), Some(1));
+
+        // While still paused, the same response keeps the bound continuation
+        // pending for explicit Play instead of scheduling early.
+        let mut paused_state = UnavailableSkipState::default();
+        let mut still_paused = true;
+        assert_eq!(paused_state.on_unavailable(Some(awaiting), still_paused), None);
+        assert_eq!(paused_state.on_playlist_queue(
+            serial,
+            queue_serial,
+            queue_serial + 1,
+            "failed",
+            Some("failed"),
+            Some("failed"),
+            still_paused,
+        ), None);
+        let pending = paused_state.pending().expect("bound continuation stays pending").clone();
+        assert!(!pending.awaiting_queue);
+        assert_eq!(pending.queue_serial, queue_serial + 1);
+        let mut scheduled = Vec::new();
+        assert!(release_unavailable_on_play(&mut paused_state, &mut still_paused, |delay, skip| {
+            scheduled.push((delay, skip));
+        }));
+        assert_eq!(scheduled, vec![(UNAVAILABLE_SKIP_DELAY, pending)]);
+    }
+
+    #[test]
+    fn same_video_takeover_without_timestamp_keeps_loaded_position_across_displacement() {
+        // Tab A is already playing the shared video at 48s with resolved media.
+        // Tab B takes over without a timestamp: the effective loaded clock is
+        // captured so B's tab snapshot and displacement return keep 48s.
+        let effective = reused_paused_position(None, true, false, None, 48.0);
+        assert_eq!(effective, Some(48.0));
+        let mut b = LaunchState::for_load(None, true, true, None);
+        let mut eof = false;
+        let mut pending_start = None;
+        initialize_reused_paused_page(
+            &mut eof,
+            &mut b.prepared_load,
+            &mut b.prepared_position,
+            &mut pending_start,
+            &mut b.prepared_paused,
+            &mut b.restored_start,
+            &mut b.restored_replay_at_end,
+            &mut b.restored_launch,
+            effective,
+        );
+        assert!(b.prepared_load);
+        assert!(b.prepared_paused);
+        assert_eq!(b.prepared_position, Some(48.0));
+        assert_eq!(pending_start, Some(48.0));
+        assert_eq!(tab_position_for(true, true, b.prepared_position, 48.0), Some(48.0));
+
+        // Displacement snapshots B at 48s and a resume-disabled reload with no
+        // route timestamp carries that explicit position instead of falling to 0.
+        let saved = tab_position_for(true, true, b.prepared_position, 48.0).unwrap();
+        let mut returned = LaunchState::for_load(Some(saved), true, true, None);
+        let resume = resolve_metadata_resume(
+            false,
+            metadata_initial_resume(false, Some(saved), None),
+            120.0,
+            &mut returned.restored_start,
+            &mut returned.restored_replay_at_end,
+            &mut returned.restored_launch,
+        );
+        returned.prepared_position = Some(resume.unwrap_or(0.0).max(0.0));
+        assert_eq!(returned.prepared_position, Some(48.0));
+
+        // A prepared paused A carries its prepared launch position (including zero).
+        assert_eq!(reused_paused_position(None, true, true, Some(37.5), 0.0), Some(37.5));
+        assert_eq!(reused_paused_position(None, true, true, Some(0.0), 0.0), Some(0.0));
+        assert_eq!(reused_paused_position(None, true, true, None, 48.0), Some(48.0));
+        // Resolved media at explicit zero preserves zero.
+        assert_eq!(reused_paused_position(None, true, false, None, 0.0), Some(0.0));
+        // An explicit takeover timestamp wins over the loaded clock.
+        assert_eq!(reused_paused_position(Some(12.0), true, false, None, 48.0), Some(12.0));
+        // While the stream lookup is still unresolved, the position stays unset
+        // so route timestamp / restored ledger policy still decides.
+        assert_eq!(reused_paused_position(None, false, false, None, 0.0), None);
+        assert_eq!(reused_paused_position(None, false, true, None, 0.0), None);
+        assert_eq!(tab_position_for(true, true, None, 0.0), None);
+    }
+
+    #[test]
+    fn same_video_takeover_before_metadata_callback_keeps_new_tab_timestamp() {
+        // Tab A starts loading the same video at 12s; its stream lookup is pending.
+        let a = LaunchState::for_load(Some(12.0), true, true, None);
+        let mut pending_start = Some(12.0);
+
+        // Tab B opens the same video paused at 48s while A's lookup is still in
+        // flight: takeover resets launch state and records B's authoritative start.
+        let mut b = a.clone();
+        let mut eof = false;
+        initialize_reused_paused_page(
+            &mut eof,
+            &mut b.prepared_load,
+            &mut b.prepared_position,
+            &mut pending_start,
+            &mut b.prepared_paused,
+            &mut b.restored_start,
+            &mut b.restored_replay_at_end,
+            &mut b.restored_launch,
+            Some(48.0),
+        );
+        // prepare_reused_paused_page's explicit seek keeps pending_start at the
+        // authoritative takeover timestamp.
+        assert_eq!(pending_start, Some(48.0));
+
+        // A's still-current metadata callback must resolve the latest authoritative
+        // start (48s), not A's captured 12s (nor the stored 5s resume).
+        let initial_resume = metadata_initial_resume(false, pending_start, Some(5.0));
+        assert_eq!(initial_resume, Some(48.0));
+        let resume = resolve_metadata_resume(
+            false,
+            initial_resume,
+            120.0,
+            &mut b.restored_start,
+            &mut b.restored_replay_at_end,
+            &mut b.restored_launch,
+        );
+        b.prepared_position = Some(resume.unwrap().max(0.0));
+        assert_eq!(b.prepared_position, Some(48.0), "B prepares at its own timestamp");
+        pending_start = b.prepared_position;
+        assert_eq!(pending_start, Some(48.0));
+
+        // The same helper still preserves A's original start when no takeover
+        // happened, and falls back to stored resume when the route has no start.
+        assert_eq!(metadata_initial_resume(false, Some(12.0), Some(5.0)), Some(12.0));
+        assert_eq!(metadata_initial_resume(false, None, Some(5.0)), Some(5.0));
+        assert_eq!(metadata_initial_resume(false, None, None), None);
+        assert_eq!(metadata_initial_resume(true, Some(48.0), Some(5.0)), None);
+    }
+
+    #[test]
+    fn same_video_takeover_retires_outgoing_reporter_and_keeps_new_dormant() {
+        // Tab A had already started reporting before fresh paused tab B takes over
+        // the same shared engine.
+        assert_eq!(reused_report_retirement(true), ReusedReportRetirement::FinalPing);
+        assert_eq!(reused_report_retirement(false), ReusedReportRetirement::DropDormant);
+
+        let mut b = LaunchState::for_load(Some(48.0), true, true, None);
+        assert!(b.prepared_paused);
+        // Takeover attaches a fresh PlaybackReport whose `started` state is false.
+        let incoming_report_started = false;
+        assert!(!report_update_allowed(b.prepared_paused, incoming_report_started));
+        // Even a stale active report could not send takeover pause/seek while the
+        // page is still an unplayed prepared paused page.
+        assert!(!report_update_allowed(b.prepared_paused, true));
+
+        // B meanwhile issues pause/seek during takeover; both stay suppressed.
+        assert!(!report_update_allowed(b.prepared_paused, incoming_report_started));
+        assert!(!report_update_allowed(b.prepared_paused, incoming_report_started));
+
+        // Explicit Play releases prepared_paused, but the new reporter still only
+        // starts emitting once playback observes time and starts it.
+        b.prepared_paused = false;
+        assert!(!report_update_allowed(b.prepared_paused, incoming_report_started));
+        assert!(report_update_allowed(b.prepared_paused, true));
+    }
+}
+
+#[cfg(test)]
+mod paused_page_transport_tests {
+    use super::{Player, UNAVAILABLE_SKIP_DELAY, WatchQueueOpen, extend_queue};
+    use crate::api::types::VideoItem;
+    use crate::ui::pages::watch::{SkipWatchDetails, WatchPage, merge_owned_playlist_window};
+    use gpui_kit::{AppContext, Entity, TestAppContext};
+    use std::time::Duration;
+
+    fn video(id: &str) -> VideoItem {
+        VideoItem { id: id.to_string(), ..Default::default() }
+    }
+
+    fn prepared_unavailable(cx: &mut TestAppContext, ids: &[&str], pos: usize) -> Entity<Player> {
+        let ids: Vec<String> = ids.iter().map(|id| (*id).to_string()).collect();
+        cx.update(|cx| {
+            let player = cx.new(Player::new);
+            let queue: Vec<VideoItem> = ids.iter().map(|id| video(id)).collect();
+            let current = queue[pos].id.clone();
+            player.update(cx, |p, cx| {
+                p.foreground = false;
+                p.test_disable_engine = true;
+                p.queue_serial = 11;
+                p.load_serial = 5;
+                p.queue = queue;
+                p.queue_pos = Some(pos);
+                p.video = Some(video(&current));
+                p.paused = true;
+                p.prepared_load = true;
+                p.prepared_paused = true;
+                p.error = None;
+                p.skip_unavailable(cx);
+                p.error = Some("Video unavailable".to_string());
+            });
+            player
+        })
+    }
+
+    fn state(player: &Entity<Player>, cx: &mut TestAppContext) -> (Option<usize>, Option<String>, bool, bool) {
+        cx.update(|cx| {
+            let p = player.read(cx);
+            (p.queue_pos, p.video.as_ref().map(|v| v.id.clone()), p.error.is_some(), p.prepared_paused)
+        })
+    }
+
+    fn simulated_playlist_queue_merge(player: &Entity<Player>, current: &str, window: &[VideoItem], cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            player.update(cx, |p, cx| {
+                let queue_serial_before = p.queue_serial;
+                if crate::ui::pages::watch::merge_playlist_window(&mut p.queue, &mut p.queue_pos, window, current) {
+                    p.on_queue_replaced();
+                }
+                p.on_playlist_queue_merged(current, queue_serial_before, cx);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn explicit_play_advances_real_queue_to_late_appended_successor(cx: &mut TestAppContext) {
+        let player = prepared_unavailable(cx, &["failed-late"], 0);
+        cx.update(|cx| assert!(player.read(cx).unavailable_skip.pending().is_some()));
+        // Advancing fake time before explicit Play must not schedule or run a skip.
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(state(&player, cx), (Some(0), Some("failed-late".into()), true, true));
+
+        // Production transport Play releases the prepared pause while the queue
+        // still has no successor, so Play cannot capture one ahead of time.
+        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
+        assert!(!state(&player, cx).3, "Play released the prepared pause");
+
+        // Playlist pagination appends the successor after scheduling, before the
+        // delayed timer deadline.
+        cx.update(|cx| {
+            player.update(cx, |p, cx| {
+                let added = extend_queue(&mut p.queue, p.queue_pos, vec![video("late-next")], false, &mut rand::rng());
+                assert_eq!(added, 1);
+                cx.notify();
+            });
+        });
+
+        // The timer is delayed: one second later the queue has not advanced.
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        assert_eq!(state(&player, cx), (Some(0), Some("failed-late".into()), true, false));
+        // At the delayed deadline the production timer callback advances the real
+        // queue to the live successor.
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY - Duration::from_secs(1));
+        let (pos, current, _, prepared_paused) = state(&player, cx);
+        assert_eq!(pos, Some(1));
+        assert_eq!(current.as_deref(), Some("late-next"));
+        assert!(!prepared_paused);
+        cx.update(|cx| {
+            let p = player.read(cx);
+            assert!(p.unavailable_skip.pending().is_none());
+            assert_eq!(p.queue_pos, Some(1));
+            assert_eq!(p.video.as_ref().map(|v| v.id.as_str()), Some("late-next"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn delayed_advance_resolves_live_successor_after_queue_move(cx: &mut TestAppContext) {
+        let player = prepared_unavailable(cx, &["failed-move", "first", "second"], 0);
+
+        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
+        // Queue edit moves the failed entry after Play scheduled the timer but
+        // before the deadline, so the timer resolves the moved entry's successor.
+        cx.update(|cx| player.update(cx, |p, cx| p.move_queue_item(0, 1, cx)));
+        assert_eq!(state(&player, cx).0, Some(1));
+
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        let (pos, current, _, _) = state(&player, cx);
+        assert_eq!(pos, Some(2), "timer follows the moved entry's live successor");
+        assert_eq!(current.as_deref(), Some("second"));
+    }
+
+    #[gpui_kit::test]
+    fn stream_failure_before_playlist_queue_advances_after_play(cx: &mut TestAppContext) {
+        // Direct watch?v=...&list=... open in paused-page mode: the stream lookup
+        // fails before watch details has initialized the playlist queue.
+        let player = cx.update(|cx| {
+            let player = cx.new(Player::new);
+            player.update(cx, |p, cx| {
+                p.foreground = false;
+                p.test_disable_engine = true;
+                p.queue_serial = 3;
+                p.load_serial = 5;
+                p.queue = Vec::new();
+                p.queue_pos = None;
+                p.video = Some(video("failed-before-queue"));
+                p.paused = true;
+                p.prepared_load = true;
+                p.prepared_paused = true;
+                p.error = None;
+                p.skip_unavailable(cx);
+                p.error = Some("Video unavailable".to_string());
+            });
+            player
+        });
+        cx.update(|cx| assert!(player.read(cx).unavailable_skip.pending().is_some()));
+        // Nothing can schedule or advance while the queue does not exist.
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(state(&player, cx), (None, Some("failed-before-queue".into()), true, true));
+
+        // Watch details then returns the playlist window containing the failed
+        // video and its successor, establishing the queue association.
+        simulated_playlist_queue_merge(
+            &player,
+            "failed-before-queue",
+            &[video("failed-before-queue"), video("after-playlist-init")],
+            cx,
+        );
+        assert_eq!(state(&player, cx), (Some(0), Some("failed-before-queue".into()), true, true));
+        cx.update(|cx| {
+            let p = player.read(cx);
+            let pending = p.unavailable_skip.pending().expect("retained until explicit Play");
+            assert!(!pending.awaiting_queue);
+            assert_eq!(pending.queue_serial, p.queue_serial);
+        });
+        // Still withheld before explicit Play.
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(state(&player, cx), (Some(0), Some("failed-before-queue".into()), true, true));
+
+        // Explicit Play releases the continuation and schedules the delayed skip.
+        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
+        assert!(!state(&player, cx).3, "Play released the prepared pause");
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        assert_eq!(state(&player, cx), (Some(0), Some("failed-before-queue".into()), true, false));
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY - Duration::from_secs(1));
+        let (pos, current, _, _) = state(&player, cx);
+        assert_eq!(pos, Some(1));
+        assert_eq!(current.as_deref(), Some("after-playlist-init"));
+    }
+
+    #[gpui_kit::test]
+    fn unrelated_queue_replacement_invalidates_pre_queue_continuation(cx: &mut TestAppContext) {
+        let player = cx.update(|cx| {
+            let player = cx.new(Player::new);
+            player.update(cx, |p, cx| {
+                p.foreground = false;
+                p.test_disable_engine = true;
+                p.queue_serial = 3;
+                p.load_serial = 5;
+                p.queue = Vec::new();
+                p.queue_pos = None;
+                p.video = Some(video("failed-before-replace"));
+                p.paused = true;
+                p.prepared_load = true;
+                p.prepared_paused = true;
+                p.error = None;
+                p.skip_unavailable(cx);
+                p.error = Some("Video unavailable".to_string());
+            });
+            player
+        });
+        // An unrelated replacement happens before the failed load's playlist
+        // response; its later merge must not bind to the replacement queue.
+        cx.update(|cx| player.update(cx, |p, _| {
+            p.replace_queue(vec![video("unrelated"), video("other")], Some(0));
+        }));
+        simulated_playlist_queue_merge(
+            &player,
+            "failed-before-replace",
+            &[video("failed-before-replace"), video("must-not-advance")],
+            cx,
+        );
+        cx.update(|cx| assert!(player.read(cx).unavailable_skip.pending().is_none()));
+        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        let (_, current, _, _) = state(&player, cx);
+        assert_eq!(current.as_deref(), Some("failed-before-replace"));
+    }
+
+    #[gpui_kit::test]
+    fn same_video_takeover_adopts_failure_only_for_the_destination_playlist(cx: &mut TestAppContext) {
+        let failed = "failed-shared";
+        let (player, source, destination) = cx.update(|cx| {
+            let player = cx.new(Player::new);
+            let source = cx.new(|_| ());
+            let destination = cx.new(|_| ());
+            player.update(cx, |p, cx| {
+                p.foreground = false;
+                p.test_disable_engine = true;
+                p.video = Some(video(failed));
+                p.paused = true;
+                p.prepared_paused = true;
+                p.claim_watch_page(source.entity_id(), Some("playlist-a"), None, false, WatchQueueOpen::Route, cx);
+                p.skip_unavailable(cx);
+                p.error = Some("Video unavailable".into());
+                assert!(p.unavailable_skip.pending().unwrap().awaiting_queue);
+
+                let load = p.load_serial;
+                p.prepare_reused_paused_page(None, cx);
+                p.claim_watch_page(destination.entity_id(), Some("playlist-b"), None, true, WatchQueueOpen::Route, cx);
+                assert_eq!(p.load_serial, load, "the failed media load is reused");
+                merge_owned_playlist_window(p, source.entity_id(), &[video(failed), video("next-a")], failed, cx);
+                assert!(p.queue.is_empty(), "the outgoing response cannot replace the destination queue");
+                assert!(p.unavailable_skip.pending().unwrap().awaiting_queue);
+            });
+            (player, source, destination)
+        });
+
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(state(&player, cx), (None, Some(failed.into()), true, true));
+        cx.update(|cx| {
+            player.update(cx, |p, cx| {
+                merge_owned_playlist_window(p, destination.entity_id(), &[video(failed), video("next-b")], failed, cx);
+                assert!(!p.unavailable_skip.pending().unwrap().awaiting_queue);
+                p.toggle_pause(cx);
+                merge_owned_playlist_window(p, source.entity_id(), &[video(failed), video("next-a")], failed, cx);
+                assert_eq!(p.queue.len(), 2);
+            });
+        });
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(state(&player, cx).1.as_deref(), Some("next-b"));
+    }
+
+    #[gpui_kit::test]
+    fn same_video_takeover_restarts_armed_delay_even_with_the_same_queue(cx: &mut TestAppContext) {
+        let failed = "failed-armed-shared";
+        let player = prepared_unavailable(cx, &[failed, "shared-next"], 0);
+        let (source, destination) = cx.update(|cx| {
+            let source = cx.new(|_| ());
+            let destination = cx.new(|_| ());
+            player.update(cx, |p, cx| {
+                p.claim_watch_page(source.entity_id(), Some("same-playlist"), None, false, WatchQueueOpen::Route, cx);
+                p.toggle_pause(cx);
+            });
+            (source, destination)
+        });
+        let elapsed = Duration::from_secs(2);
+        cx.background_executor.advance_clock(elapsed);
+
+        cx.update(|cx| {
+            player.update(cx, |p, cx| {
+                assert!(p.owns_watch_page(source.entity_id()));
+                let load = p.load_serial;
+                let queue = p.queue_serial;
+                p.prepare_reused_paused_page(None, cx);
+                p.claim_watch_page(destination.entity_id(), Some("same-playlist"), None, true, WatchQueueOpen::Route, cx);
+                assert_eq!((p.load_serial, p.queue_serial), (load, queue), "only logical ownership changed");
+                assert!(p.prepared_paused);
+                p.toggle_pause(cx);
+            });
+        });
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY - elapsed);
+        assert_eq!(state(&player, cx), (Some(0), Some(failed.into()), true, false), "source deadline is stale");
+        cx.background_executor.advance_clock(elapsed);
+        assert_eq!(state(&player, cx).1.as_deref(), Some("shared-next"), "destination gets its own full delay");
+    }
+
+    #[gpui_kit::test]
+    fn same_video_takeover_keeps_a_queue_installed_by_play_all(cx: &mut TestAppContext) {
+        let failed = "failed-play-all";
+        let player = prepared_unavailable(cx, &[failed, "source-next"], 0);
+        cx.update(|cx| {
+            let source = cx.new(|_| ());
+            let destination = cx.new(|_| ());
+            player.update(cx, |p, cx| {
+                p.claim_watch_page(source.entity_id(), Some("playlist-a"), None, false, WatchQueueOpen::Route, cx);
+                p.set_playlist_queue(vec![video(failed), video("destination-next")], 0, None, false, false, cx);
+                let queue = p.queue_serial;
+                p.claim_watch_page(destination.entity_id(), Some("playlist-b"), None, true, WatchQueueOpen::PlaylistPlay, cx);
+                assert_eq!(p.queue_serial, queue);
+                assert_eq!(p.queue[1].id, "destination-next");
+                assert!(!p.prepared_paused);
+            });
+        });
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(state(&player, cx).1.as_deref(), Some("destination-next"));
+    }
+
+    #[gpui_kit::test]
+    fn standalone_watch_takeover_cannot_skip_into_the_outgoing_shuffle(cx: &mut TestAppContext) {
+        let failed = "failed-shuffled";
+        let player = cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::init(cx);
+            crate::ui::music::init(cx);
+            cx.set_global(SkipWatchDetails);
+            let player = super::player(cx);
+            player.update(cx, |p, cx| {
+                p.foreground = false;
+                p.test_disable_engine = true;
+                p.set_playlist_queue(vec![video(failed), video("shuffled-next")], 0, None, false, true, cx);
+                p.play_paused(video(failed), None, cx);
+            });
+            player
+        });
+        let cx_window = cx.add_empty_window();
+        cx_window.update(|window, cx| {
+            let shuffled = cx.new(|cx| {
+                WatchPage::new_with_resume(failed.into(), None, None, false, None, WatchQueueOpen::PlaylistPlay, window, cx)
+            });
+            player.update(cx, |p, cx| {
+                assert!(p.owns_watch_page(shuffled.entity_id()));
+                assert!(p.queue_shuffle);
+                p.error = Some("Video unavailable".into());
+                p.skip_unavailable(cx);
+            });
+            // A rebuild that follows the player keeps the shuffled queue.
+            let rebuilt = cx.new(|cx| {
+                WatchPage::new_with_resume(failed.into(), None, None, false, None, WatchQueueOpen::FollowPlayer, window, cx)
+            });
+            assert!(player.read(cx).owns_watch_page(rebuilt.entity_id()));
+            assert!(player.read(cx).queue_shuffle);
+            assert_eq!(player.read(cx).queue.len(), 2);
+
+            let standalone = cx.new(|cx| {
+                WatchPage::new_with_resume(failed.into(), None, None, true, None, WatchQueueOpen::Route, window, cx)
+            });
+            player.update(cx, |p, cx| {
+                assert!(p.owns_watch_page(standalone.entity_id()));
+                assert!(p.prepared_paused);
+                assert!(p.queue.is_empty());
+                p.toggle_pause(cx);
+            });
+        });
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(state(&player, cx), (None, Some(failed.into()), true, false));
+    }
+
+    #[gpui_kit::test]
+    fn replacing_the_failed_entry_invalidates_the_continuation(cx: &mut TestAppContext) {
+        let player = prepared_unavailable(cx, &["failed-replace", "next"], 0);
+
+        // Replacing the queue/entry invalidates the retained continuation.
+        cx.update(|cx| player.update(cx, |p, _| {
+            p.replace_queue(vec![video("replacement"), video("after")], Some(0));
+        }));
+
+        cx.update(|cx| player.update(cx, |p, cx| p.toggle_pause(cx)));
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        let (pos, current, has_error, prepared_paused) = state(&player, cx);
+        assert_eq!(pos, Some(0));
+        assert_eq!(current.as_deref(), Some("failed-replace"));
+        assert!(has_error);
+        assert!(!prepared_paused);
     }
 }
 

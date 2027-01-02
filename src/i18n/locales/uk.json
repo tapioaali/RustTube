@@ -171,8 +171,6 @@
   "Default speed": "Типова швидкість",
   "Remember speed per channel": "Запам’ятовувати швидкість для кожного каналу",
   "Autoplay next video": "Автоматично відтворити наступне відео",
-  "Play videos automatically when opened": "Автоматично відтворювати відео під час відкриття",
-  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Коли вимкнено, нова вкладка відео показує мініатюру й чекає на Відтворити",
   "Resume where you left off": "Продовжувати з місця зупинки",
   "Loop videos by default": "Повторювати відео за замовчуванням",
   "Read further ahead": "Read further ahead",
@@ -1053,5 +1051,10 @@
   "Couldn't load more notifications.": "Не вдалося завантажити більше сповіщень.",
   "The inbox changed. Refresh to continue.": "Вхідні змінилися. Оновіть сторінку, щоб продовжити.",
   "No notifications": "Немає сповіщень",
-  "You're all caught up.": "Ви все переглянули."
+  "You're all caught up.": "Ви все переглянули.",
+  "When opening a video": "Під час відкриття відео",
+  "Play right away, load the page paused, or wait until you press Play": "Одразу відтворювати, завантажити сторінку на паузі або чекати на натискання «Відтворити»",
+  "Play automatically": "Відтворювати автоматично",
+  "Load video page without playing": "Завантажити сторінку відео без відтворення",
+  "Load only when Play is pressed": "Завантажувати лише після натискання «Відтворити»"
 }

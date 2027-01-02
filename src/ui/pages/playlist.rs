@@ -3,7 +3,7 @@ use crate::i18n::{t, tf};
 use crate::api::types::*;
 use crate::player::controller::player;
 use crate::store;
-use crate::ui::app::{Route, confirm, navigate, navigate_playing, prompt_text};
+use crate::ui::app::{Route, confirm, navigate, navigate_playlist_playing, prompt_text};
 use crate::ui::cards::*;
 use crate::ui::widgets::*;
 use crate::ui::*;
@@ -366,7 +366,7 @@ impl PlaylistPage {
         let list = if shuffle { None } else { Some(self.playlist_param()) };
         // Play all / Shuffle / choosing a playlist row is an explicit playback
         // command, so it starts even when ordinary opens wait for Play.
-        navigate_playing(Route::Watch { id: first, playlist: list, start: None }, window, cx);
+        navigate_playlist_playing(Route::Watch { id: first, playlist: list, start: None }, window, cx);
     }
 }
 
@@ -608,5 +608,52 @@ impl Render for PlaylistPage {
             }
         };
         page_scroll("pl-scroll", &self.scroll).child(div().flex().items_start().gap_6().px_6().pt_6().pb_24().child(header).child(list))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Load, PlaylistPage, Source, VideoItem, player, store};
+    use crate::ui::Pal;
+    use crate::ui::app::{AppView, Route};
+    use crate::ui::pages::watch::SkipWatchDetails;
+    use gpui_kit::AppContext;
+
+    #[gpui_kit::test]
+    fn playlist_play_starts_the_already_prepared_video(cx: &mut gpui_kit::TestAppContext) {
+        let first = VideoItem { id: "playlist-prepared".into(), ..Default::default() };
+        let second = VideoItem { id: "playlist-next".into(), ..Default::default() };
+        let cx_window = cx.add_empty_window();
+        cx_window.update(|window, cx| {
+            gpui_kit::init(cx);
+            crate::player::preview::init(cx);
+            crate::player::controller::init(cx);
+            cx.set_global(Pal::new(true, store::settings_snapshot().accent));
+            cx.set_global(SkipWatchDetails);
+            let app = cx.new(|cx| AppView::new_at_route(Route::LocalPlaylist(159), window, cx));
+            let player = player(cx);
+            player.update(cx, |p, cx| {
+                p.disable_engine_for_test();
+                p.play_paused(first.clone(), None, cx);
+                assert!(p.tab_prepared_paused());
+                assert!(p.paused);
+            });
+            let playlist = cx.new(|_| {
+                let mut page = PlaylistPage::base(Source::Local(159));
+                page.videos = Load::Ready(vec![first.clone(), second.clone()]);
+                page
+            });
+            playlist.update(cx, |page, cx| page.play(false, 0, window, cx));
+            assert_eq!(app.read(cx).route, Route::Watch {
+                id: first.id.clone(),
+                playlist: Some("local:159".into()),
+                start: None,
+            });
+            let p = player.read(cx);
+            assert_eq!(p.video.as_ref().map(|v| &v.id), Some(&first.id));
+            assert_eq!(p.queue.get(1).map(|v| &v.id), Some(&second.id));
+            assert!(!p.paused);
+            assert!(!p.tab_prepared_paused());
+        });
     }
 }

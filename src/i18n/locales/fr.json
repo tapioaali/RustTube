@@ -171,8 +171,6 @@
   "Default speed": "Vitesse par défaut",
   "Remember speed per channel": "Mémoriser la vitesse pour chaque chaîne",
   "Autoplay next video": "Prochaine vidéo",
-  "Play videos automatically when opened": "Lire les vidéos automatiquement à l'ouverture",
-  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Si désactivé, un nouvel onglet vidéo affiche sa vignette et attend Lecture",
   "Resume where you left off": "Reprendre là où vous vous êtes arrêté",
   "Loop videos by default": "Lire les vidéos en boucle par défaut",
   "Read further ahead": "Read further ahead",
@@ -1053,5 +1051,10 @@
   "Couldn't load more notifications.": "Impossible de charger d’autres notifications.",
   "The inbox changed. Refresh to continue.": "La boîte de réception a changé. Actualisez la page pour continuer.",
   "No notifications": "Aucune notification",
-  "You're all caught up.": "Vous êtes à jour."
+  "You're all caught up.": "Vous êtes à jour.",
+  "When opening a video": "À l'ouverture d'une vidéo",
+  "Play right away, load the page paused, or wait until you press Play": "Lire immédiatement, charger la page en pause ou attendre que vous appuyiez sur Lecture",
+  "Play automatically": "Lire automatiquement",
+  "Load video page without playing": "Charger la page vidéo sans lire",
+  "Load only when Play is pressed": "Charger uniquement quand vous appuyez sur Lecture"
 }

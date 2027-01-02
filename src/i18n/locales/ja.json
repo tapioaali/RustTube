@@ -171,8 +171,6 @@
   "Default speed": "デフォルト速度",
   "Remember speed per channel": "チャンネルごとに再生速度を記憶",
   "Autoplay next video": "次のビデオを自動再生",
-  "Play videos automatically when opened": "開いたときに動画を自動再生",
-  "When off, a newly opened video tab shows its thumbnail and waits for Play": "オフの場合、新しく開いた動画タブはサムネイルを表示し、再生を待ちます",
   "Resume where you left off": "前回の再生位置から続ける",
   "Loop videos by default": "既定で動画をループ再生",
   "Read further ahead": "Read further ahead",
@@ -1053,5 +1051,10 @@
   "Couldn't load more notifications.": "これ以上通知を読み込めませんでした。",
   "The inbox changed. Refresh to continue.": "受信トレイが変更されました。続行するには更新してください。",
   "No notifications": "通知はありません",
-  "You're all caught up.": "すべて確認済みです。"
+  "You're all caught up.": "すべて確認済みです。",
+  "When opening a video": "動画を開いたときの動作",
+  "Play right away, load the page paused, or wait until you press Play": "すぐに再生する、ページを一時停止状態で読み込む、または再生を押すまで待つ",
+  "Play automatically": "自動的に再生",
+  "Load video page without playing": "再生せずに動画ページを読み込む",
+  "Load only when Play is pressed": "再生を押したときだけ読み込む"
 }

@@ -927,9 +927,19 @@ impl SettingsPage {
             .child(row("Remember speed per channel", "", switch("rsp", s.remember_speed_per_channel, |s, v| s.remember_speed_per_channel = v, cx), cx))
             .child(row("Autoplay next video", "", switch("autoplay", s.autoplay_next, |s, v| s.autoplay_next = v, cx), cx))
             .child(row(
-                "Play videos automatically when opened",
-                "When off, a newly opened video tab shows its thumbnail and waits for Play",
-                switch("play-on-open", s.play_videos_automatically_when_opened, |s, v| s.play_videos_automatically_when_opened = v, cx),
+                "When opening a video",
+                "Play right away, load the page paused, or wait until you press Play",
+                self.choice(
+                    "video-open-mode",
+                    &[
+                        (store::VideoOpenMode::Automatic, "Play automatically"),
+                        (store::VideoOpenMode::PausedPage, "Load video page without playing"),
+                        (store::VideoOpenMode::Deferred, "Load only when Play is pressed"),
+                    ],
+                    s.video_open_mode,
+                    |s, v| s.video_open_mode = v,
+                    cx,
+                ),
                 cx,
             ))
             .child(row(

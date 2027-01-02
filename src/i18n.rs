@@ -300,6 +300,33 @@ mod tests {
     }
 
     #[test]
+    fn video_open_setting_labels_exist_in_every_translated_catalog() {
+        let required = [
+            "When opening a video",
+            "Play right away, load the page paused, or wait until you press Play",
+            "Play automatically",
+            "Load video page without playing",
+            "Load only when Play is pressed",
+        ];
+        for &(language, _) in AppLanguage::OPTIONS {
+            let Some(catalog) = language.catalog() else {
+                continue;
+            };
+            let messages = catalog.messages();
+            for source in required {
+                let translated = messages
+                    .get(source)
+                    .unwrap_or_else(|| panic!("{}: missing {source}", language.code()));
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{}: empty translation for {source}",
+                    language.code()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn formatting_can_reorder_arguments_without_interpreting_inserted_text() {
         assert_eq!(
             format_template("{1} / {0}", &[&"title {1}", &42]),

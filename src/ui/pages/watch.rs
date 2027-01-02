@@ -3,7 +3,7 @@ use crate::i18n::{t as translate, tf};
 use crate::api::json::compact_number;
 use crate::api::services::{self, Votes};
 use crate::api::types::*;
-use crate::player::controller::{Player, PlayerEvent, player};
+use crate::player::controller::{Player, PlayerEvent, RestoredLaunchPolicy, WatchQueueOpen, player};
 use crate::store;
 use crate::ui::app::{Route, UiState, navigate, open_in_new_tab, open_menu};
 use crate::ui::cards::*;
@@ -13,6 +13,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Live chat of a running stream, polled while the page is open.
 struct LiveChat {
@@ -46,6 +47,10 @@ pub struct WatchPage {
     player: Entity<Player>,
     playlist_id: Option<String>,
     info: Load<Arc<WatchInfo>>,
+    /// A watch-details request is in flight; if it finishes while this page is
+    /// inactive it is discarded and `ensure_loaded` retries on reactivation.
+    info_loading: bool,
+    autoplay_warmup: Option<AutoplayWarmup>,
     votes: Option<Votes>,
     /// the like state when the counts were fetched, already part of them
     counted_rating: i8,
@@ -136,6 +141,219 @@ fn comment_window(count: usize, heights: &[f32], list_top: Option<f32>, vp_top: 
 }
 static CHAPTERS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Headless transport tests exercise real Watch construction without fetching metadata.
+#[cfg(test)]
+pub(crate) struct SkipWatchDetails;
+
+#[cfg(test)]
+impl Global for SkipWatchDetails {}
+
+/// How constructing a watch page initializes the player for the routed video (#159).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchInitAction {
+    /// Different video, normal playing open.
+    Play,
+    /// Different video, prepared paused open: one `play_paused` preparation.
+    PlayPaused,
+    /// Same video already loaded, fresh paused construction: take over with its
+    /// own prepared launch state without reloading.
+    EnsurePaused,
+    /// Same video already loaded, fresh paused construction at an explicit
+    /// timestamp: take over with its own prepared launch state and seek there.
+    EnsurePausedAndSeek,
+    /// Same video already loaded, ordinary open at an explicit timestamp.
+    Seek,
+    /// Same video already loaded, preserve its current playing/paused state.
+    Reuse,
+    /// Displaced/evicted tab (possibly the same shared video now owned by another
+    /// tab) with saved tab/displacement state carried back into the load.
+    Resume,
+}
+
+/// Saved tab launch state handed back when a displaced/evicted Watch tab is
+/// rebuilt (#159).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WatchResume {
+    /// Still an unplayed prepared paused page; false for ordinary paused playback.
+    pub(crate) prepared_paused: bool,
+    /// Restored descriptor launch policy (raw clamp offset and near-end Replay).
+    pub(crate) restored: Option<RestoredLaunchPolicy>,
+}
+
+pub(crate) fn watch_init_action(same_video: bool, initially_paused: bool, has_start: bool) -> WatchInitAction {
+    if !same_video {
+        if initially_paused { WatchInitAction::PlayPaused } else { WatchInitAction::Play }
+    } else if initially_paused {
+        if has_start { WatchInitAction::EnsurePausedAndSeek } else { WatchInitAction::EnsurePaused }
+    } else if has_start {
+        WatchInitAction::Seek
+    } else {
+        WatchInitAction::Reuse
+    }
+}
+
+pub(crate) fn watch_resume_init_action(
+    same_video: bool,
+    initially_paused: bool,
+    has_start: bool,
+    has_resume: bool,
+) -> WatchInitAction {
+    if has_resume {
+        // Shared-player ownership can move between tabs showing the same video,
+        // so saved state must reload even when the video ID already matches.
+        WatchInitAction::Resume
+    } else {
+        watch_init_action(same_video, initially_paused, has_start)
+    }
+}
+
+/// Whether reactivating a watch page should retry watch details: only while the
+/// page is still loading and no request remains in flight.
+pub(crate) fn watch_info_needs_retry(info_loading: bool, in_flight: bool) -> bool {
+    info_loading && !in_flight
+}
+
+/// Whether autoplay-next stream warming must wait for playback to start.
+pub(crate) fn autoplay_warmup_waits_for_play(mode: store::VideoOpenMode) -> bool {
+    mode == store::VideoOpenMode::PausedPage
+}
+
+const AUTOPLAY_WARMUP_DELAY: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmupPlayback {
+    Wait,
+    Playing,
+    Stop,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn warmup_playback(
+    page_current: bool,
+    video_matches: bool,
+    error: bool,
+    eof: bool,
+    paused: bool,
+    buffering: bool,
+    loading: bool,
+    playback_ready: bool,
+) -> WarmupPlayback {
+    if !page_current || !video_matches || error || eof {
+        return WarmupPlayback::Stop;
+    }
+    if playback_ready && !paused && !buffering && !loading {
+        WarmupPlayback::Playing
+    } else {
+        WarmupPlayback::Wait
+    }
+}
+
+#[derive(Default)]
+struct WarmupTimer {
+    played: Duration,
+    started_at: Option<Instant>,
+    task: Option<Task<()>>,
+}
+
+impl WarmupTimer {
+    fn update<T: 'static>(
+        &mut self,
+        playback: WarmupPlayback,
+        cx: &mut Context<T>,
+        on_elapsed: impl FnOnce(&mut T, &mut Context<T>) + 'static,
+    ) {
+        let now = cx.background_executor().now();
+        if playback != WarmupPlayback::Playing {
+            if let Some(started_at) = self.started_at.take() {
+                self.played += now.duration_since(started_at);
+            }
+            self.task = None;
+            return;
+        }
+        if self.started_at.is_some() {
+            return;
+        }
+        self.started_at = Some(now);
+        let delay = AUTOPLAY_WARMUP_DELAY.saturating_sub(self.played);
+        let timer = cx.background_executor().timer(delay);
+        self.task = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, on_elapsed);
+        }));
+    }
+}
+
+struct AutoplayWarmup {
+    candidate_id: String,
+    timer: WarmupTimer,
+    _player_observer: Subscription,
+    _page_observer: Option<Subscription>,
+}
+
+/// Warms the autoplay candidate after eight seconds of real playback. In
+/// paused-page mode only player and page changes are observed while idle; the
+/// one-shot timer exists only while playback is active.
+impl WatchPage {
+    fn schedule_autoplay_prefetch(&mut self, candidate_id: String, mode: store::VideoOpenMode, cx: &mut Context<Self>) {
+        if !autoplay_warmup_waits_for_play(mode) {
+            std::thread::spawn(move || {
+                std::thread::sleep(AUTOPLAY_WARMUP_DELAY);
+                crate::api::streams::prefetch(&candidate_id);
+            });
+            return;
+        }
+        let player_observer = cx.observe(&self.player, |this, _, cx| this.update_autoplay_warmup(cx));
+        let app = cx.try_global::<crate::ui::app::AppHandle>().and_then(|handle| handle.0.upgrade());
+        let page_observer = app.map(|app| cx.observe(&app, |this, _, cx| this.update_autoplay_warmup(cx)));
+        self.autoplay_warmup = Some(AutoplayWarmup {
+            candidate_id,
+            timer: WarmupTimer::default(),
+            _player_observer: player_observer,
+            _page_observer: page_observer,
+        });
+        self.update_autoplay_warmup(cx);
+    }
+
+    fn warmup_playback(&self, cx: &Context<Self>) -> WarmupPlayback {
+        let p = self.player.read(cx);
+        warmup_playback(
+            crate::ui::app::is_current_page(cx.entity_id(), cx)
+                && crate::ui::app::showing_watch_page(&self.id, cx)
+                && self.player == player(cx)
+                && p.owns_watch_page(cx.entity_id()),
+            p.video.as_ref().is_some_and(|video| video.id == self.id),
+            p.error.is_some(),
+            p.eof,
+            p.paused,
+            p.buffering,
+            p.loading,
+            p.playback_ready,
+        )
+    }
+
+    fn update_autoplay_warmup(&mut self, cx: &mut Context<Self>) {
+        if self.autoplay_warmup.is_none() {
+            return;
+        }
+        let playback = self.warmup_playback(cx);
+        if playback == WarmupPlayback::Stop {
+            self.autoplay_warmup = None;
+            return;
+        }
+        if let Some(warmup) = &mut self.autoplay_warmup {
+            warmup.timer.update(playback, cx, |this, cx| {
+                if this.warmup_playback(cx) == WarmupPlayback::Playing {
+                    if let Some(warmup) = this.autoplay_warmup.take() {
+                        crate::api::streams::prefetch(&warmup.candidate_id);
+                    }
+                } else {
+                    this.update_autoplay_warmup(cx);
+                }
+            });
+        }
+    }
+}
+
 pub fn toggle_chapters(cx: &mut App) {
     CHAPTERS_OPEN.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
     cx.refresh_windows();
@@ -182,14 +400,16 @@ impl WatchPage {
     }
 
     pub fn new(id: String, playlist_id: Option<String>, start: Option<f64>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_with_pause(id, playlist_id, start, false, window, cx)
+        Self::new_with_resume(id, playlist_id, start, false, None, WatchQueueOpen::Route, window, cx)
     }
 
-    pub(crate) fn new_with_pause(
+    pub(crate) fn new_with_resume(
         id: String,
         playlist_id: Option<String>,
         start: Option<f64>,
         initially_paused: bool,
+        resume: Option<WatchResume>,
+        queue_open: WatchQueueOpen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -221,30 +441,72 @@ impl WatchPage {
             local_playlist = Some((lp, name, store::playlist_items(lp)));
         }
         let playing = pl.read(cx).video.as_ref().map(|v| v.id.clone());
-        if playing.as_deref() != Some(id.as_str()) {
-            let stub = VideoItem { id: id.clone(), thumbnail: innertube::default_thumb(&id), ..Default::default() };
-            pl.update(cx, |p, cx| {
-                // keep queue if this video is in it
-                if p.queue_pos.and_then(|pos| p.queue.get(pos)).is_some_and(|v| v.id == id) {
-                    // keep current queue position
-                } else if let Some(pos) = p.queue.iter().position(|v| v.id == id) {
-                    p.queue_pos = Some(pos);
-                } else if let Some((_, _, items)) = &local_playlist {
-                    p.replace_queue(items.clone(), items.iter().position(|v| v.id == id));
-                } else {
-                    p.reset_queue();
-                }
-                if initially_paused {
-                    // Passed into the first loadfile: a paused return must not
-                    // start then pause or unpause the outgoing file.
-                    p.play_paused(stub, start, cx);
-                } else {
-                    p.play(stub, start, cx);
-                }
-            });
-        } else if let Some(t) = start {
-            pl.update(cx, |p, _| p.seek_to(t));
+        let same_video = playing.as_deref() == Some(id.as_str());
+        let action = watch_resume_init_action(same_video, initially_paused, start.is_some(), resume.is_some());
+        match action {
+            WatchInitAction::Play | WatchInitAction::PlayPaused | WatchInitAction::Resume => {
+                let stub = VideoItem { id: id.clone(), thumbnail: innertube::default_thumb(&id), ..Default::default() };
+                pl.update(cx, |p, cx| {
+                    // keep queue if this video is in it
+                    if p.queue_pos.and_then(|pos| p.queue.get(pos)).is_some_and(|v| v.id == id) {
+                        // keep current queue position
+                    } else if let Some(pos) = p.queue.iter().position(|v| v.id == id) {
+                        p.queue_pos = Some(pos);
+                    } else if let Some((_, _, items)) = &local_playlist {
+                        p.replace_queue(items.clone(), items.iter().position(|v| v.id == id));
+                    } else {
+                        p.reset_queue();
+                    }
+                    match action {
+                        WatchInitAction::Play => p.play(stub, start, cx),
+                        WatchInitAction::PlayPaused => {
+                            // Passed into the first loadfile: a paused return must not
+                            // start then pause or unpause the outgoing file.
+                            p.play_paused(stub, start, cx);
+                        }
+                        WatchInitAction::Resume => {
+                            let saved = resume.as_ref().expect("Resume action carries saved tab state");
+                            p.play_resumed(
+                                stub,
+                                start,
+                                initially_paused,
+                                saved.prepared_paused,
+                                saved.restored.clone(),
+                                cx,
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                });
+            }
+            WatchInitAction::EnsurePausedAndSeek | WatchInitAction::EnsurePaused => {
+                pl.update(cx, |p, cx| {
+                    // Duplicate video ID in a fresh paused tab: reuse the loaded
+                    // media but give this page its own dormant prepared launch
+                    // state instead of inheriting the previous tab's EOF/Replay
+                    // and progress policy (#159).
+                    p.prepare_reused_paused_page(start, cx);
+                });
+            }
+            WatchInitAction::Seek => {
+                pl.update(cx, |p, cx| {
+                    if let Some(t) = start {
+                        p.seek_to(t);
+                    }
+                    cx.notify();
+                });
+            }
+            WatchInitAction::Reuse => {}
         }
+        let reused = matches!(
+            action,
+            WatchInitAction::EnsurePaused | WatchInitAction::EnsurePausedAndSeek | WatchInitAction::Seek | WatchInitAction::Reuse
+        );
+        let page = cx.entity_id();
+        let local_queue = local_playlist.as_ref().map(|(_, _, items)| items.as_slice());
+        pl.update(cx, |p, cx| {
+            p.claim_watch_page(page, playlist_id.as_deref(), local_queue, reused, queue_open, cx);
+        });
         let (queue_scroll, queue_scrolled_to) = {
             let scroll = ScrollHandle::new();
             let restored = pl.update(cx, |p, _| p.take_queue_scroll().map(|y| (y, p.queue_pos)));
@@ -260,6 +522,8 @@ impl WatchPage {
             player: pl,
             playlist_id,
             info: Load::Loading,
+            info_loading: false,
+            autoplay_warmup: None,
             votes: None,
             counted_rating: 0,
             rating_pop: (0, 0),
@@ -576,9 +840,37 @@ impl WatchPage {
         Some(panel.into_any_element())
     }
 
+    /// Reactivating a cached page reclaims its watch launch and retries details
+    /// discarded while inactive, without duplicating an in-flight request.
+    pub(crate) fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        let page = cx.entity_id();
+        let p = self.player.read(cx);
+        if !p.owns_watch_page(page) && p.video.as_ref().is_some_and(|video| video.id == self.id) {
+            let local_queue = self.local_playlist.as_ref().map(|(_, _, items)| items.as_slice());
+            self.player.update(cx, |p, cx| {
+                p.claim_watch_page(page, self.playlist_id.as_deref(), local_queue, true, WatchQueueOpen::Route, cx);
+                if let Load::Ready(info) = &self.info
+                    && let Some(playlist) = &info.playlist
+                    && !playlist.items.is_empty()
+                {
+                    merge_owned_playlist_window(p, page, &playlist.items, &self.id, cx);
+                }
+            });
+        }
+        if watch_info_needs_retry(matches!(self.info, Load::Loading), self.info_loading) {
+            self.load(cx);
+        }
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if cx.try_global::<SkipWatchDetails>().is_some() {
+            return;
+        }
         let id = self.id.clone();
         let pid = self.playlist_id.clone().filter(|p| !p.starts_with("local:"));
+        let page = cx.entity_id();
+        self.info_loading = true;
         self.counted_rating = store::rating(&self.id);
         if store::settings_snapshot().ryd {
             let rating_id = id.clone();
@@ -595,8 +887,10 @@ impl WatchPage {
         cx.spawn(async move |this, cx| {
             let info = blocking(move || innertube::watch_page(&id, pid.as_deref())).await;
             let _ = this.update(cx, |this, cx| {
+                this.info_loading = false;
                 // The page may have been left for another video, a background tab,
-                // a pending placeholder or closed while details were loading.
+                // a pending placeholder or closed while details were loading. The
+                // discarded page retries through ensure_loaded when it is shown again.
                 if !crate::ui::app::is_current_page(cx.entity_id(), cx) {
                     return;
                 }
@@ -631,12 +925,10 @@ impl WatchPage {
                                 }
                                 p.video = Some(v.clone());
                                 store::history_add(&v);
-                                // playlist queue
                                 if let Some(wp) = &w.playlist
                                     && !wp.items.is_empty()
-                                    && merge_playlist_window(&mut p.queue, &mut p.queue_pos, &wp.items, &full.id)
                                 {
-                                    p.on_queue_replaced();
+                                    merge_owned_playlist_window(p, page, &wp.items, &full.id, cx);
                                 }
                                 cx.notify();
                             }
@@ -647,12 +939,9 @@ impl WatchPage {
                                 && pl == player(cx)
                                 && pl.read(cx).video.as_ref().is_some_and(|v| v.id == w.id)
                         }) {
-                            // warm up the autoplay candidate so the next video starts instantly
-                            let id = n.id.clone();
-                            std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_secs(8));
-                                crate::api::streams::prefetch(&id);
-                            });
+                            // warm up the autoplay candidate so the next video starts instantly;
+                            // paused-page preparation waits for explicit playback first (#159)
+                            this.schedule_autoplay_prefetch(n.id.clone(), s.video_open_mode, cx);
                         }
                         pl.update(cx, |p, cx| {
                             if p.video.as_ref().is_some_and(|video| video.id == w.id) {
@@ -2761,6 +3050,133 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod paused_page_tests {
+    use super::{
+        WarmupPlayback, WarmupTimer, WatchInitAction, autoplay_warmup_waits_for_play, warmup_playback, watch_info_needs_retry,
+        watch_init_action, watch_resume_init_action,
+    };
+    use crate::store::VideoOpenMode;
+
+    #[::core::prelude::v1::test]
+    fn first_paused_activation_prepares_once_and_same_video_reuses_the_player() {
+        // A fresh different video in paused mode prepares with exactly one play_paused path.
+        assert_eq!(watch_init_action(false, true, false), WatchInitAction::PlayPaused);
+        assert_eq!(watch_init_action(false, true, true), WatchInitAction::PlayPaused);
+        // Normal openings still play.
+        assert_eq!(watch_init_action(false, false, false), WatchInitAction::Play);
+        assert_eq!(watch_init_action(false, false, true), WatchInitAction::Play);
+        // Restored/duplicate materialization may pre-initialize the controller and then
+        // construct the normal page: same-ID construction must not play_paused again.
+        assert_eq!(watch_init_action(true, false, false), WatchInitAction::Reuse);
+        assert_eq!(watch_init_action(true, false, true), WatchInitAction::Seek);
+        // A fresh paused tab for a video already loaded in a shared engine takes
+        // over with its own prepared launch state while pausing/seeking in place
+        // instead of reloading/preparing a second time.
+        assert_eq!(watch_init_action(true, true, false), WatchInitAction::EnsurePaused);
+        assert_eq!(watch_init_action(true, true, true), WatchInitAction::EnsurePausedAndSeek);
+    }
+
+    #[::core::prelude::v1::test]
+    fn resumed_displaced_tab_uses_saved_state_instead_of_a_fresh_paused_play() {
+        // A stale/displaced paused Watch tab must take the saved-state resume path
+        // (restored policy / ordinary paused persistence), not fresh play_paused.
+        assert_eq!(watch_resume_init_action(false, true, true, true), WatchInitAction::Resume);
+        assert_eq!(watch_resume_init_action(false, false, true, true), WatchInitAction::Resume);
+        // Fresh suspended opens keep their original actions.
+        assert_eq!(watch_resume_init_action(false, true, false, false), WatchInitAction::PlayPaused);
+        assert_eq!(watch_resume_init_action(false, false, false, false), WatchInitAction::Play);
+        // Same-ID shared-ownership transfer restores the destination's saved
+        // state instead of pausing/seeking the engine in place.
+        assert_eq!(watch_resume_init_action(true, true, false, true), WatchInitAction::Resume);
+        assert_eq!(watch_resume_init_action(true, true, true, true), WatchInitAction::Resume);
+        assert_eq!(watch_resume_init_action(true, false, true, true), WatchInitAction::Resume);
+        // Without saved state for the fresh tab, same-ID takeover still
+        // pauses/seeks in place with its own prepared launch state.
+        assert_eq!(watch_resume_init_action(true, true, false, false), WatchInitAction::EnsurePaused);
+        assert_eq!(watch_resume_init_action(true, true, true, false), WatchInitAction::EnsurePausedAndSeek);
+    }
+
+    #[::core::prelude::v1::test]
+    fn rapid_switch_during_metadata_load_retries_only_after_the_request_finishes() {
+        assert!(watch_info_needs_retry(true, false));
+        assert!(!watch_info_needs_retry(true, true), "do not duplicate an in-flight metadata request");
+        assert!(!watch_info_needs_retry(false, false), "ready or errored pages are not retried");
+        assert!(!watch_info_needs_retry(false, true));
+    }
+
+    #[::core::prelude::v1::test]
+    fn autoplay_warmup_is_deferred_only_for_paused_page_mode() {
+        assert!(autoplay_warmup_waits_for_play(VideoOpenMode::PausedPage));
+        assert!(!autoplay_warmup_waits_for_play(VideoOpenMode::Automatic));
+        assert!(!autoplay_warmup_waits_for_play(VideoOpenMode::Deferred));
+    }
+
+    #[::core::prelude::v1::test]
+    fn autoplay_warmup_stops_for_error_eof_unload_and_inactive_page() {
+        assert_eq!(warmup_playback(false, true, false, false, false, false, false, true), WarmupPlayback::Stop);
+        assert_eq!(warmup_playback(true, false, false, false, false, false, false, true), WarmupPlayback::Stop);
+        assert_eq!(warmup_playback(true, true, true, false, false, false, false, true), WarmupPlayback::Stop);
+        assert_eq!(warmup_playback(true, true, false, true, false, false, false, true), WarmupPlayback::Stop);
+        assert_eq!(warmup_playback(true, true, false, false, false, false, false, true), WarmupPlayback::Playing);
+        for (paused, buffering, loading, ready) in [
+            (true, false, false, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, true, true),
+            (false, false, false, false),
+        ] {
+            assert_eq!(warmup_playback(true, true, false, false, paused, buffering, loading, ready), WarmupPlayback::Wait);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn autoplay_warmup_timer_exists_only_during_active_playback(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct TestWarmup {
+            timer: WarmupTimer,
+            completions: usize,
+        }
+
+        let warmup = cx.update(|cx| cx.new(|_| TestWarmup::default()));
+        let transition = |cx: &mut gpui_kit::TestAppContext, playback| {
+            cx.update(|cx| {
+                warmup.update(cx, |warmup, cx| {
+                    warmup.timer.update(playback, cx, |warmup, _| warmup.completions += 1);
+                });
+            });
+        };
+        let status = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|cx| {
+                let warmup = warmup.read(cx);
+                (warmup.timer.task.is_some(), warmup.completions)
+            })
+        };
+
+        transition(cx, WarmupPlayback::Wait);
+        cx.background_executor.advance_clock(Duration::from_secs(60));
+        assert_eq!(status(cx), (false, 0), "idle preparation never arms a timer");
+
+        transition(cx, WarmupPlayback::Playing);
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        transition(cx, WarmupPlayback::Playing);
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        assert_eq!(status(cx), (true, 0));
+        transition(cx, WarmupPlayback::Wait);
+        cx.background_executor.advance_clock(Duration::from_secs(60));
+        assert_eq!(status(cx), (false, 0), "pause cancels the original deadline");
+
+        transition(cx, WarmupPlayback::Playing);
+        cx.background_executor.advance_clock(Duration::from_secs(4));
+        assert_eq!(status(cx), (true, 0));
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        assert_eq!(status(cx).1, 1, "prefetch is due after eight active seconds");
+    }
+}
+
 fn channel_menu_items(channel: &ChannelItem, subscribed: bool) -> Vec<crate::ui::app::MenuItem> {
     let mut items = Vec::with_capacity(5);
     if !channel.id.is_empty() {
@@ -2825,7 +3241,7 @@ fn queue_scroll_action(pos: Option<usize>, scrolled_to: Option<usize>, laid_out:
 /// that already has this video keeps its order and gains the window's later
 /// videos it lacks, at its end; otherwise the window becomes the queue.
 /// Returns `true` when the window replaced the queue.
-fn merge_playlist_window(queue: &mut Vec<VideoItem>, pos: &mut Option<usize>, window: &[VideoItem], current: &str) -> bool {
+pub(crate) fn merge_playlist_window(queue: &mut Vec<VideoItem>, pos: &mut Option<usize>, window: &[VideoItem], current: &str) -> bool {
     let Some(at) = queue.iter().position(|v| v.id == current) else {
         *queue = window.to_vec();
         *pos = queue.iter().position(|v| v.id == current);
@@ -2836,6 +3252,25 @@ fn merge_playlist_window(queue: &mut Vec<VideoItem>, pos: &mut Option<usize>, wi
     let later = window.iter().skip_while(|v| v.id != current).skip(1).filter(|v| !known.contains(&v.id)).cloned();
     queue.extend(later.collect::<Vec<_>>());
     false
+}
+
+pub(crate) fn merge_owned_playlist_window(
+    player: &mut Player,
+    page: EntityId,
+    window: &[VideoItem],
+    current: &str,
+    cx: &mut Context<Player>,
+) {
+    if !player.owns_watch_page(page) {
+        return;
+    }
+    let queue_serial_before = player.queue_serial();
+    if merge_playlist_window(&mut player.queue, &mut player.queue_pos, window, current) {
+        player.on_queue_replaced();
+    }
+    // Only the owning watch page's response may associate a continuation with
+    // the playlist when the stream lookup failed before the queue existed.
+    player.on_playlist_queue_merged(current, queue_serial_before, cx);
 }
 
 #[cfg(test)]

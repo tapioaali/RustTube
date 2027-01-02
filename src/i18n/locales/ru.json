@@ -171,8 +171,6 @@
   "Default speed": "Скорость по умолчанию",
   "Remember speed per channel": "Запоминать скорость для каждого канала",
   "Autoplay next video": "Автоматически включать следующее видео",
-  "Play videos automatically when opened": "Автоматически воспроизводить видео при открытии",
-  "When off, a newly opened video tab shows its thumbnail and waits for Play": "Если выключено, новая вкладка видео показывает миниатюру и ждёт нажатия «Воспроизвести»",
   "Resume where you left off": "Продолжать с места остановки",
   "Loop videos by default": "Повторять видео по умолчанию",
   "Read further ahead": "Read further ahead",
@@ -1053,5 +1051,10 @@
   "Couldn't load more notifications.": "Не удалось загрузить ещё уведомления.",
   "The inbox changed. Refresh to continue.": "Входящие изменились. Обновите страницу, чтобы продолжить.",
   "No notifications": "Нет уведомлений",
-  "You're all caught up.": "Вы всё просмотрели."
+  "You're all caught up.": "Вы всё просмотрели.",
+  "When opening a video": "При открытии видео",
+  "Play right away, load the page paused, or wait until you press Play": "Сразу воспроизводить, загрузить страницу на паузе или ждать нажатия «Смотреть»",
+  "Play automatically": "Воспроизводить автоматически",
+  "Load video page without playing": "Загрузить страницу видео без воспроизведения",
+  "Load only when Play is pressed": "Загружать только при нажатии «Смотреть»"
 }
