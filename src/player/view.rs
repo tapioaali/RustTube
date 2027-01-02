@@ -358,6 +358,81 @@ enum CapField {
     Edge,
 }
 
+/// Auto-hide margin after the visibility deadline, so the hide lands after
+/// the timeout the user sees rather than racing it.
+const CONTROLS_HIDE_MARGIN: Duration = Duration::from_millis(100);
+/// Shortest auto-hide delay, whatever the setting says.
+const CONTROLS_HIDE_MIN: Duration = Duration::from_millis(800);
+/// How long a fresh player shows its controls before the first interaction.
+const CONTROLS_INITIAL_SHOW: Duration = Duration::from_secs(3);
+
+fn controls_hide_delay(configured_ms: u64) -> Duration {
+    Duration::from_millis(configured_ms).max(CONTROLS_HIDE_MIN)
+}
+
+/// What a timer wake should do next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlsWake {
+    /// The timer was replaced or already finished; ignore the wake.
+    Stale,
+    /// The visibility deadline moved later: sleep for the remaining time.
+    Resleep(Duration),
+    /// The controls are due to hide.
+    Due,
+}
+
+/// One reschedulable auto-hide timer owned by a [`PlayerView`]. The task
+/// handle is kept even after the task finishes; the next arm replaces it and
+/// dropping the view cancels it.
+struct ControlsAutoHide {
+    show_until: Instant,
+    armed_target: Option<Instant>,
+    generation: u64,
+    task: Option<Task<()>>,
+}
+
+impl ControlsAutoHide {
+    fn new(now: Instant) -> Self {
+        Self {
+            show_until: now + CONTROLS_INITIAL_SHOW,
+            armed_target: None,
+            generation: 0,
+            task: None,
+        }
+    }
+
+    fn visible(&self, now: Instant, paused: bool, menu_open: bool, seeking: bool) -> bool {
+        paused || menu_open || seeking || now < self.show_until
+    }
+
+    /// Extend visibility to `now + hide`. An armed timer waking no earlier than
+    /// the new target is reused; a missing or later-waking one is replaced.
+    fn extend(&mut self, now: Instant, hide: Duration) -> Option<(u64, Instant)> {
+        self.show_until = now + hide;
+        let target = self.show_until + CONTROLS_HIDE_MARGIN;
+        if self.armed_target.is_some_and(|armed| target >= armed) {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.armed_target = Some(target);
+        Some((self.generation, target))
+    }
+
+    fn wake(&mut self, generation: u64, now: Instant) -> ControlsWake {
+        if generation != self.generation || self.armed_target.is_none() {
+            return ControlsWake::Stale;
+        }
+        let target = self.show_until + CONTROLS_HIDE_MARGIN;
+        if now < target {
+            self.armed_target = Some(target);
+            ControlsWake::Resleep(target.duration_since(now))
+        } else {
+            self.armed_target = None;
+            ControlsWake::Due
+        }
+    }
+}
+
 pub struct PlayerView {
     player: Entity<Player>,
     /// Repaints "Stats for nerds" every second while it's open (one task, not one per frame)
@@ -365,7 +440,7 @@ pub struct PlayerView {
     pub mini: bool,
     /// shown in the picture-in-picture window
     pub pip: bool,
-    show_until: Instant,
+    controls_hide: ControlsAutoHide,
     hovering: bool,
     menu: Option<Menu>,
     /// the whole player, measured each frame (captions sit above the controls)
@@ -415,7 +490,7 @@ impl PlayerView {
             player,
             mini,
             pip: false,
-            show_until: Instant::now() + Duration::from_secs(3),
+            controls_hide: ControlsAutoHide::new(cx.background_executor().now()),
             hovering: false,
             menu: None,
             root_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -447,25 +522,60 @@ impl PlayerView {
     }
 
     fn poke(&mut self, cx: &mut Context<Self>) {
-        let hide = Duration::from_millis(store::settings_snapshot().controls_hide_ms.max(800));
-        self.show_until = Instant::now() + hide;
-        cx.notify();
-        let until = self.show_until;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(hide + Duration::from_millis(100)).await;
-            let _ = this.update(cx, |v, cx| {
-                if v.show_until == until {
-                    // the pointer goes with the controls while it's over the video,
-                    // and comes back with them when the mouse moves
-                    let paused = v.player.read(cx).paused;
-                    if v.hovering && !v.mini && !v.controls_visible(paused) {
-                        cx.hide_cursor_until_mouse_moves();
+        self.poke_controls(true, cx);
+    }
+
+    fn poke_controls(&mut self, redraw: bool, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let hide = controls_hide_delay(store::settings_snapshot().controls_hide_ms);
+        self.touch_controls(now, hide, redraw, cx);
+    }
+
+    /// Extend the controls' visibility deadline and keep one owned timer armed
+    /// for it. A new task is spawned only when no timer is armed or the target
+    /// moved earlier; otherwise the armed task resleeps when it wakes.
+    fn touch_controls(&mut self, now: Instant, hide: Duration, redraw: bool, cx: &mut Context<Self>) {
+        if let Some((generation, target)) = self.controls_hide.extend(now, hide) {
+            let mut wait = target.saturating_duration_since(now);
+            let task = cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(wait).await;
+                let next = this.update(cx, |view, cx| {
+                    let now = cx.background_executor().now();
+                    match view.controls_hide.wake(generation, now) {
+                        ControlsWake::Stale => None,
+                        ControlsWake::Resleep(remaining) => Some(remaining),
+                        ControlsWake::Due => {
+                            view.hide_controls(now, cx);
+                            None
+                        }
                     }
-                    cx.notify();
+                });
+                match next {
+                    Ok(Some(remaining)) => wait = remaining,
+                    _ => break,
                 }
             });
-        })
-        .detach();
+            self.controls_hide.task = Some(task);
+        }
+        if redraw || !self.controls_shown {
+            cx.notify();
+        }
+    }
+
+    /// Called when the auto-hide deadline passes. Only notifies when the
+    /// controls actually leave the screen; paused playback, an open menu or an
+    /// active seek drag keep them visible without a repaint.
+    fn hide_controls(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let paused = self.player.read(cx).paused;
+        if self.controls_visible(paused, now) || !self.controls_shown {
+            return;
+        }
+        // the pointer goes with the controls while it's over the video,
+        // and comes back with them when the mouse moves
+        if self.hovering && !self.mini {
+            cx.hide_cursor_until_mouse_moves();
+        }
+        cx.notify();
     }
 
     fn frac_in(b: Bounds<Pixels>, x: Pixels) -> f32 {
@@ -490,8 +600,86 @@ impl PlayerView {
             && position.x <= sb.origin.x + sb.size.width
     }
 
-    fn controls_visible(&self, paused: bool) -> bool {
-        paused || self.menu.is_some() || self.drag_seek.is_some() || Instant::now() < self.show_until
+    fn controls_visible(&self, paused: bool, now: Instant) -> bool {
+        self.controls_hide.visible(now, paused, self.menu.is_some(), self.drag_seek.is_some())
+    }
+
+    fn mouse_moved(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let old_hover = self.hover_frac;
+        let mut redraw = false;
+        // the button was let go somewhere we didn't see
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.finish_pointer_press(cx);
+            self.pip_press = None;
+        }
+        // PiP: dragging the picture moves the window; in the mini player it
+        // moves the mini player
+        if let Some(origin) = self.pip_press.filter(|_| self.drag_seek.is_none() && !self.drag_vol && !self.drag_speed && self.drag_cap.is_none() && self.drag_align.is_none()) {
+            if (ev.position - origin).magnitude() >= 5. {
+                self.pip_press = None;
+                self.pip_moved = true;
+                if self.mini {
+                    crate::ui::app::begin_mini_drag(origin, cx);
+                } else {
+                    self.pip_move_echo = true;
+                    crate::ui::pip::begin_window_move(window);
+                }
+                return;
+            }
+        }
+        // a seek or volume drag whose release we missed (something under
+        // the pointer kept it) ends here, where the button was last held
+        if (self.drag_seek.is_some() || self.drag_vol || self.drag_speed || self.drag_cap.is_some() || self.drag_align.is_some()) && ev.pressed_button != Some(MouseButton::Left) {
+            self.finish_drag(cx);
+        }
+        if self.drag_seek.is_some() {
+            let f = Self::frac_in(self.seek_bounds.get(), ev.position.x);
+            redraw = self.drag_seek != Some(f) || self.hover_frac != Some(f);
+            self.drag_seek = Some(f);
+            self.hover_frac = Some(f);
+        } else if self.drag_vol {
+            let f = Self::frac_in(self.vol_bounds.get(), ev.position.x);
+            let before = {
+                let p = self.player.read(cx);
+                (p.volume, p.muted)
+            };
+            self.player.update(cx, |p, _| p.set_volume_live(f as f64 * 100.0));
+            let after = {
+                let p = self.player.read(cx);
+                (p.volume, p.muted)
+            };
+            redraw = before != after;
+        } else if self.drag_speed {
+            let f = Self::frac_in(self.speed_bounds.get(), ev.position.x);
+            let speed = frac_to_speed(f);
+            redraw = self.player.update(cx, |p, cx| {
+                let before = p.speed;
+                p.set_speed_live(speed);
+                let changed = p.speed != before;
+                if changed {
+                    cx.notify();
+                }
+                changed
+            });
+        } else if self.drag_align.is_some() {
+            let key = caption_align_at(Self::frac_in(self.align_bounds.get(), ev.position.x));
+            if self.drag_align != Some(key) {
+                self.drag_align = Some(key);
+                self.player.read(cx).set_caption_align_live(key);
+                redraw = true;
+            }
+        } else if self.drag_cap.is_some() {
+            let size = caption_size_at(Self::frac_in(self.cap_bounds.get(), ev.position.x));
+            if self.drag_cap != Some(size) {
+                self.drag_cap = Some(size);
+                self.player.read(cx).set_caption_size_live(size);
+                redraw = true;
+            }
+        } else {
+            self.hover_frac = Self::over_seek_bar(self.seek_bounds.get(), ev.position).then(|| Self::frac_in(self.seek_bounds.get(), ev.position.x));
+            redraw = self.hover_frac != old_hover;
+        }
+        self.poke_controls(redraw, cx);
     }
 
     /// Closes the gear menu if it is open (Esc closes it before leaving the page).
@@ -535,6 +723,518 @@ mod seek_zone_tests {
     fn an_unpainted_bar_is_no_target() {
         // until the strip is first drawn its bounds are unknown
         assert!(!PlayerView::over_seek_bar(Bounds::default(), point(px(0.), px(0.))));
+    }
+}
+
+#[cfg(test)]
+mod controls_auto_hide_tests {
+    use super::{
+        CONTROLS_HIDE_MARGIN, CONTROLS_HIDE_MIN, ControlsAutoHide, ControlsWake, Menu, PlayerView, controls_hide_delay,
+    };
+    use crate::player::controller::Player;
+    use gpui_kit::{
+        AppContext, Bounds, Entity, MouseButton, MouseMoveEvent, Subscription, TestAppContext, VisualTestContext, point, px,
+        size,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    #[::core::prelude::v1::test]
+    fn hide_delay_keeps_its_eight_hundred_millisecond_floor_and_margin() {
+        assert_eq!(CONTROLS_HIDE_MARGIN, ms(100));
+        assert_eq!(controls_hide_delay(100), CONTROLS_HIDE_MIN);
+        assert_eq!(controls_hide_delay(800), CONTROLS_HIDE_MIN);
+        assert_eq!(controls_hide_delay(2500), ms(2500));
+    }
+
+    #[::core::prelude::v1::test]
+    fn initial_visibility_uses_the_given_clock_without_a_timer() {
+        let t0 = Instant::now();
+        let state = ControlsAutoHide::new(t0);
+        assert_eq!(state.show_until, t0 + Duration::from_secs(3));
+        assert!(state.visible(t0, false, false, false));
+        assert!(!state.visible(t0 + Duration::from_secs(3), false, false, false));
+        assert!(state.visible(t0 + Duration::from_secs(10), true, false, false));
+        assert!(state.visible(t0 + Duration::from_secs(10), false, true, false));
+        assert!(state.visible(t0 + Duration::from_secs(10), false, false, true));
+        assert!(state.armed_target.is_none());
+        assert!(state.task.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn armed_timer_is_reused_for_equal_or_later_targets() {
+        let t0 = Instant::now();
+        let mut state = ControlsAutoHide::new(t0);
+        let hide = ms(2500);
+        let (generation, target) = state.extend(t0 + ms(100), hide).expect("first extension arms a timer");
+        assert_eq!(generation, 1);
+        assert_eq!(target, t0 + ms(100) + hide + CONTROLS_HIDE_MARGIN);
+        assert_eq!(state.armed_target, Some(target));
+
+        // Same clock and delay: equal target reuses the timer.
+        assert!(state.extend(t0 + ms(100), hide).is_none());
+        assert_eq!(state.generation, generation);
+        assert_eq!(state.armed_target, Some(target));
+
+        // A later event moves the deadline later; the armed task still wakes at
+        // its old target and resleeps from there.
+        assert!(state.extend(t0 + ms(200), hide).is_none());
+        assert_eq!(state.generation, generation);
+        assert_eq!(state.armed_target, Some(target));
+        assert_eq!(state.show_until, t0 + ms(200) + hide);
+    }
+
+    #[::core::prelude::v1::test]
+    fn earlier_target_rearms_with_a_new_generation() {
+        let t0 = Instant::now();
+        let mut state = ControlsAutoHide::new(t0);
+        let (generation, target) = state.extend(t0, Duration::from_secs(5)).expect("long timer arms");
+        let (next_generation, next_target) = state
+            .extend(t0 + ms(10), ms(800))
+            .expect("earlier target replaces the armed timer");
+        assert_eq!(next_generation, generation + 1);
+        assert!(next_target < target);
+        assert_eq!(state.armed_target, Some(next_target));
+        assert_eq!(state.show_until, t0 + ms(10) + ms(800));
+    }
+
+    #[::core::prelude::v1::test]
+    fn moved_deadline_resleeps_at_the_old_target_and_hides_once() {
+        let t0 = Instant::now();
+        let mut state = ControlsAutoHide::new(t0);
+        let hide = ms(2500);
+        let (generation, old_target) = state.extend(t0, hide).expect("first extension arms");
+        assert!(state.extend(t0 + Duration::from_secs(1), hide).is_none());
+        let new_target = state.show_until + CONTROLS_HIDE_MARGIN;
+        assert_eq!(new_target, old_target + Duration::from_secs(1));
+        assert_eq!(state.wake(generation, old_target), ControlsWake::Resleep(Duration::from_secs(1)));
+        assert_eq!(state.armed_target, Some(new_target));
+        assert_eq!(state.wake(generation, new_target), ControlsWake::Due);
+        assert_eq!(state.armed_target, None);
+        // A repeated or late wake after the deadline has already fired is ignored.
+        let late = new_target + Duration::from_secs(1);
+        assert_eq!(state.wake(generation, late), ControlsWake::Stale);
+        // Once expired the timer is unarmed; the next interaction arms a new one.
+        let (next_generation, next_target) = state.extend(late, hide).expect("unarmed timer arms again");
+        assert_eq!(next_generation, generation + 1);
+        assert_eq!(state.armed_target, Some(next_target));
+    }
+
+    #[::core::prelude::v1::test]
+    fn stale_generation_wake_cannot_disarm_a_newer_timer() {
+        let t0 = Instant::now();
+        let mut state = ControlsAutoHide::new(t0);
+        let (old_generation, _) = state.extend(t0, Duration::from_secs(5)).expect("long timer arms");
+        let (new_generation, new_target) = state
+            .extend(t0 + ms(10), ms(800))
+            .expect("earlier target replaces the timer");
+        assert_ne!(new_generation, old_generation);
+        let show_until = state.show_until;
+        assert_eq!(state.wake(old_generation, new_target), ControlsWake::Stale);
+        assert_eq!(state.armed_target, Some(new_target));
+        assert_eq!(state.generation, new_generation);
+        assert_eq!(state.show_until, show_until);
+        assert_eq!(state.wake(new_generation, new_target), ControlsWake::Due);
+    }
+
+    struct NotificationCounter {
+        _subscription: Subscription,
+    }
+
+    fn init_player(cx: &mut VisualTestContext) -> Entity<Player> {
+        cx.update(|_, cx| {
+            gpui_kit::init(cx);
+            crate::player::controller::init(cx);
+            let player = crate::player::controller::player(cx);
+            player.update(cx, |p, _| p.disable_engine_for_test());
+            player
+        })
+    }
+
+    fn add_player(cx: &mut VisualTestContext) -> Entity<Player> {
+        cx.update(|_, cx| {
+            let player = crate::player::controller::new_tab_player(cx);
+            player.update(cx, |p, _| p.disable_engine_for_test());
+            player
+        })
+    }
+
+    fn new_view(cx: &mut VisualTestContext, player: Entity<Player>, mini: bool) -> Entity<PlayerView> {
+        cx.update(|_, cx| cx.new(|cx| PlayerView::new(player, mini, cx)))
+    }
+
+    fn observe_view(cx: &mut VisualTestContext, view: &Entity<PlayerView>) -> (Rc<Cell<usize>>, Entity<NotificationCounter>) {
+        let count = Rc::new(Cell::new(0));
+        let seen = count.clone();
+        let view = view.clone();
+        let observer = cx.update(|_, cx| {
+            cx.new(|cx| {
+                let subscription = cx.observe(&view, move |_, _, _| seen.set(seen.get() + 1));
+                NotificationCounter { _subscription: subscription }
+            })
+        });
+        (count, observer)
+    }
+
+    fn set_playing(cx: &mut VisualTestContext, player: &Entity<Player>, playing: bool) {
+        cx.update(|_, cx| player.update(cx, |p, _| p.paused = !playing));
+    }
+
+    #[gpui_kit::test]
+    fn owned_timer_is_reused_when_the_deadline_extends(cx: &mut TestAppContext) {
+        let vcx = cx.add_empty_window();
+        let player = init_player(vcx);
+        set_playing(vcx, &player, true);
+        let view = new_view(vcx, player, false);
+        let hide = ms(2500);
+
+        let (generation, target, show_until, now) = vcx.update(|_, cx| {
+            let now = cx.background_executor().now();
+            view.update(cx, |v, cx| v.touch_controls(now, hide, false, cx));
+            let v = view.read(cx);
+            (
+                v.controls_hide.generation,
+                v.controls_hide.armed_target.expect("first touch arms one task"),
+                v.controls_hide.show_until,
+                now,
+            )
+        });
+        assert_eq!(target, show_until + CONTROLS_HIDE_MARGIN);
+        assert_eq!(target - now, hide + CONTROLS_HIDE_MARGIN);
+
+        vcx.background_executor.advance_clock(ms(500));
+        let (next_generation, next_target, next_show_until) = vcx.update(|_, cx| {
+            let now = cx.background_executor().now();
+            view.update(cx, |v, cx| v.touch_controls(now, hide, false, cx));
+            let v = view.read(cx);
+            (
+                v.controls_hide.generation,
+                v.controls_hide.armed_target.expect("task stays armed"),
+                v.controls_hide.show_until,
+            )
+        });
+        assert_eq!(next_generation, generation, "moving the deadline later reuses the armed task");
+        assert_eq!(next_target, target, "the task keeps its original wake target until then");
+        assert_eq!(next_show_until, show_until + ms(500));
+        vcx.update(|_, cx| assert!(view.read(cx).controls_hide.task.is_some()));
+    }
+
+    #[gpui_kit::test]
+    fn extended_deadline_resleeps_at_old_target_and_hides_once(cx: &mut TestAppContext) {
+        let vcx = cx.add_empty_window();
+        let player = init_player(vcx);
+        set_playing(vcx, &player, true);
+        let view = new_view(vcx, player, false);
+        let (count, _observer) = observe_view(vcx, &view);
+        let hide = ms(2500);
+
+        let (generation, old_target) = vcx.update(|_, cx| {
+            let now = cx.background_executor().now();
+            view.update(cx, |v, cx| v.touch_controls(now, hide, false, cx));
+            let v = view.read(cx);
+            (v.controls_hide.generation, v.controls_hide.armed_target.expect("timer armed"))
+        });
+        assert_eq!(count.get(), 0);
+
+        vcx.background_executor.advance_clock(Duration::from_secs(1));
+        let new_target = vcx.update(|_, cx| {
+            let now = cx.background_executor().now();
+            view.update(cx, |v, cx| v.touch_controls(now, hide, false, cx));
+            let v = view.read(cx);
+            assert_eq!(v.controls_hide.generation, generation);
+            assert_eq!(v.controls_hide.armed_target, Some(old_target));
+            v.controls_hide.show_until + CONTROLS_HIDE_MARGIN
+        });
+        assert_eq!(new_target, old_target + Duration::from_secs(1));
+
+        // Reaching the original wake target resleeps for the moved deadline.
+        vcx.background_executor.advance_clock(ms(1600));
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.controls_hide.generation, generation);
+            assert_eq!(v.controls_hide.armed_target, Some(new_target));
+            assert!(v.controls_hide.task.is_some());
+            assert!(v.controls_visible(false, cx.background_executor().now()));
+        });
+        assert_eq!(count.get(), 0, "the old deadline does not hide the controls");
+
+        // At the extended deadline it hides exactly once.
+        vcx.background_executor.advance_clock(Duration::from_secs(1));
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.controls_hide.armed_target, None);
+            assert!(v.controls_hide.task.is_some(), "the finished task never drops its own handle");
+            assert!(!v.controls_visible(false, cx.background_executor().now()));
+        });
+        assert_eq!(count.get(), 1);
+        vcx.background_executor.advance_clock(Duration::from_secs(5));
+        assert_eq!(count.get(), 1, "an expired timer does not notify again");
+    }
+
+    #[gpui_kit::test]
+    fn earlier_deadline_replaces_the_timer_and_the_old_wake_is_ignored(cx: &mut TestAppContext) {
+        let vcx = cx.add_empty_window();
+        let player = init_player(vcx);
+        set_playing(vcx, &player, true);
+        let view = new_view(vcx, player, false);
+        let (count, _observer) = observe_view(vcx, &view);
+
+        let (old_generation, old_target) = vcx.update(|_, cx| {
+            let now = cx.background_executor().now();
+            view.update(cx, |v, cx| v.touch_controls(now, Duration::from_secs(5), false, cx));
+            let v = view.read(cx);
+            (v.controls_hide.generation, v.controls_hide.armed_target.expect("long timer armed"))
+        });
+        vcx.background_executor.advance_clock(ms(100));
+        let (new_generation, new_target) = vcx.update(|_, cx| {
+            let now = cx.background_executor().now();
+            view.update(cx, |v, cx| v.touch_controls(now, ms(800), false, cx));
+            let v = view.read(cx);
+            (v.controls_hide.generation, v.controls_hide.armed_target.expect("shorter timer armed"))
+        });
+        assert_ne!(new_generation, old_generation);
+        assert!(new_target < old_target);
+
+        // The new deadline hides once, at its earlier target.
+        vcx.background_executor.advance_clock(ms(900));
+        assert_eq!(count.get(), 1);
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.controls_hide.generation, new_generation);
+            assert_eq!(v.controls_hide.armed_target, None);
+        });
+        // The replaced task's old target must not notify or mutate again.
+        vcx.background_executor.advance_clock(Duration::from_secs(5));
+        assert_eq!(count.get(), 1, "the stale wake from the replaced timer is ignored");
+    }
+
+    fn arm_then_configure_and_advance(
+        cx: &mut VisualTestContext,
+        player: Entity<Player>,
+        expected_visible: bool,
+        configure: impl FnOnce(&mut VisualTestContext, &Entity<Player>, &Entity<PlayerView>),
+    ) {
+        set_playing(cx, &player, true);
+        let view = new_view(cx, player.clone(), false);
+        let (count, _observer) = observe_view(cx, &view);
+        cx.update(|_, cx| {
+            let now = cx.background_executor().now();
+            view.update(cx, |v, cx| v.touch_controls(now, ms(800), false, cx));
+        });
+        configure(cx, &player, &view);
+        cx.background_executor.advance_clock(ms(900));
+        assert_eq!(count.get(), 0, "no visibility transition, so no notify");
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            let paused = player.read(cx).paused;
+            assert_eq!(v.controls_visible(paused, cx.background_executor().now()), expected_visible);
+            assert_eq!(v.controls_hide.armed_target, None);
+            assert!(v.controls_hide.task.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn expiry_without_a_visibility_transition_does_not_notify(cx: &mut TestAppContext) {
+        let vcx = cx.add_empty_window();
+        let first = init_player(vcx);
+
+        // Paused playback keeps the controls up.
+        arm_then_configure_and_advance(vcx, first, true, |cx, player, _| {
+            set_playing(cx, player, false);
+        });
+        // An open menu keeps them up.
+        let second = add_player(vcx);
+        arm_then_configure_and_advance(vcx, second, true, |cx, _, view| {
+            cx.update(|_, cx| view.update(cx, |v, _| v.menu = Some(Menu::Main)));
+        });
+        // An active seek drag keeps them up.
+        let third = add_player(vcx);
+        arm_then_configure_and_advance(vcx, third, true, |cx, _, view| {
+            cx.update(|_, cx| view.update(cx, |v, _| v.drag_seek = Some(0.5)));
+        });
+        // Already hidden controls do not transition either.
+        let fourth = add_player(vcx);
+        arm_then_configure_and_advance(vcx, fourth, false, |cx, _, view| {
+            cx.update(|_, cx| view.update(cx, |v, _| v.controls_shown = false));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn timers_are_owned_per_view_and_dropped_with_their_view(cx: &mut TestAppContext) {
+        let vcx = cx.add_empty_window();
+        let player_a = init_player(vcx);
+        let player_b = add_player(vcx);
+        let player_c = add_player(vcx);
+        set_playing(vcx, &player_a, true);
+        set_playing(vcx, &player_b, true);
+        set_playing(vcx, &player_c, true);
+        let view_a = new_view(vcx, player_a, false);
+        let view_b = new_view(vcx, player_b, false);
+        let view_c = new_view(vcx, player_c, false);
+        let (count_a, _observer_a) = observe_view(vcx, &view_a);
+        let (count_b, _observer_b) = observe_view(vcx, &view_b);
+        let (count_c, observer_c) = observe_view(vcx, &view_c);
+
+        vcx.update(|_, cx| {
+            let now = cx.background_executor().now();
+            view_a.update(cx, |v, cx| v.touch_controls(now, Duration::from_secs(5), false, cx));
+            view_b.update(cx, |v, cx| v.touch_controls(now, ms(800), false, cx));
+            view_c.update(cx, |v, cx| v.touch_controls(now, ms(800), false, cx));
+        });
+        // Drop C's view (and observer): its pending timer is cancelled with it.
+        drop(observer_c);
+        drop(view_c);
+        vcx.background_executor.advance_clock(Duration::from_secs(1));
+        assert_eq!(count_b.get(), 1, "B hides at its own short deadline");
+        assert_eq!(count_c.get(), 0);
+        assert_eq!(count_a.get(), 0, "A stays visible until its own later deadline");
+        vcx.update(|_, cx| {
+            let a = view_a.read(cx);
+            assert!(a.controls_visible(false, cx.background_executor().now()));
+            assert!(a.controls_hide.armed_target.is_some());
+        });
+
+        vcx.background_executor.advance_clock(Duration::from_secs(5));
+        assert_eq!(count_a.get(), 1, "A hides only at its own deadline");
+        assert_eq!(count_b.get(), 1, "B's timer does not fire again");
+        assert_eq!(count_c.get(), 0);
+    }
+
+    fn mouse_moved(cx: &mut VisualTestContext, view: &Entity<PlayerView>, x: f32, y: f32, pressed: Option<MouseButton>) {
+        let event = MouseMoveEvent {
+            position: point(px(x), px(y)),
+            pressed_button: pressed,
+            modifiers: Default::default(),
+        };
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.mouse_moved(&event, window, cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn plain_mouse_motion_suppresses_redundant_invalidation_but_keeps_visible_changes(cx: &mut TestAppContext) {
+        let vcx = cx.add_empty_window();
+        let player = init_player(vcx);
+        set_playing(vcx, &player, true);
+        let view = new_view(vcx, player.clone(), false);
+        let (count, _observer) = observe_view(vcx, &view);
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.controls_shown = true;
+                v.seek_bounds.set(Bounds::new(point(px(0.), px(100.)), size(px(200.), px(10.))));
+                v.vol_bounds.set(Bounds::new(point(px(0.), px(0.)), size(px(200.), px(10.))));
+                v.speed_bounds.set(Bounds::new(point(px(0.), px(0.)), size(px(200.), px(10.))));
+                v.cap_bounds.set(Bounds::new(point(px(0.), px(0.)), size(px(200.), px(10.))));
+                v.align_bounds.set(Bounds::new(point(px(0.), px(0.)), size(px(200.), px(10.))));
+                v.hover_frac = None;
+            });
+        });
+
+        // Repeated motion over the already-visible controls changes nothing.
+        mouse_moved(vcx, &view, 100., 40., None);
+        mouse_moved(vcx, &view, 120., 50., None);
+        assert_eq!(count.get(), 0);
+        vcx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.controls_hide.generation, 1, "repeated motion reused one timer");
+            assert!(v.controls_hide.armed_target.is_some());
+        });
+
+        // Hidden controls still reveal immediately on a plain move.
+        vcx.update(|_, cx| view.update(cx, |v, _| v.controls_shown = false));
+        mouse_moved(vcx, &view, 140., 40., None);
+        assert_eq!(count.get(), 1, "hidden controls reveal immediately");
+        vcx.update(|_, cx| view.update(cx, |v, _| v.controls_shown = true));
+        mouse_moved(vcx, &view, 150., 40., None);
+        assert_eq!(count.get(), 1, "visible unchanged controls do not notify");
+
+        // Seek preview changes still redraw; an unchanged preview does not.
+        mouse_moved(vcx, &view, 100., 105., None);
+        assert_eq!(count.get(), 2);
+        mouse_moved(vcx, &view, 100., 105., None);
+        assert_eq!(count.get(), 2);
+        mouse_moved(vcx, &view, 150., 105., None);
+        assert_eq!(count.get(), 3);
+
+        // An active seek drag invalidates when its fraction moves.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.drag_seek = Some(0.75);
+                v.hover_frac = Some(0.75);
+            });
+        });
+        let before = count.get();
+        mouse_moved(vcx, &view, 40., 105., Some(MouseButton::Left));
+        assert_eq!(count.get(), before + 1, "seek drag movement invalidates");
+        mouse_moved(vcx, &view, 40., 105., Some(MouseButton::Left));
+        assert_eq!(count.get(), before + 1, "unchanged seek drag does not invalidate");
+
+        // A volume drag invalidates only when the displayed value changes.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.drag_seek = None;
+                v.hover_frac = None;
+                v.drag_vol = true;
+            });
+            player.update(cx, |p, _| p.volume = 100.0);
+        });
+        let before = count.get();
+        mouse_moved(vcx, &view, 50., 5., Some(MouseButton::Left));
+        assert_eq!(count.get(), before + 1);
+        assert_eq!(vcx.update(|_, cx| player.read(cx).volume), 25.0);
+        mouse_moved(vcx, &view, 50., 5., Some(MouseButton::Left));
+        assert_eq!(count.get(), before + 1, "unchanged volume drag does not invalidate");
+
+        // A speed drag invalidates only when the snapped value changes.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.drag_vol = false;
+                v.drag_speed = true;
+            });
+            player.update(cx, |p, _| p.speed = 1.0);
+        });
+        let before = count.get();
+        mouse_moved(vcx, &view, 50., 5., Some(MouseButton::Left));
+        let changed = count.get();
+        assert!(changed > before, "speed change invalidates");
+        assert!(vcx.update(|_, cx| player.read(cx).speed) < 1.0);
+        mouse_moved(vcx, &view, 50., 5., Some(MouseButton::Left));
+        assert_eq!(count.get(), changed, "unchanged speed drag does not invalidate");
+
+        // Caption alignment and size drags invalidate only on value changes.
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.drag_speed = false;
+                v.drag_align = Some("left");
+            });
+        });
+        let before = count.get();
+        mouse_moved(vcx, &view, 190., 5., Some(MouseButton::Left));
+        assert_eq!(count.get(), before + 1);
+        mouse_moved(vcx, &view, 190., 5., Some(MouseButton::Left));
+        assert_eq!(count.get(), before + 1, "unchanged alignment does not invalidate");
+
+        vcx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                v.drag_align = None;
+                v.drag_cap = Some(crate::player::controller::caption_size_at(0.0));
+            });
+        });
+        let before = count.get();
+        mouse_moved(vcx, &view, 190., 5., Some(MouseButton::Left));
+        assert_eq!(count.get(), before + 1);
+        mouse_moved(vcx, &view, 190., 5., Some(MouseButton::Left));
+        assert_eq!(count.get(), before + 1, "unchanged caption size does not invalidate");
+
+        // Explicit poke callers keep redrawing immediately.
+        let before = count.get();
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.poke(cx)));
+        assert_eq!(count.get(), before + 1);
     }
 }
 
@@ -589,6 +1289,7 @@ pub(crate) fn mini_player_radius() -> Rems {
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::perf::add(&crate::perf::VIEW_RENDERS, 1);
+        let now = cx.background_executor().now();
         let p = pal(cx);
         let pl = self.player.read(cx);
         let mini = self.mini;
@@ -597,7 +1298,7 @@ impl Render for PlayerView {
         // The pointer goes with the controls while it's over the video. Not only
         // when poke's timer fires: unpausing or closing the menu with the keyboard
         // hides the controls too, without a mouse move to start a timer (#381).
-        let shown = self.controls_visible(paused);
+        let shown = self.controls_visible(paused, now);
         if self.controls_shown && !shown && !mini && (self.hovering || window.is_fullscreen()) {
             cx.hide_cursor_until_mouse_moves();
         }
@@ -614,7 +1315,7 @@ impl Render for PlayerView {
         // a mini player that went away from under the pointer never hears it leave,
         // so ask where the pointer is too
         let pointed = self.hovering && self.root_bounds.get().contains(&window.mouse_position());
-        let show = self.controls_visible(paused) || mini && pointed;
+        let show = self.controls_visible(paused, now) || mini && pointed;
         // like youtube.com, captions move up over the controls while they show
         // and back down when they hide
         let caption_margin = {
@@ -838,61 +1539,7 @@ impl Render for PlayerView {
                 }
                 cx.notify();
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                // the button was let go somewhere we didn't see
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    this.finish_pointer_press(cx);
-                    this.pip_press = None;
-                }
-                // PiP: dragging the picture moves the window; in the mini player it
-                // moves the mini player
-                if let Some(origin) = this.pip_press.filter(|_| this.drag_seek.is_none() && !this.drag_vol && !this.drag_speed && this.drag_cap.is_none() && this.drag_align.is_none()) {
-                    if (ev.position - origin).magnitude() >= 5. {
-                        this.pip_press = None;
-                        this.pip_moved = true;
-                        if this.mini {
-                            crate::ui::app::begin_mini_drag(origin, cx);
-                        } else {
-                            this.pip_move_echo = true;
-                            crate::ui::pip::begin_window_move(window);
-                        }
-                        return;
-                    }
-                }
-                // a seek or volume drag whose release we missed (something under
-                // the pointer kept it) ends here, where the button was last held
-                if (this.drag_seek.is_some() || this.drag_vol || this.drag_speed || this.drag_cap.is_some() || this.drag_align.is_some()) && ev.pressed_button != Some(MouseButton::Left) {
-                    this.finish_drag(cx);
-                }
-                if let Some(_) = this.drag_seek {
-                    let f = Self::frac_in(this.seek_bounds.get(), ev.position.x);
-                    this.drag_seek = Some(f);
-                    this.hover_frac = Some(f);
-                } else if this.drag_vol {
-                    let f = Self::frac_in(this.vol_bounds.get(), ev.position.x);
-                    this.player.update(cx, |p, _| p.set_volume_live(f as f64 * 100.0));
-                } else if this.drag_speed {
-                    let f = Self::frac_in(this.speed_bounds.get(), ev.position.x);
-                    this.player.update(cx, |p, cx| { p.set_speed_live(frac_to_speed(f)); cx.notify() });
-                } else if this.drag_align.is_some() {
-                    let key = caption_align_at(Self::frac_in(this.align_bounds.get(), ev.position.x));
-                    if this.drag_align != Some(key) {
-                        this.drag_align = Some(key);
-                        this.player.read(cx).set_caption_align_live(key);
-                        cx.notify();
-                    }
-                } else if this.drag_cap.is_some() {
-                    let size = caption_size_at(Self::frac_in(this.cap_bounds.get(), ev.position.x));
-                    if this.drag_cap != Some(size) {
-                        this.drag_cap = Some(size);
-                        this.player.read(cx).set_caption_size_live(size);
-                        cx.notify();
-                    }
-                } else {
-                    this.hover_frac = Self::over_seek_bar(this.seek_bounds.get(), ev.position).then(|| Self::frac_in(this.seek_bounds.get(), ev.position.x));
-                }
-                this.poke(cx);
-            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| this.mouse_moved(ev, window, cx)))
             // a press anywhere the seek preview shows (just above/below the
             // thin bar) seeks there, the same as pressing the bar itself. The
             // mini player's strip has no handler of its own: it seeks this way (#475)
