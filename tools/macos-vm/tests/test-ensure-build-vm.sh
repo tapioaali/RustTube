@@ -219,8 +219,12 @@ if [ "${1:-}" = "-l" ]; then
   exit 0
 fi
 if [ "${1:-}" = "-d" ]; then
-  echo "kvm=mock-present"
-  exit 0
+  if [ "${MOCK_HOST_KVM_PRESENT:-1}" = "1" ]; then
+    echo "kvm=mock-present"
+    exit 0
+  fi
+  echo "kvm=missing"
+  exit 1
 fi
 exit 0
 EOF
@@ -263,6 +267,7 @@ test_already_ready() {
   run_script
   assert_rc 0
   assert_contains "$SCEN/out" "DOCKER_ENGINE=ready"
+  assert_contains "$SCEN/out" "HOST_KVM=present"
   assert_contains "$SCEN/out" "CONTAINER_STATE=running"
   assert_contains "$SCEN/out" "CONTAINER_KVM=present"
   assert_contains "$SCEN/out" "SSH=ready"
@@ -315,6 +320,20 @@ test_persistent_kvm_error_bounded_and_diagnosed() {
   assert_contains "$SCEN/out" "DIAG_CONTAINER_LOG_BEGIN"
   assert_contains "$SCEN/out" "DIAG_DOCKER_DESKTOP: kvm=mock-present"
   assert_line_count "$SCEN/state/docker.log" '^start macos$' 3
+  assert_no_wsl_restart
+}
+
+test_missing_host_kvm_fails_fast_without_container_start() {
+  new_scenario missing-host-kvm
+  export MOCK_HOST_KVM_PRESENT=0
+  run_script --kvm-timeout 2
+  unset MOCK_HOST_KVM_PRESENT
+  assert_rc 1
+  assert_contains "$SCEN/err" "Do not retry container start while the host device is unavailable"
+  assert_contains "$SCEN/out" "BUILD_VM_STATUS=not-ready"
+  assert_contains "$SCEN/out" "DIAGNOSTICS_BEGIN phase=host-kvm-unavailable"
+  assert_contains "$SCEN/out" "DIAG_DOCKER_DESKTOP: kvm=missing"
+  assert_not_contains "$SCEN/state/docker.log" "start macos"
   assert_no_wsl_restart
 }
 
@@ -411,6 +430,7 @@ run_test "already ready reports readiness without starting anything" test_alread
 run_test "delayed Docker engine starts desktop once and polls" test_engine_delayed_starts_desktop_once
 run_test "transient KVM start errors retry then succeed" test_transient_kvm_start_errors_retry_then_succeed
 run_test "persistent KVM start error is bounded and diagnosed" test_persistent_kvm_error_bounded_and_diagnosed
+run_test "missing host /dev/kvm fails before container start" test_missing_host_kvm_fails_fast_without_container_start
 run_test "non-transient container start error is not retried" test_non_transient_start_error_not_retried
 run_test "missing container is not recreated" test_missing_container_not_recreated
 run_test "SSH readiness polls until ready" test_ssh_delayed_then_ready
