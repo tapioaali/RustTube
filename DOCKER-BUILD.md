@@ -62,11 +62,23 @@ additional owner approval is required for these routine operations:
 
 - Starting Docker Desktop and the existing `macos` container; allowing the
   Docker engine and its WSL2 virtualization environment sufficient time to
-  initialize; retrying `docker start macos` after a short bounded delay when
-  startup hits a transient `/dev/kvm` device error; and waiting for
-  `ssh rusttube-vm` and build VM readiness before declaring the environment
-  operational. Prefer `tools/macos-vm/ensure-build-vm.sh` for this routine
-  startup/readiness check.
+  initialize; verifying `/dev/kvm` exists in the `docker-desktop` WSL2 distro
+  before starting the container; waiting for `ssh rusttube-vm` and build VM
+  readiness before declaring the environment operational. Prefer
+  `tools/macos-vm/ensure-build-vm.sh` for this routine startup/readiness check.
+  On this AMD host the verified persistent WSL setting
+  `[wsl2] loadKernelModules=kvm_amd` in `%USERPROFILE%\.wslconfig` loads the
+  existing kernel module at WSL2 VM startup (see
+  [WSL2 KVM module loading and recovery](#wsl2-kvm-module-loading-and-recovery));
+  keep that setting. If host `/dev/kvm` is missing, diagnose the WSL KVM module
+  instead of repeatedly retrying container start; a bounded temporary
+  `wsl -d docker-desktop -- modprobe kvm_amd` (or `kvm_intel` on Intel) is
+  authorized only when `svm`/`vmx` and nested virtualization are present, and
+  a bounded `docker start macos` retry is only appropriate after host
+  `/dev/kvm` exists. These routine operations do not authorize stopping or
+  restarting Docker Desktop, terminating WSL distros, or running `wsl --shutdown`;
+  cold-start verification of the `.wslconfig` setting is owner-approval-gated
+  and owner-performed.
 - Fetching/checking out an owner-requested RustTube branch or commit in the
   guest clone, building, packaging, validating and transferring the artifact.
 - Attempting a verified Intel Dev prerelease after integration. Routine
@@ -86,9 +98,15 @@ Stop and ask the owner before any of the following:
 - Removing or recreating the `macos` container, deleting/replacing/reformatting
   the `macos-data` volume, reinstalling/upgrading macOS, or restoring a volume
   backup over existing storage.
-- Changing Docker Desktop resource limits/settings, host BIOS/Hyper-V/WSL
-  settings, the container image/version, guest RAM/CPU/disk allocation, or the
-  toolchain.
+- Changing Docker Desktop resource limits/settings, host BIOS/Hyper-V settings,
+  WSL settings other than the documented narrow KVM module autoload entry
+  (`[wsl2] loadKernelModules=kvm_amd` on the AMD host, or `kvm_intel` on an
+  Intel host), the container image/version, guest RAM/CPU/disk allocation, or
+  the toolchain.
+- Restarting or shutting down the entire WSL2 environment or interrupting
+  Docker Desktop/WSL for cold-start verification, including `wsl --shutdown`,
+  terminating a WSL distro, or `docker desktop stop`/`start`. This cold-start
+  check is optional, requires explicit owner approval and is owner-performed.
 - Reinstalling the Rust toolchain or Command Line Tools, running `cargo clean`,
   deleting the build cache, or registering any GitHub self-hosted runner.
 - Modifying RustTube production code, CI workflows, the IINA stack, or existing
@@ -101,7 +119,10 @@ Stop and ask the owner before any of the following:
 This is recovery documentation for a lost VM. Create resources only with owner
 approval. The host must have Docker Desktop running in Linux-container mode and
 nested virtualization/KVM available; no BIOS, Hyper-V, WSL, or Docker Desktop
-settings were changed for the verified setup.
+settings were changed for the original verified setup. A later KVM recovery
+(2027-01-02) added only `[wsl2] loadKernelModules=kvm_amd` to
+`%USERPROFILE%\.wslconfig`; see
+[WSL2 KVM module loading and recovery](#wsl2-kvm-module-loading-and-recovery).
 
 ### 1. Start the container
 
@@ -577,20 +598,32 @@ checks pass:
   If the engine is unavailable and `cmd.exe` is present, it requests one start
   of Docker Desktop (`--no-start-desktop` skips this; override the executable
   with `RUSTTUBE_DOCKER_DESKTOP_EXE`).
-- It inspects the existing `macos` container without creating or deleting
-  containers/volumes. If stopped, it retries `docker start macos` up to 6 times
-  with a 10s delay for potentially transient KVM device errors (for example
-  `no such file or directory` for `/dev/kvm` during early VM initialization),
-  then verifies the container is running and `/dev/kvm` exists inside it.
+- It waits (default up to 30s, polling every 5s) for `/dev/kvm` to exist in the
+  `docker-desktop` WSL2 distro and prints `HOST_KVM=present`. If the host device
+  is still missing it fails with
+  `DIAGNOSTICS_BEGIN phase=host-kvm-unavailable` and **does not call
+  `docker start`**, because container retries cannot create a missing or
+  unloaded host KVM device. Diagnose the WSL KVM module as described in
+  [WSL2 KVM module loading and recovery](#wsl2-kvm-module-loading-and-recovery)
+  before retrying. If neither `wsl.exe` nor `wsl` is found on `PATH`, it fails
+  fast with an explicit missing-WSL-executable error and does not blame the KVM
+  module or start the container.
+- Only after host `/dev/kvm` exists, it inspects the existing `macos` container
+  without creating or deleting containers/volumes. If stopped, it retries
+  `docker start macos` up to 6 times with a 10s delay for potentially transient
+  KVM device errors (for example `no such file or directory` for `/dev/kvm`
+  during early VM initialization), then verifies the container is running and
+  `/dev/kvm` exists inside it.
 - It waits (default up to 180s) for SSH and build readiness over
   `rusttube-vm`: guest `x86_64`, macOS version, SDK, pinned Rust toolchain
   (`1.101.0` by default), `cargo`, `git`, and the persistent guest clone
   `~/rusttube`.
 
 Key options/environment overrides: `--host`, `--engine-timeout`,
-`--start-attempts`, `--retry-delay`, `--ssh-timeout`, `--poll-interval`,
-`--toolchain`, `--no-start-desktop`; and `RUSTTUBE_BUILD_VM_HOST`,
-`RUSTTUBE_DOCKER_ENGINE_TIMEOUT`, `RUSTTUBE_CONTAINER_START_ATTEMPTS`,
+`--kvm-timeout`, `--start-attempts`, `--retry-delay`, `--ssh-timeout`,
+`--poll-interval`, `--toolchain`, `--no-start-desktop`; and
+`RUSTTUBE_BUILD_VM_HOST`, `RUSTTUBE_DOCKER_ENGINE_TIMEOUT`,
+`RUSTTUBE_KVM_READY_TIMEOUT`, `RUSTTUBE_CONTAINER_START_ATTEMPTS`,
 `RUSTTUBE_CONTAINER_RETRY_DELAY`, `RUSTTUBE_SSH_READY_TIMEOUT`,
 `RUSTTUBE_POLL_INTERVAL`, `RUSTTUBE_NO_START_DOCKER_DESKTOP`,
 `RUSTTUBE_DOCKER_DESKTOP_EXE`, `RUST_TOOLCHAIN`. On failure it prints
@@ -600,15 +633,19 @@ Docker/BIOS/Hyper-V/WSL configuration, or recreates/removes containers or
 volumes.
 
 Allow Docker Desktop and its WSL2 virtualization environment sufficient time to
-initialize: `docker info` can succeed before the VM finishes starting and
-before `/dev/kvm` is available. A single container-start failure during that
-window is not evidence of a configuration defect. Retry with a bounded delay
-and inspect diagnostics before declaring the environment blocked. The manual
-fallback remains available when the helper is unavailable:
+initialize: `docker info` can succeed before the VM finishes starting and before
+`/dev/kvm` is available. A single container-start failure during that window is
+not evidence of a configuration defect, but it is only a startup readiness
+race if host `/dev/kvm` appears after a bounded wait and `kvm_amd` initialized in
+the VM log. If host `/dev/kvm` is still absent and `/proc/misc`/`/proc/modules`
+show no KVM module, this is the persistent WSL module-loading state documented
+below, not a race; do not loop `docker start`. The manual fallback remains
+available when the helper is unavailable (check host `/dev/kvm` first):
 
 ```sh
+wsl -d docker-desktop -e sh -c 'test -e /dev/kvm && ls -l /dev/kvm'
 docker ps --filter name=^/macos$
-docker start macos       # if stopped; no approval needed for the existing container
+docker start macos       # if stopped and host /dev/kvm is present; no approval needed for the existing container
 ssh -o BatchMode=yes -o ConnectTimeout=5 rusttube-vm 'echo ready'
 ```
 
@@ -1000,6 +1037,123 @@ than another installation. (RustTube's perf log may print candidate path
 the basename from `DYLD_LIBRARY_PATH` to the IINA stack copy.) Stop the test
 process afterward unless the owner asks to leave it open.
 
+## WSL2 KVM module loading and recovery
+
+Verified on this host (Windows build 26300.10253, WSL 3.0.5.0, kernel
+6.18.58.1-microsoft-standard-WSL2, Docker Desktop 4.103.0, AMD Ryzen 7 5800X) on
+2027-01-02.
+
+### Diagnosis
+
+The WSL kernel is built with `CONFIG_KVM=m`, `CONFIG_KVM_AMD=m` and
+`CONFIG_KVM_INTEL=m` and ships the modules under
+`/lib/modules/6.18.58.1-microsoft-standard-WSL2/kernel/arch/x86/kvm/`. Since WSL
+2.5.1, kernel modules are distributed in a separate virtual drive, and WSL only
+auto-loads the default modules (`tun`, `ip_tables`, `br_netfilter`) at VM
+startup. Additional modules must be configured in `%USERPROFILE%\.wslconfig` or
+loaded manually per boot.
+
+Without that configuration the observed failing state was: `/dev/kvm` did not
+exist in `docker-desktop`; `kvm` was absent from `/proc/misc`; no `kvm` or
+`kvm_amd` module appeared in `/proc/modules` or `/sys/module`; the CPU still
+exposed `svm` on all 16 logical CPUs; and `dmesg` reported
+`Hyper-V: Nested features: 0x4a0000`. Because the module never loaded, there was
+no KVM initialization error in the kernel log. Retrying `docker start macos`
+cannot fix this state and always fails with
+`error gathering device information while adding custom device "/dev/kvm": no
+such file or directory`. Loading the existing module with
+`wsl -d docker-desktop -- modprobe kvm_amd` succeeds immediately, logs
+`kvm_amd: Nested Virtualization enabled` / `Nested Paging enabled` / Hyper-V TLB
+messages, creates `/dev/kvm` (character device 10:232) and reports
+`/sys/module/kvm_amd/parameters/nested` as `1`.
+
+This is distinct from a startup readiness race (host `/dev/kvm` appears shortly
+after VM boot) and from the AMD nested-virtualization regression reported after
+Windows update KB5127648, which presents as no `svm` in `/proc/cpuinfo`,
+`Hyper-V: Nested features: 0x0`, and `modprobe kvm_amd` failing with
+`SVM not supported by CPU`. At recovery time no relevant Windows, WSL or Docker
+Desktop update was observed around the failure; the loaded module is ephemeral
+and was absent after the WSL VM/Windows restart because no persistent
+`loadKernelModules` setting existed.
+
+### Read-only diagnostics
+
+Run from PowerShell without starting or retrying the container:
+
+```powershell
+wsl --version
+wsl -l -v
+wsl -d docker-desktop -- sh -c 'ls -l /dev/kvm; grep -i kvm /proc/misc; grep -E "^(kvm|kvm_amd|kvm_intel) " /proc/modules; grep -c svm /proc/cpuinfo; dmesg | grep -iE "kvm|Nested features" | tail -20'
+docker inspect macos --format '{{.State.Status}} {{json .HostConfig.Devices}}'
+```
+
+### Recovery procedure
+
+1. If `/dev/kvm` is missing, `/proc/misc` has no `kvm`, and `svm` (AMD) or
+   `vmx` (Intel) is exposed, load the existing module without touching
+   container or volume state:
+
+   ```powershell
+   wsl -d docker-desktop -- modprobe kvm_amd   # kvm_intel on Intel
+   wsl -d docker-desktop -- ls -l /dev/kvm
+   ```
+
+   This is immediate but temporary across `wsl --shutdown` or a Windows reboot.
+2. Make loading persistent with the documented WSL setting in
+   `%USERPROFILE%\.wslconfig` (create the file if absent and preserve any
+   existing unrelated entries):
+
+   ```ini
+   [wsl2]
+   loadKernelModules=kvm_amd
+   ```
+
+   Use `kvm_intel` on an Intel host. Do not set other WSL options as part of this
+   recovery.
+3. Optional, owner-approval-gated cold-start verification. Stopping Docker
+   Desktop or running `wsl --shutdown` restarts the entire WSL2 environment, so
+   agents must not run these commands and they are not required for routine
+   recovery. Only if the owner explicitly approves and performs the cold start
+   after confirming no unrelated containers or WSL distros have active work,
+   the owner can run:
+
+   ```powershell
+   # Owner-performed only; requires explicit owner approval.
+   docker desktop stop
+   wsl --shutdown
+   docker desktop start
+   wsl -d docker-desktop -- sh -c 'ls -l /dev/kvm; grep -E "^(kvm|kvm_amd) " /proc/modules; cat /sys/module/kvm_amd/parameters/nested'
+   ```
+
+   Expected: `/dev/kvm` exists, `kvm_amd` and `kvm` are loaded, `nested` is `1`,
+   and `dmesg` shows `kvm_amd: Nested Virtualization enabled`. On the verified
+   owner-performed cold restart the module loaded and `/dev/kvm` appeared at
+   about 0.45s of VM boot, before any container start. Without this optional
+   owner check, the `.wslconfig` setting takes effect on the next
+   owner-initiated WSL/Docker Desktop/Windows restart.
+4. Start the existing container and verify real KVM usage plus build readiness:
+
+   ```sh
+   sh tools/macos-vm/ensure-build-vm.sh
+   docker exec macos sh -c 'ls -l /dev/kvm'
+   ```
+
+   While the container runs, QEMU launches with `-accel kvm -enable-kvm` and
+   `/proc/modules` shows nonzero use counts for `kvm_amd`/`kvm`. The helper
+   reports `BUILD_VM_STATUS=ready` only after guest SSH and build readiness
+   checks pass.
+5. If `svm`/`vmx` is absent, `dmesg` reports `Hyper-V: Nested features: 0x0`,
+   or `modprobe` fails with `SVM not supported by CPU`, stop: this is a
+   host/hypervisor nested-virtualization issue (for example the KB5127648
+   regression) and needs owner-approved Windows update investigation, not a
+   container or WSL module workaround.
+
+Never recreate or delete the existing `macos` container or `macos-data` volume,
+reset Docker Desktop, unregister WSL distros, or repeatedly retry `docker start`
+while host `/dev/kvm` is missing. Only the owner may perform the optional
+cold-start verification in step 3; agents must never run `wsl --shutdown`,
+terminate WSL distros, or stop/start Docker Desktop to test this setting.
+
 ## Troubleshooting
 
 - **Docker engine unavailable:** allow sufficient time for Docker Desktop and
@@ -1013,31 +1167,33 @@ process afterward unless the owner asks to leave it open.
   (`wsl -d docker-desktop -e sh -c 'ls -l /dev/kvm'` when the engine is
   running), and Docker Desktop log/VM init-log timestamps. Do not restart the
   entire WSL2 environment or change BIOS/Hyper-V/WSL/Docker settings yourself;
-  stop and ask the owner only after bounded retries and diagnostics show a
-  persistent problem, and do not assume a root cause from a single error.
+  apart from the documented narrow KVM module recovery, stop and ask the owner
+  only after bounded retries and diagnostics show a persistent problem, and do
+  not assume a root cause from a single error.
 - **Container not running or missing:** `docker ps -a --filter name=macos`; use
-  `ensure-build-vm.sh` or start an existing stopped container with
-  `docker start macos` and wait for SSH/build readiness. A startup error such as
+  `ensure-build-vm.sh` or, after confirming host `/dev/kvm` exists, start an
+  existing stopped container with `docker start macos` and wait for SSH/build
+  readiness. A startup error such as
   `error gathering device information while adding custom device "/dev/kvm":
-  no such file or directory` can be a transient initialization race: during an
-  observed Docker Desktop WSL2 VM boot, the engine accepted a start request
-  before the VM initialized `kvm_amd` and the `/dev/kvm` device node (~20s after
-  boot); the same existing container started normally after the device appeared
-  without any configuration change. Wait and retry with a bounded policy,
-  inspect diagnostics, and do not recreate the container or run WSL restarts.
-  If the container or `macos-data` is missing, treat it as owner-approved
-  recovery and check `docker logs macos` first; do not delete volumes to fix
-  startup.
-- **KVM missing:** distinguish startup-time host device unavailability from a
-  container configuration problem. If `docker start` fails with the host
-  `/dev/kvm` device error while the VM is initializing, wait and retry bounded;
-  inspect `wsl -l -v` and `/dev/kvm` in the `docker-desktop` distro, and check
-  whether `kvm_amd` initialized in the Docker Desktop VM log. If the container
-  is running but logs show `/dev/kvm` missing/exit 88, or
-  `docker inspect macos` shows the container lacks `--device=/dev/kvm`, that is a
-  container configuration problem; creating a replacement container needs owner
-  approval. Do not restart WSL2 or change BIOS/Hyper-V/WSL/Docker settings as a
-  diagnostic shortcut.
+  no such file or directory` is only a transient readiness race if host
+  `/dev/kvm` appears after a bounded wait and the VM log shows `kvm_amd`
+  initializing; the helper waits for host `/dev/kvm` before attempting container
+  start. If host `/dev/kvm` is absent because the WSL KVM module is not loaded,
+  follow [WSL2 KVM module loading and recovery](#wsl2-kvm-module-loading-and-recovery)
+  and do not retry `docker start`; never recreate the container or delete
+  `macos-data` to fix startup. If the container or volume is missing, treat it
+  as owner-approved recovery and check `docker logs macos` first.
+- **KVM missing:** distinguish the persistent WSL module state from a container
+  configuration problem. Check `wsl -d docker-desktop -e sh -c 'ls -l /dev/kvm; grep -i kvm /proc/misc; grep -E "^(kvm|kvm_amd) " /proc/modules'`
+  and whether `svm`/`vmx` and `Hyper-V: Nested features` are present. Missing
+  device plus unloaded modules with `svm`/`vmx` present is the documented WSL
+  module-loading recovery above (temporary `modprobe` or persistent
+  `loadKernelModules` in `.wslconfig`); missing `svm`/`vmx` with
+  `Nested features: 0x0` is a host nested-virtualization issue requiring owner
+  approval, not a container workaround. If the container is running but logs
+  show `/dev/kvm` missing/exit 88, or `docker inspect macos` shows the container
+  lacks `--device=/dev/kvm`, that is a container configuration problem;
+  creating a replacement container needs owner approval.
 - **SSH unavailable:** verify Docker Desktop and `macos` are running, the proxy
   script exists at `/storage/stdio_proxy.py`, and Docker CLI is on Windows
   `PATH`. Use `ensure-build-vm.sh` to wait for guest boot and SSH/build

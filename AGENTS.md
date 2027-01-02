@@ -32,13 +32,28 @@ compatibility checks.
 
 Before building, run `sh tools/macos-vm/ensure-build-vm.sh` (or follow
 `DOCKER-BUILD.md`) to let Docker Desktop and its WSL2 virtualization environment
-initialize, retry a transient `/dev/kvm` container-start error with a bounded
-delay, and verify SSH plus Intel macOS/SDK/toolchain/guest-clone readiness. Do
-not declare the build VM blocked after a single startup error or assume a root
-cause without non-destructive diagnostics (`docker info`/`inspect`/`logs`,
-`wsl -l -v`, `/dev/kvm` presence, Docker Desktop VM log). Never restart the
-entire WSL2 environment or change WSL/BIOS/Hyper-V/Docker/container/volume
-settings without a demonstrated need and owner approval.
+initialize, wait for `/dev/kvm` in the `docker-desktop` WSL2 distro, start the
+existing container with bounded retries only after the host device exists, and
+verify SSH plus Intel macOS/SDK/toolchain/guest-clone readiness. Verified root
+cause of the 2027-01-02 missing `/dev/kvm` failure: WSL 3.0.5's modular kernel
+ships `kvm_amd` as a module and does not auto-load KVM; `%USERPROFILE%\.wslconfig`
+must keep `[wsl2] loadKernelModules=kvm_amd` on this AMD host (or `kvm_intel` on
+Intel), which loads `/dev/kvm` at WSL2 VM startup. If host `/dev/kvm` is absent,
+do not retry `docker start`; diagnose with `svm`/`vmx` and
+`Hyper-V: Nested features` plus `/proc/misc` and `/proc/modules`, then use the
+documented temporary `modprobe kvm_amd` or restore the `.wslconfig` setting from
+`DOCKER-BUILD.md`. If `svm`/`vmx` is absent, `Nested features: 0x0`, or
+`modprobe` fails, stop and report the host nested-virtualization issue. Do not
+declare the build VM blocked after a single startup error or assume a root cause
+without non-destructive diagnostics (`docker info`/`inspect`/`logs`,
+`wsl -l -v`, `/dev/kvm` presence, Docker Desktop VM log). The documented narrow
+KVM module recovery is limited to the temporary `modprobe` and the
+`[wsl2] loadKernelModules` `.wslconfig` entry. Cold-start verification restarts
+the entire WSL2/Docker environment (`wsl --shutdown`, terminating a WSL distro,
+or stopping/starting Docker Desktop), so it is optional, requires explicit owner
+approval and is owner-performed. Never restart the entire WSL2 environment or
+change WSL/BIOS/Hyper-V/Docker/container/volume settings beyond that narrow
+recovery without a demonstrated need and owner approval.
 
 Routine integration must never access the physical Mac. Obtain explicit owner
 authorization before installing the updater, deploying, testing or terminating

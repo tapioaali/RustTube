@@ -13,6 +13,7 @@
 #   RUSTTUBE_BUILD_VM_HOST               default rusttube-vm
 #   RUSTTUBE_BUILD_CONTAINER             default macos
 #   RUSTTUBE_DOCKER_ENGINE_TIMEOUT       seconds, default 180
+#   RUSTTUBE_KVM_READY_TIMEOUT           seconds, default 30
 #   RUSTTUBE_CONTAINER_START_ATTEMPTS    default 6
 #   RUSTTUBE_CONTAINER_RETRY_DELAY       seconds, default 10
 #   RUSTTUBE_SSH_READY_TIMEOUT           seconds, default 180
@@ -30,6 +31,7 @@ export MSYS_NO_PATHCONV
 SSH_HOST="${RUSTTUBE_BUILD_VM_HOST:-rusttube-vm}"
 CONTAINER_NAME="${RUSTTUBE_BUILD_CONTAINER:-macos}"
 ENGINE_TIMEOUT="${RUSTTUBE_DOCKER_ENGINE_TIMEOUT:-180}"
+KVM_TIMEOUT="${RUSTTUBE_KVM_READY_TIMEOUT:-30}"
 START_ATTEMPTS="${RUSTTUBE_CONTAINER_START_ATTEMPTS:-6}"
 RETRY_DELAY="${RUSTTUBE_CONTAINER_RETRY_DELAY:-10}"
 SSH_TIMEOUT="${RUSTTUBE_SSH_READY_TIMEOUT:-180}"
@@ -54,15 +56,17 @@ usage() {
   cat <<'EOF'
 Usage: ensure-build-vm.sh [options]
 
-Waits for Docker Desktop's engine, starts the existing stopped macOS container
-with bounded retries for transient KVM startup errors, then verifies SSH
-connectivity and Intel macOS build readiness. Read-only diagnostics are printed
-before any not-ready outcome.
+Waits for Docker Desktop's engine, verifies /dev/kvm exists in the WSL2
+docker-desktop distro before starting the existing macOS container, retries
+container start only for transient errors after the device is present, then
+verifies SSH connectivity and Intel macOS build readiness. Read-only diagnostics
+are printed before any not-ready outcome.
 
 Options:
   --host HOST              SSH host alias (default: rusttube-vm)
   --container NAME         Existing Docker container name (default: macos)
   --engine-timeout SEC     Docker engine wait budget (default: 180)
+  --kvm-timeout SEC        Host /dev/kvm wait budget before container start (default: 30)
   --start-attempts N       Maximum container start attempts (default: 6)
   --retry-delay SEC        Delay between transient KVM start retries (default: 10)
   --ssh-timeout SEC        SSH/build-readiness wait budget (default: 180)
@@ -87,6 +91,9 @@ while [ "$#" -gt 0 ]; do
     --engine-timeout)
       [ "$#" -ge 2 ] || { echo "ERROR: --engine-timeout requires a value" >&2; exit 1; }
       ENGINE_TIMEOUT="$2"; shift 2 ;;
+    --kvm-timeout)
+      [ "$#" -ge 2 ] || { echo "ERROR: --kvm-timeout requires a value" >&2; exit 1; }
+      KVM_TIMEOUT="$2"; shift 2 ;;
     --start-attempts)
       [ "$#" -ge 2 ] || { echo "ERROR: --start-attempts requires a value" >&2; exit 1; }
       START_ATTEMPTS="$2"; shift 2 ;;
@@ -129,6 +136,7 @@ require_uint() {
 }
 
 require_uint ENGINE_TIMEOUT "$ENGINE_TIMEOUT" 1
+require_uint KVM_TIMEOUT "$KVM_TIMEOUT" 1
 require_uint START_ATTEMPTS "$START_ATTEMPTS" 1
 require_uint RETRY_DELAY "$RETRY_DELAY" 0
 require_uint SSH_TIMEOUT "$SSH_TIMEOUT" 1
@@ -140,6 +148,7 @@ case "$RUST_TOOLCHAIN" in
 esac
 
 ENGINE_ATTEMPTS=$(( (ENGINE_TIMEOUT + POLL_INTERVAL - 1) / POLL_INTERVAL ))
+KVM_ATTEMPTS=$(( (KVM_TIMEOUT + POLL_INTERVAL - 1) / POLL_INTERVAL ))
 SSH_ATTEMPTS=$(( (SSH_TIMEOUT + POLL_INTERVAL - 1) / POLL_INTERVAL ))
 
 status_not_ready() {
@@ -184,12 +193,15 @@ diagnostics() {
 
   wsl_bin=$(find_wsl)
   if [ -n "$wsl_bin" ]; then
+    printf 'DIAG_WSL_EXECUTABLE=present path=%s\n' "$wsl_bin"
     printf 'DIAG_WSL_LIST_BEGIN\n'
     "$wsl_bin" -l -v 2>&1 | tr -d '\000' | sed 's/^/DIAG_WSL: /' || true
     printf 'DIAG_WSL_LIST_END\n'
     if docker info >/dev/null 2>&1; then
-      "$wsl_bin" -d docker-desktop -e sh -c 'if [ -e /dev/kvm ]; then echo kvm=present; else echo kvm=missing; fi; dmesg 2>/dev/null | grep -i kvm | tail -5' 2>&1 | tr -d '\000' | sed 's/^/DIAG_DOCKER_DESKTOP: /' || true
+      "$wsl_bin" -d docker-desktop -e sh -c 'if [ -e /dev/kvm ]; then echo kvm=present; else echo kvm=missing; fi; printf "kvm_proc_misc="; grep -c " kvm$" /proc/misc 2>/dev/null || true; printf "kvm_modules="; grep -c "^kvm" /proc/modules 2>/dev/null || true; printf "host_svm_vmx_cpus="; grep -cE "(^| )(svm|vmx)( |$)" /proc/cpuinfo 2>/dev/null || true; dmesg 2>/dev/null | grep -iE "kvm|Nested features" | tail -8' 2>&1 | tr -d '\000' | sed 's/^/DIAG_DOCKER_DESKTOP: /' || true
     fi
+  else
+    printf 'DIAG_WSL_EXECUTABLE=missing\n'
   fi
   printf 'DIAGNOSTICS_END phase=%s\n' "$phase"
 }
@@ -222,6 +234,34 @@ ensure_engine() {
   done
   printf 'ERROR: Docker engine did not become ready within %ss; Docker Desktop or its WSL2 VM may still be initializing.\n' "$ENGINE_TIMEOUT" >&2
   diagnostics engine-unavailable
+  status_not_ready
+}
+
+host_kvm_present() {
+  "$1" -d docker-desktop -e sh -c 'test -e /dev/kvm' >/dev/null 2>&1
+}
+
+ensure_host_kvm() {
+  wsl_bin=$(find_wsl)
+  if [ -z "$wsl_bin" ]; then
+    printf 'ERROR: WSL executable not found (wsl.exe or wsl not on PATH); cannot verify /dev/kvm in the docker-desktop WSL2 distro. This is not a KVM-module diagnosis; fix PATH or the WSL installation, and do not retry container start.\n' >&2
+    diagnostics wsl-executable-missing
+    status_not_ready
+  fi
+  printf 'Waiting up to %ss for /dev/kvm in docker-desktop...\n' "$KVM_TIMEOUT"
+  attempt=1
+  while [ "$attempt" -le "$KVM_ATTEMPTS" ]; do
+    if host_kvm_present "$wsl_bin"; then
+      printf 'HOST_KVM=present\n'
+      return 0
+    fi
+    if [ "$attempt" -lt "$KVM_ATTEMPTS" ]; then
+      sleep "$POLL_INTERVAL"
+    fi
+    attempt=$((attempt + 1))
+  done
+  printf 'ERROR: /dev/kvm is missing in the docker-desktop WSL2 distro after %ss. Do not retry container start while the host device is unavailable; diagnose the WSL KVM module as documented in DOCKER-BUILD.md (verify svm/vmx and nested features, then load the existing kvm_amd/kvm_intel module or configure loadKernelModules in .wslconfig).\n' "$KVM_TIMEOUT" >&2
+  diagnostics host-kvm-unavailable
   status_not_ready
 }
 
@@ -342,5 +382,6 @@ PROBE_EOF
 }
 
 ensure_engine
+ensure_host_kvm
 ensure_container
 ensure_ssh_ready
