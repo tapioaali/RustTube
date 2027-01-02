@@ -118,9 +118,11 @@ remain separately bounded.
   cleared when a paused page takes over the selected tab. Hover stream prefetch
   remains automatic-only; autoplay-next prefetch warming waits for actual
   ready, unpaused, non-buffering playback in paused-page mode, counts only active
-  playback time toward the eight-second delay, stops polling on error/eof/unload
-  or a cached/inactive page, rechecks active playback after the delay, and still
-  computes and honors the candidate at end. An unavailable playlist entry on an
+  playback time toward the eight-second delay, cancels on error/eof/unload or a
+  cached/inactive page, and rechecks active playback after the delay. The timer
+  is armed by active playback transitions and does not run while waiting for
+  Play, paused, or buffering. The watch page still computes and honors the
+  candidate at end. An unavailable playlist entry on an
   unplayed prepared paused page keeps its error visible, retains the pending
   queue continuation even when no successor exists yet, and does not schedule or
   run the delayed next-entry timer while the prepared pause remains unreleased;
@@ -128,8 +130,11 @@ remain separately bounded.
   continuation. A lookup that fails before a playlist watch link has initialized
   its queue still retains the failed load and entry identity; that load's own
   playlist response can establish the queue association once, while unrelated
-  queue or load replacement invalidates it. The continuation identifies the
-  failed load and queue entry instead of storing a numeric queue index: when it
+  queue or load replacement invalidates it. A same-video shared-player takeover
+  invalidates the outgoing launch's pending continuation and timer. If the
+  destination adopts the failed media, it establishes its own continuation
+  against its playlist. The continuation identifies the failed load and queue
+  entry instead of storing a numeric queue index: when it
   fires it resolves the current entry position and successor from the live
   queue, so a playlist page appended after the failure or a queue move after
   Play but before the timer deadline is honored, while replacing the load,

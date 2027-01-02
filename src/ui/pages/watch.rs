@@ -13,6 +13,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Live chat of a running stream, polled while the page is open.
 struct LiveChat {
@@ -49,6 +50,7 @@ pub struct WatchPage {
     /// A watch-details request is in flight; if it finishes while this page is
     /// inactive it is discarded and `ensure_loaded` retries on reactivation.
     info_loading: bool,
+    autoplay_warmup: Option<AutoplayWarmup>,
     votes: Option<Votes>,
     /// the like state when the counts were fetched, already part of them
     counted_rating: i8,
@@ -209,20 +211,17 @@ pub(crate) fn autoplay_warmup_waits_for_play(mode: store::VideoOpenMode) -> bool
     mode == store::VideoOpenMode::PausedPage
 }
 
-/// Poll outcome for paused-page autoplay warmup.
+const AUTOPLAY_WARMUP_DELAY: Duration = Duration::from_secs(8);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AutoplayWarmupPoll {
+enum WarmupPlayback {
     Wait,
-    Start,
+    Playing,
     Stop,
 }
 
-/// Decides whether paused-page autoplay warmup should keep waiting, begin its
-/// eight-second real-playback timer, or stop polling. Error/eof/unload and a
-/// cached or no-longer-current page stop immediately; merely unpausing while the
-/// player is still loading/buffering/not ready is not actual playback.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn autoplay_warmup_poll(
+fn warmup_playback(
     page_current: bool,
     video_matches: bool,
     error: bool,
@@ -231,132 +230,121 @@ pub(crate) fn autoplay_warmup_poll(
     buffering: bool,
     loading: bool,
     playback_ready: bool,
-) -> AutoplayWarmupPoll {
+) -> WarmupPlayback {
     if !page_current || !video_matches || error || eof {
-        return AutoplayWarmupPoll::Stop;
+        return WarmupPlayback::Stop;
     }
     if playback_ready && !paused && !buffering && !loading {
-        AutoplayWarmupPoll::Start
+        WarmupPlayback::Playing
     } else {
-        AutoplayWarmupPoll::Wait
+        WarmupPlayback::Wait
     }
 }
 
-/// Accumulates only intervals during which playback is actually running, so
-/// paused/buffering/loading gaps do not count toward the warmup delay.
-pub(crate) fn autoplay_warmup_tick(
-    accumulated: std::time::Duration,
-    elapsed: std::time::Duration,
-    state: AutoplayWarmupPoll,
-) -> std::time::Duration {
-    if state == AutoplayWarmupPoll::Start { accumulated + elapsed } else { accumulated }
+#[derive(Default)]
+struct WarmupTimer {
+    played: Duration,
+    started_at: Option<Instant>,
+    task: Option<Task<()>>,
 }
 
-/// Final warmup guard: the timer threshold is only enough if playback is still
-/// active at that moment (a pause after ready playback must not prefetch).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn autoplay_warmup_can_prefetch(
-    page_current: bool,
-    video_matches: bool,
-    error: bool,
-    eof: bool,
-    paused: bool,
-    buffering: bool,
-    loading: bool,
-    playback_ready: bool,
-) -> bool {
-    autoplay_warmup_poll(
-        page_current,
-        video_matches,
-        error,
-        eof,
-        paused,
-        buffering,
-        loading,
-        playback_ready,
-    ) == AutoplayWarmupPoll::Start
+impl WarmupTimer {
+    fn update<T: 'static>(
+        &mut self,
+        playback: WarmupPlayback,
+        cx: &mut Context<T>,
+        on_elapsed: impl FnOnce(&mut T, &mut Context<T>) + 'static,
+    ) {
+        let now = cx.background_executor().now();
+        if playback != WarmupPlayback::Playing {
+            if let Some(started_at) = self.started_at.take() {
+                self.played += now.duration_since(started_at);
+            }
+            self.task = None;
+            return;
+        }
+        if self.started_at.is_some() {
+            return;
+        }
+        self.started_at = Some(now);
+        let delay = AUTOPLAY_WARMUP_DELAY.saturating_sub(self.played);
+        let timer = cx.background_executor().timer(delay);
+        self.task = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, on_elapsed);
+        }));
+    }
+}
+
+struct AutoplayWarmup {
+    candidate_id: String,
+    timer: WarmupTimer,
+    _player_observer: Subscription,
+    _page_observer: Option<Subscription>,
 }
 
 /// Warms the autoplay candidate after eight seconds of real playback. In
-/// paused-page mode the page may be prepared and paused for a long time, so the
-/// prefetch waits for explicit playback to actually start, counts only active
-/// playback time, and stops when the page is no longer current/visible, the
-/// video changes/unloads, or the player errors or ends. The final guard also
-/// rechecks active playback so a pause during the delay cannot prefetch. The
-/// autoplay-next candidate is still set regardless.
-fn schedule_autoplay_prefetch(
-    video_id: String,
-    candidate_id: String,
-    pl: Entity<Player>,
-    mode: store::VideoOpenMode,
-    cx: &mut Context<WatchPage>,
-) {
-    if !autoplay_warmup_waits_for_play(mode) {
-        // warm up the autoplay candidate so the next video starts instantly
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(8));
-            crate::api::streams::prefetch(&candidate_id);
-        });
-        return;
-    }
-    let page_id = cx.entity_id();
-    cx.spawn(async move |this, cx| {
-        let mut played = std::time::Duration::ZERO;
-        let mut last_tick = std::time::Instant::now();
-        loop {
-            let watch_id = video_id.clone();
-            let player = pl.clone();
-            let state = this.update(cx, |_, cx| {
-                let p = player.read(cx);
-                let active_page = crate::ui::app::is_current_page(page_id, cx)
-                    && crate::ui::app::showing_watch_page(&watch_id, cx);
-                autoplay_warmup_poll(
-                    active_page,
-                    p.video.as_ref().is_some_and(|v| v.id == watch_id),
-                    p.error.is_some(),
-                    p.eof,
-                    p.paused,
-                    p.buffering,
-                    p.loading,
-                    p.playback_ready,
-                )
+/// paused-page mode only player and page changes are observed while idle; the
+/// one-shot timer exists only while playback is active.
+impl WatchPage {
+    fn schedule_autoplay_prefetch(&mut self, candidate_id: String, mode: store::VideoOpenMode, cx: &mut Context<Self>) {
+        if !autoplay_warmup_waits_for_play(mode) {
+            std::thread::spawn(move || {
+                std::thread::sleep(AUTOPLAY_WARMUP_DELAY);
+                crate::api::streams::prefetch(&candidate_id);
             });
-            match state {
-                Ok(AutoplayWarmupPoll::Stop) | Err(_) => return,
-                Ok(state) => {
-                    let now = std::time::Instant::now();
-                    played = autoplay_warmup_tick(played, now.duration_since(last_tick), state);
-                    last_tick = now;
-                    if played >= std::time::Duration::from_secs(8) {
-                        break;
+            return;
+        }
+        let player_observer = cx.observe(&self.player, |this, _, cx| this.update_autoplay_warmup(cx));
+        let app = cx.try_global::<crate::ui::app::AppHandle>().and_then(|handle| handle.0.upgrade());
+        let page_observer = app.map(|app| cx.observe(&app, |this, _, cx| this.update_autoplay_warmup(cx)));
+        self.autoplay_warmup = Some(AutoplayWarmup {
+            candidate_id,
+            timer: WarmupTimer::default(),
+            _player_observer: player_observer,
+            _page_observer: page_observer,
+        });
+        self.update_autoplay_warmup(cx);
+    }
+
+    fn warmup_playback(&self, cx: &Context<Self>) -> WarmupPlayback {
+        let p = self.player.read(cx);
+        warmup_playback(
+            crate::ui::app::is_current_page(cx.entity_id(), cx)
+                && crate::ui::app::showing_watch_page(&self.id, cx)
+                && self.player == player(cx)
+                && p.owns_watch_page(cx.entity_id()),
+            p.video.as_ref().is_some_and(|video| video.id == self.id),
+            p.error.is_some(),
+            p.eof,
+            p.paused,
+            p.buffering,
+            p.loading,
+            p.playback_ready,
+        )
+    }
+
+    fn update_autoplay_warmup(&mut self, cx: &mut Context<Self>) {
+        if self.autoplay_warmup.is_none() {
+            return;
+        }
+        let playback = self.warmup_playback(cx);
+        if playback == WarmupPlayback::Stop {
+            self.autoplay_warmup = None;
+            return;
+        }
+        if let Some(warmup) = &mut self.autoplay_warmup {
+            warmup.timer.update(playback, cx, |this, cx| {
+                if this.warmup_playback(cx) == WarmupPlayback::Playing {
+                    if let Some(warmup) = this.autoplay_warmup.take() {
+                        crate::api::streams::prefetch(&warmup.candidate_id);
                     }
+                } else {
+                    this.update_autoplay_warmup(cx);
                 }
-            }
-            cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+            });
         }
-        let watch_id = video_id.clone();
-        let player = pl.clone();
-        let still_here = this
-            .update(cx, |_, cx| {
-                let p = player.read(cx);
-                autoplay_warmup_can_prefetch(
-                    crate::ui::app::is_current_page(page_id, cx)
-                        && crate::ui::app::showing_watch_page(&watch_id, cx),
-                    p.video.as_ref().is_some_and(|v| v.id == watch_id),
-                    p.error.is_some(),
-                    p.eof,
-                    p.paused,
-                    p.buffering,
-                    p.loading,
-                    p.playback_ready,
-                )
-            })
-            .unwrap_or(false);
-        if still_here {
-            crate::api::streams::prefetch(&candidate_id);
-        }
-    })
-    .detach();
+    }
 }
 
 pub fn toggle_chapters(cx: &mut App) {
@@ -513,6 +501,15 @@ impl WatchPage {
             }
             WatchInitAction::Reuse => {}
         }
+        let reused = matches!(
+            action,
+            WatchInitAction::EnsurePaused | WatchInitAction::EnsurePausedAndSeek | WatchInitAction::Seek | WatchInitAction::Reuse
+        );
+        let page = cx.entity_id();
+        let local_queue = local_playlist.as_ref().map(|(_, _, items)| items.as_slice());
+        pl.update(cx, |p, cx| {
+            p.claim_watch_page(page, playlist_id.as_deref(), local_queue, reused, cx);
+        });
         let (queue_scroll, queue_scrolled_to) = {
             let scroll = ScrollHandle::new();
             let restored = pl.update(cx, |p, _| p.take_queue_scroll().map(|y| (y, p.queue_pos)));
@@ -529,6 +526,7 @@ impl WatchPage {
             playlist_id,
             info: Load::Loading,
             info_loading: false,
+            autoplay_warmup: None,
             votes: None,
             counted_rating: 0,
             rating_pop: (0, 0),
@@ -845,9 +843,23 @@ impl WatchPage {
         Some(panel.into_any_element())
     }
 
-    /// Reactivating a cached page must retry watch details whose request was
-    /// discarded while another tab was active, without duplicating an in-flight one.
+    /// Reactivating a cached page reclaims its watch launch and retries details
+    /// discarded while inactive, without duplicating an in-flight request.
     pub(crate) fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
+        let page = cx.entity_id();
+        let p = self.player.read(cx);
+        if !p.owns_watch_page(page) && p.video.as_ref().is_some_and(|video| video.id == self.id) {
+            let local_queue = self.local_playlist.as_ref().map(|(_, _, items)| items.as_slice());
+            self.player.update(cx, |p, cx| {
+                p.claim_watch_page(page, self.playlist_id.as_deref(), local_queue, true, cx);
+                if let Load::Ready(info) = &self.info
+                    && let Some(playlist) = &info.playlist
+                    && !playlist.items.is_empty()
+                {
+                    merge_owned_playlist_window(p, page, &playlist.items, &self.id, cx);
+                }
+            });
+        }
         if watch_info_needs_retry(matches!(self.info, Load::Loading), self.info_loading) {
             self.load(cx);
         }
@@ -856,6 +868,7 @@ impl WatchPage {
     fn load(&mut self, cx: &mut Context<Self>) {
         let id = self.id.clone();
         let pid = self.playlist_id.clone().filter(|p| !p.starts_with("local:"));
+        let page = cx.entity_id();
         self.info_loading = true;
         self.counted_rating = store::rating(&self.id);
         if store::settings_snapshot().ryd {
@@ -911,18 +924,10 @@ impl WatchPage {
                                 }
                                 p.video = Some(v.clone());
                                 store::history_add(&v);
-                                // playlist queue
                                 if let Some(wp) = &w.playlist
                                     && !wp.items.is_empty()
                                 {
-                                    let queue_serial_before = p.queue_serial();
-                                    if merge_playlist_window(&mut p.queue, &mut p.queue_pos, &wp.items, &full.id) {
-                                        p.on_queue_replaced();
-                                    }
-                                    // This load's own playlist response may establish the
-                                    // queue association for an unavailable lookup that finished
-                                    // before the queue existed (#159).
-                                    p.on_playlist_queue_merged(&full.id, queue_serial_before, cx);
+                                    merge_owned_playlist_window(p, page, &wp.items, &full.id, cx);
                                 }
                                 cx.notify();
                             }
@@ -935,13 +940,7 @@ impl WatchPage {
                         }) {
                             // warm up the autoplay candidate so the next video starts instantly;
                             // paused-page preparation waits for explicit playback first (#159)
-                            schedule_autoplay_prefetch(
-                                w.id.clone(),
-                                n.id.clone(),
-                                pl.clone(),
-                                s.video_open_mode,
-                                cx,
-                            );
+                            this.schedule_autoplay_prefetch(n.id.clone(), s.video_open_mode, cx);
                         }
                         pl.update(cx, |p, cx| {
                             if p.video.as_ref().is_some_and(|video| video.id == w.id) {
@@ -3053,8 +3052,7 @@ mod tests {
 #[cfg(test)]
 mod paused_page_tests {
     use super::{
-        AutoplayWarmupPoll, WatchInitAction, autoplay_warmup_can_prefetch, autoplay_warmup_poll,
-        autoplay_warmup_tick, autoplay_warmup_waits_for_play, watch_info_needs_retry,
+        WarmupPlayback, WarmupTimer, WatchInitAction, autoplay_warmup_waits_for_play, warmup_playback, watch_info_needs_retry,
         watch_init_action, watch_resume_init_action,
     };
     use crate::store::VideoOpenMode;
@@ -3114,66 +3112,67 @@ mod paused_page_tests {
     }
 
     #[::core::prelude::v1::test]
-    fn autoplay_warmup_poll_stops_for_error_eof_unload_and_inactive_page() {
-        let poll = |page_current: bool,
-                    video_matches: bool,
-                    error: bool,
-                    eof: bool,
-                    paused: bool,
-                    buffering: bool,
-                    loading: bool,
-                    playback_ready: bool| {
-            autoplay_warmup_poll(
-                page_current,
-                video_matches,
-                error,
-                eof,
-                paused,
-                buffering,
-                loading,
-                playback_ready,
-            )
-        };
-        // Prepared paused page on the current/visible page waits for explicit playback.
-        assert_eq!(poll(true, true, false, false, true, false, false, false), AutoplayWarmupPoll::Wait);
-        // Cached/inactive independent page, unloaded/switched video, error and eof stop polling.
-        assert_eq!(poll(false, true, false, false, true, false, false, false), AutoplayWarmupPoll::Stop);
-        assert_eq!(poll(true, false, false, false, true, false, false, false), AutoplayWarmupPoll::Stop);
-        assert_eq!(poll(true, true, true, false, false, false, false, true), AutoplayWarmupPoll::Stop);
-        assert_eq!(poll(true, true, false, true, false, false, false, true), AutoplayWarmupPoll::Stop);
-        // Mere unpause while buffering/loading/not-ready is not actual playback.
-        assert_eq!(poll(true, true, false, false, false, true, false, true), AutoplayWarmupPoll::Wait);
-        assert_eq!(poll(true, true, false, false, false, false, true, true), AutoplayWarmupPoll::Wait);
-        assert_eq!(poll(true, true, false, false, false, false, false, false), AutoplayWarmupPoll::Wait);
-        // Ready, unpaused, buffered playback starts the 8-second warmup timer.
-        assert_eq!(poll(true, true, false, false, false, false, false, true), AutoplayWarmupPoll::Start);
-    }
-
-    #[::core::prelude::v1::test]
-    fn autoplay_warmup_counts_only_active_playback_and_rechecks_pause_after_delay() {
-        use std::time::Duration;
-        let start = AutoplayWarmupPoll::Start;
-        let wait = AutoplayWarmupPoll::Wait;
-        // Only Start intervals accumulate; paused/buffering gaps are ignored.
-        assert_eq!(autoplay_warmup_tick(Duration::ZERO, Duration::from_secs(3), start), Duration::from_secs(3));
-        assert_eq!(autoplay_warmup_tick(Duration::from_secs(3), Duration::from_secs(5), wait), Duration::from_secs(3));
-        assert_eq!(autoplay_warmup_tick(Duration::from_secs(3), Duration::from_secs(5), start), Duration::from_secs(8));
-        // The post-delay guard rejects a page that paused/buffered/stopped being ready.
-        assert!(autoplay_warmup_can_prefetch(true, true, false, false, false, false, false, true));
+    fn autoplay_warmup_stops_for_error_eof_unload_and_inactive_page() {
+        assert_eq!(warmup_playback(false, true, false, false, false, false, false, true), WarmupPlayback::Stop);
+        assert_eq!(warmup_playback(true, false, false, false, false, false, false, true), WarmupPlayback::Stop);
+        assert_eq!(warmup_playback(true, true, true, false, false, false, false, true), WarmupPlayback::Stop);
+        assert_eq!(warmup_playback(true, true, false, true, false, false, false, true), WarmupPlayback::Stop);
+        assert_eq!(warmup_playback(true, true, false, false, false, false, false, true), WarmupPlayback::Playing);
         for (paused, buffering, loading, ready) in [
+            (true, false, false, false),
             (true, false, false, true),
             (false, true, false, true),
             (false, false, true, true),
             (false, false, false, false),
         ] {
-            assert!(
-                !autoplay_warmup_can_prefetch(true, true, false, false, paused, buffering, loading, ready),
-                "paused={paused} buffering={buffering} loading={loading} ready={ready}"
-            );
+            assert_eq!(warmup_playback(true, true, false, false, paused, buffering, loading, ready), WarmupPlayback::Wait);
         }
-        assert!(!autoplay_warmup_can_prefetch(false, true, false, false, false, false, false, true));
-        assert!(!autoplay_warmup_can_prefetch(true, true, true, false, false, false, false, true));
-        assert!(!autoplay_warmup_can_prefetch(true, true, false, true, false, false, false, true));
+    }
+
+    #[gpui_kit::test]
+    fn autoplay_warmup_timer_exists_only_during_active_playback(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct TestWarmup {
+            timer: WarmupTimer,
+            completions: usize,
+        }
+
+        let warmup = cx.update(|cx| cx.new(|_| TestWarmup::default()));
+        let transition = |cx: &mut gpui_kit::TestAppContext, playback| {
+            cx.update(|cx| {
+                warmup.update(cx, |warmup, cx| {
+                    warmup.timer.update(playback, cx, |warmup, _| warmup.completions += 1);
+                });
+            });
+        };
+        let status = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update(|cx| {
+                let warmup = warmup.read(cx);
+                (warmup.timer.task.is_some(), warmup.completions)
+            })
+        };
+
+        transition(cx, WarmupPlayback::Wait);
+        cx.background_executor.advance_clock(Duration::from_secs(60));
+        assert_eq!(status(cx), (false, 0), "idle preparation never arms a timer");
+
+        transition(cx, WarmupPlayback::Playing);
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        transition(cx, WarmupPlayback::Playing);
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        assert_eq!(status(cx), (true, 0));
+        transition(cx, WarmupPlayback::Wait);
+        cx.background_executor.advance_clock(Duration::from_secs(60));
+        assert_eq!(status(cx), (false, 0), "pause cancels the original deadline");
+
+        transition(cx, WarmupPlayback::Playing);
+        cx.background_executor.advance_clock(Duration::from_secs(4));
+        assert_eq!(status(cx), (true, 0));
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        assert_eq!(status(cx).1, 1, "prefetch is due after eight active seconds");
     }
 }
 
@@ -3252,6 +3251,25 @@ pub(crate) fn merge_playlist_window(queue: &mut Vec<VideoItem>, pos: &mut Option
     let later = window.iter().skip_while(|v| v.id != current).skip(1).filter(|v| !known.contains(&v.id)).cloned();
     queue.extend(later.collect::<Vec<_>>());
     false
+}
+
+pub(crate) fn merge_owned_playlist_window(
+    player: &mut Player,
+    page: EntityId,
+    window: &[VideoItem],
+    current: &str,
+    cx: &mut Context<Player>,
+) {
+    if !player.owns_watch_page(page) {
+        return;
+    }
+    let queue_serial_before = player.queue_serial();
+    if merge_playlist_window(&mut player.queue, &mut player.queue_pos, window, current) {
+        player.on_queue_replaced();
+    }
+    // Only the owning watch page's response may associate a continuation with
+    // the playlist when the stream lookup failed before the queue existed.
+    player.on_playlist_queue_merged(current, queue_serial_before, cx);
 }
 
 #[cfg(test)]
