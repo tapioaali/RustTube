@@ -5,7 +5,7 @@ use super::*;
 use crate::api::innertube;
 use crate::api::{auth, types::{PlaylistItem, VideoItem}};
 use crate::player::controller::{
-    KeyboardFeedback, Player, RestoredLaunchPolicy, new_tab_player, player, set_active_player, tab_players,
+    KeyboardFeedback, Player, RestoredLaunchPolicy, WatchQueueOpen, new_tab_player, player, set_active_player, tab_players,
 };
 use crate::player::view::PlayerView;
 use crate::store;
@@ -930,10 +930,23 @@ pub(crate) fn navigate_in_current_tab(route: Route, window: &mut Window, cx: &mu
 }
 
 /// Explicit playback / automatic continuation navigation (autoplay next,
-/// player Next/Previous, playlist Play all/Shuffle). Never held by play-on-open.
+/// player Next/Previous). Never held by play-on-open.
 pub(crate) fn navigate_playing(route: Route, window: &mut Window, cx: &mut App) {
+    navigate_with_playback_intent(route, PlaybackIntent::ExplicitPlay, window, cx);
+}
+
+/// Opens the first item of the queue just installed by playlist Play or Shuffle.
+pub(crate) fn navigate_playlist_playing(route: Route, window: &mut Window, cx: &mut App) {
+    navigate_with_playback_intent(route, PlaybackIntent::PlaylistPlay, window, cx);
+}
+
+pub(crate) fn navigate_following_player(route: Route, window: &mut Window, cx: &mut App) {
+    navigate_with_playback_intent(route, PlaybackIntent::FollowPlayer, window, cx);
+}
+
+fn navigate_with_playback_intent(route: Route, intent: PlaybackIntent, window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
-        app.update(cx, |a, cx| a.go_inner(route, false, PlaybackIntent::ExplicitPlay, window, cx));
+        app.update(cx, |a, cx| a.go_inner(route, false, intent, window, cx));
     }
 }
 
@@ -967,7 +980,7 @@ pub(crate) fn return_to_player_tab(route: Route, player: &Entity<Player>, window
         }
         // Returning to an already-playing video (mini player / PiP) is not a new
         // ordinary open, so it must not create a pending placeholder.
-        a.go_inner(route, false, PlaybackIntent::ExplicitPlay, window, cx);
+        a.go_inner(route, false, PlaybackIntent::FollowPlayer, window, cx);
     });
 }
 
@@ -1603,6 +1616,9 @@ pub fn confirm(title: &str, body: &str, confirm: &str, window: &mut Window, cx: 
 pub(crate) enum PlaybackIntent {
     Ordinary,
     ExplicitPlay,
+    PlaylistPlay,
+    /// Reopen the current media and its queue from an existing player view.
+    FollowPlayer,
 }
 
 /// What an ordinary Watch route open should do under the `#159` preference.
@@ -1643,7 +1659,7 @@ pub(crate) enum InertKind {
 }
 
 fn ordinary_open_mode(mode: store::VideoOpenMode, intent: PlaybackIntent) -> OrdinaryOpenMode {
-    if intent == PlaybackIntent::ExplicitPlay {
+    if intent != PlaybackIntent::Ordinary {
         return OrdinaryOpenMode::Play;
     }
     match mode {
@@ -1667,7 +1683,7 @@ fn watch_open_inert(
     intent: PlaybackIntent,
     key: impl FnOnce() -> String,
 ) -> Option<InertTab> {
-    if !matches!(route, Route::Watch { .. }) || intent == PlaybackIntent::ExplicitPlay {
+    if !matches!(route, Route::Watch { .. }) || intent != PlaybackIntent::Ordinary {
         return None;
     }
     // While the restore prompt is unresolved every mode keeps the #148/#150 inert
@@ -2932,6 +2948,17 @@ impl AppView {
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // A YouTube link passed on the command line opens directly.
+        let start = route_from_link(&std::env::args().nth(1).unwrap_or_default())
+            .unwrap_or_else(|| match store::settings_snapshot().start_page.as_str() {
+                "subscriptions" => Route::Subscriptions,
+                "history" => Route::History,
+                _ => Route::Home,
+            });
+        Self::new_at_route(start, window, cx)
+    }
+
+    pub(crate) fn new_at_route(start: Route, window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::idle_inhibit::set_main_window(cx, window);
         cx.set_global(AppHandle(cx.entity().downgrade()));
         let sidebar_open = store::kv_get("sidebar_open").and_then(|s| s.parse().ok()).unwrap_or(true);
@@ -3091,13 +3118,6 @@ impl AppView {
         cx.set_global(crate::ui::slot::PlayerSlot::default());
         cx.set_global(crate::ui::slot::MiniSlot::default());
         cx.set_global(crate::ui::slot::PageClip::default());
-        // a YouTube link passed on the command line opens directly
-        let arg_route = route_from_link(&std::env::args().nth(1).unwrap_or_default());
-        let start = arg_route.unwrap_or_else(|| match store::settings_snapshot().start_page.as_str() {
-            "subscriptions" => Route::Subscriptions,
-            "history" => Route::History,
-            _ => Route::Home,
-        });
         let loaded_session = store::session_snapshot_loaded();
         let session_writes_allowed = loaded_session.writes_allowed();
         let session_pending = loaded_session.offerable().cloned();
@@ -5330,7 +5350,7 @@ impl AppView {
             let t = player(cx).read(cx).time;
             self.route = Route::Watch { id, playlist, start: Some(t) };
         }
-        self.page = build_page(&self.route, window, cx);
+        self.page = build_page_from_player(&self.route, WatchQueueOpen::FollowPlayer, window, cx);
         cx.notify();
     }
 
@@ -5986,7 +6006,7 @@ impl AppView {
                         Route::Watch { id: v.id, playlist: None, start: None }
                     };
                     // returns to the video already playing in the mini player
-                    self.go_inner(route, false, PlaybackIntent::ExplicitPlay, window, cx);
+                    self.go_inner(route, false, PlaybackIntent::FollowPlayer, window, cx);
                 }
             }
             ("n", true) => play_next(window, cx),
@@ -6742,7 +6762,7 @@ impl AppView {
                                 Route::Watch { id: id.clone(), playlist: None, start: None }
                             };
                             // this returns to the video already playing in the mini player
-                            this.go_inner(route, false, PlaybackIntent::ExplicitPlay, window, cx)
+                            this.go_inner(route, false, PlaybackIntent::FollowPlayer, window, cx)
                         }))
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.text).truncate().child(video.title.clone()))
                         .child(div().text_xs().text_color(p.text2).truncate().child(video.channel_name.clone())),
@@ -7441,7 +7461,7 @@ impl Render for AppView {
                 if let Route::Watch { id: cur, playlist, .. } = &self.route {
                     if *cur != id {
                         let r = Route::Watch { id, playlist: playlist.clone(), start: None };
-                        let page = build_page(&r, window, cx);
+                        let page = build_page_from_player(&r, WatchQueueOpen::FollowPlayer, window, cx);
                         let old = std::mem::replace(&mut self.route, r);
                         let old_page = std::mem::replace(&mut self.page, page);
                         self.history.push(HistoryEntry { route: old, page: old_page, inert: None });
@@ -7813,8 +7833,17 @@ fn build_page_resumed(
     match route {
         Route::Watch { id, playlist, start } => cx
             .new(|cx| {
-                watch::WatchPage::new_with_resume(id.clone(), playlist.clone(), *start, initially_paused, resume, window, cx)
+                watch::WatchPage::new_with_resume(id.clone(), playlist.clone(), *start, initially_paused, resume, WatchQueueOpen::Route, window, cx)
             })
+            .into(),
+        _ => build_page(route, window, cx),
+    }
+}
+
+fn build_page_from_player(route: &Route, queue_open: WatchQueueOpen, window: &mut Window, cx: &mut App) -> AnyView {
+    match route {
+        Route::Watch { id, playlist, start } => cx
+            .new(|cx| watch::WatchPage::new_with_resume(id.clone(), playlist.clone(), *start, false, None, queue_open, window, cx))
             .into(),
         _ => build_page(route, window, cx),
     }
@@ -7831,10 +7860,13 @@ fn build_page_for_open(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyView {
-    if route_open_mode(route, mode, intent) == OrdinaryOpenMode::PausedPage {
-        build_page_with_pause(route, true, window, cx)
-    } else {
-        build_page(route, window, cx)
+    match intent {
+        PlaybackIntent::FollowPlayer => build_page_from_player(route, WatchQueueOpen::FollowPlayer, window, cx),
+        PlaybackIntent::PlaylistPlay => build_page_from_player(route, WatchQueueOpen::PlaylistPlay, window, cx),
+        _ if route_open_mode(route, mode, intent) == OrdinaryOpenMode::PausedPage => {
+            build_page_with_pause(route, true, window, cx)
+        }
+        _ => build_page(route, window, cx),
     }
 }
 

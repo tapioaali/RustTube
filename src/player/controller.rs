@@ -375,7 +375,6 @@ pub struct Player {
     /// waits for explicit Play, then consumed to schedule the delayed skip.
     unavailable_skip: UnavailableSkipState,
     watch_launch: Option<WatchLaunch>,
-    playlist_launch_queue: Option<u64>,
     /// Launch offset for the current load's in-flight stream lookup. A same-video
     /// paused takeover or explicit prepared seek updates it so a still-pending
     /// metadata callback resolves the latest authoritative position instead of the
@@ -653,7 +652,6 @@ impl Player {
             prepared_paused: false,
             unavailable_skip: UnavailableSkipState::default(),
             watch_launch: None,
-            playlist_launch_queue: None,
             pending_start: None,
             checkpoint_owner: NEXT_CHECKPOINT_OWNER.fetch_add(1, AtomicOrdering::Relaxed),
             checkpoint_baseline: None,
@@ -1489,8 +1487,6 @@ impl Player {
     ) {
         self.queue_serial += 1;
         let serial = self.queue_serial;
-        // The playlist page installs this destination queue before navigation.
-        self.playlist_launch_queue = Some(serial);
         self.queue = videos;
         self.queue_pos = Some(start_idx);
         self.queue_shuffle = shuffle;
@@ -1902,6 +1898,11 @@ impl Player {
         self.prepared_paused
     }
 
+    #[cfg(test)]
+    pub(crate) fn disable_engine_for_test(&mut self) {
+        self.test_disable_engine = true;
+    }
+
     /// Restored launch policy a displaced/evicted restored tab must carry back.
     pub(crate) fn tab_restored_policy(&self) -> Option<RestoredLaunchPolicy> {
         restored_policy_for(self.restored_launch, self.restored_start, self.restored_replay_at_end)
@@ -2014,23 +2015,31 @@ impl Player {
         playlist: Option<&str>,
         local_queue: Option<&[VideoItem]>,
         reused: bool,
+        queue_open: WatchQueueOpen,
         cx: &mut Context<Self>,
     ) {
         let Some(video) = self.video.as_ref().map(|video| video.id.clone()) else { return };
-        let destination_queue_installed = self.playlist_launch_queue.take() == Some(self.queue_serial)
-            && self.queue_pos.and_then(|pos| self.queue.get(pos)).is_some_and(|entry| entry.id == video);
         let previous = self.watch_launch.replace(WatchLaunch {
             page,
             video: video.clone(),
             playlist: playlist.map(str::to_owned),
         });
-        let Some(previous) = previous.filter(|old| reused && old.page != page && old.video == video) else {
+        if !reused
+            || previous.as_ref().is_some_and(|old| {
+                old.page == page || (queue_open == WatchQueueOpen::FollowPlayer && old.video != video)
+            })
+        {
             return;
-        };
+        }
         self.unavailable_skip.launch += 1;
         self.unavailable_skip.pending = None;
-        if previous.playlist.as_deref() != playlist && !destination_queue_installed {
-            // A different playlist's window must not extend the outgoing queue.
+        let playlist_changed = previous.as_ref().is_some_and(|old| old.playlist.as_deref() != playlist);
+        // A standalone route cannot identify the outgoing queue by playlist ID.
+        // Shuffled playlists have no list parameter, and a restored queue may
+        // no longer carry its shuffle flag. Keep anonymous queues only when
+        // following the player or starting an explicitly installed queue.
+        let anonymous_queue = playlist.is_none() && !self.queue.is_empty();
+        if queue_open == WatchQueueOpen::Route && (playlist_changed || anonymous_queue) {
             if let Some(items) = local_queue {
                 self.replace_queue(items.to_vec(), items.iter().position(|v| v.id == video));
             } else {
@@ -2041,6 +2050,16 @@ impl Player {
             // Associate a fresh continuation against the destination's queue,
             // or wait for its own playlist response if the queue is still empty.
             self.skip_unavailable(cx);
+        }
+        if queue_open == WatchQueueOpen::PlaylistPlay && (self.paused || self.prepared_paused || self.eof) {
+            // Playlist Play installed the destination queue before navigation.
+            // Release the pause after adopting the failure so any delayed skip
+            // belongs to the new queue.
+            if self.eof {
+                self.toggle_pause(cx);
+            } else {
+                self.set_paused(false, cx);
+            }
         }
         cx.notify();
     }
@@ -4301,6 +4320,13 @@ fn reused_report_retirement(outgoing_started: bool) -> ReusedReportRetirement {
 
 const UNAVAILABLE_SKIP_DELAY: Duration = Duration::from_secs(3);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchQueueOpen {
+    Route,
+    FollowPlayer,
+    PlaylistPlay,
+}
+
 struct WatchLaunch {
     page: EntityId,
     video: String,
@@ -5917,9 +5943,9 @@ mod paused_page_restore_tests {
 
 #[cfg(test)]
 mod paused_page_transport_tests {
-    use super::{Player, UNAVAILABLE_SKIP_DELAY, extend_queue};
+    use super::{Player, UNAVAILABLE_SKIP_DELAY, WatchQueueOpen, extend_queue};
     use crate::api::types::VideoItem;
-    use crate::ui::pages::watch::merge_owned_playlist_window;
+    use crate::ui::pages::watch::{SkipWatchDetails, WatchPage, merge_owned_playlist_window};
     use gpui_kit::{AppContext, Entity, TestAppContext};
     use std::time::Duration;
 
@@ -6138,14 +6164,14 @@ mod paused_page_transport_tests {
                 p.video = Some(video(failed));
                 p.paused = true;
                 p.prepared_paused = true;
-                p.claim_watch_page(source.entity_id(), Some("playlist-a"), None, false, cx);
+                p.claim_watch_page(source.entity_id(), Some("playlist-a"), None, false, WatchQueueOpen::Route, cx);
                 p.skip_unavailable(cx);
                 p.error = Some("Video unavailable".into());
                 assert!(p.unavailable_skip.pending().unwrap().awaiting_queue);
 
                 let load = p.load_serial;
                 p.prepare_reused_paused_page(None, cx);
-                p.claim_watch_page(destination.entity_id(), Some("playlist-b"), None, true, cx);
+                p.claim_watch_page(destination.entity_id(), Some("playlist-b"), None, true, WatchQueueOpen::Route, cx);
                 assert_eq!(p.load_serial, load, "the failed media load is reused");
                 merge_owned_playlist_window(p, source.entity_id(), &[video(failed), video("next-a")], failed, cx);
                 assert!(p.queue.is_empty(), "the outgoing response cannot replace the destination queue");
@@ -6177,7 +6203,7 @@ mod paused_page_transport_tests {
             let source = cx.new(|_| ());
             let destination = cx.new(|_| ());
             player.update(cx, |p, cx| {
-                p.claim_watch_page(source.entity_id(), Some("same-playlist"), None, false, cx);
+                p.claim_watch_page(source.entity_id(), Some("same-playlist"), None, false, WatchQueueOpen::Route, cx);
                 p.toggle_pause(cx);
             });
             (source, destination)
@@ -6191,7 +6217,7 @@ mod paused_page_transport_tests {
                 let load = p.load_serial;
                 let queue = p.queue_serial;
                 p.prepare_reused_paused_page(None, cx);
-                p.claim_watch_page(destination.entity_id(), Some("same-playlist"), None, true, cx);
+                p.claim_watch_page(destination.entity_id(), Some("same-playlist"), None, true, WatchQueueOpen::Route, cx);
                 assert_eq!((p.load_serial, p.queue_serial), (load, queue), "only logical ownership changed");
                 assert!(p.prepared_paused);
                 p.toggle_pause(cx);
@@ -6211,17 +6237,67 @@ mod paused_page_transport_tests {
             let source = cx.new(|_| ());
             let destination = cx.new(|_| ());
             player.update(cx, |p, cx| {
-                p.claim_watch_page(source.entity_id(), Some("playlist-a"), None, false, cx);
+                p.claim_watch_page(source.entity_id(), Some("playlist-a"), None, false, WatchQueueOpen::Route, cx);
                 p.set_playlist_queue(vec![video(failed), video("destination-next")], 0, None, false, false, cx);
                 let queue = p.queue_serial;
-                p.claim_watch_page(destination.entity_id(), Some("playlist-b"), None, true, cx);
+                p.claim_watch_page(destination.entity_id(), Some("playlist-b"), None, true, WatchQueueOpen::PlaylistPlay, cx);
                 assert_eq!(p.queue_serial, queue);
                 assert_eq!(p.queue[1].id, "destination-next");
-                p.toggle_pause(cx);
+                assert!(!p.prepared_paused);
             });
         });
         cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
         assert_eq!(state(&player, cx).1.as_deref(), Some("destination-next"));
+    }
+
+    #[gpui_kit::test]
+    fn standalone_watch_takeover_cannot_skip_into_the_outgoing_shuffle(cx: &mut TestAppContext) {
+        let failed = "failed-shuffled";
+        let player = cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::init(cx);
+            crate::ui::music::init(cx);
+            cx.set_global(SkipWatchDetails);
+            let player = super::player(cx);
+            player.update(cx, |p, cx| {
+                p.foreground = false;
+                p.test_disable_engine = true;
+                p.set_playlist_queue(vec![video(failed), video("shuffled-next")], 0, None, false, true, cx);
+                p.play_paused(video(failed), None, cx);
+            });
+            player
+        });
+        let cx_window = cx.add_empty_window();
+        cx_window.update(|window, cx| {
+            let shuffled = cx.new(|cx| {
+                WatchPage::new_with_resume(failed.into(), None, None, false, None, WatchQueueOpen::PlaylistPlay, window, cx)
+            });
+            player.update(cx, |p, cx| {
+                assert!(p.owns_watch_page(shuffled.entity_id()));
+                assert!(p.queue_shuffle);
+                p.error = Some("Video unavailable".into());
+                p.skip_unavailable(cx);
+            });
+            // A rebuild that follows the player keeps the shuffled queue.
+            let rebuilt = cx.new(|cx| {
+                WatchPage::new_with_resume(failed.into(), None, None, false, None, WatchQueueOpen::FollowPlayer, window, cx)
+            });
+            assert!(player.read(cx).owns_watch_page(rebuilt.entity_id()));
+            assert!(player.read(cx).queue_shuffle);
+            assert_eq!(player.read(cx).queue.len(), 2);
+
+            let standalone = cx.new(|cx| {
+                WatchPage::new_with_resume(failed.into(), None, None, true, None, WatchQueueOpen::Route, window, cx)
+            });
+            player.update(cx, |p, cx| {
+                assert!(p.owns_watch_page(standalone.entity_id()));
+                assert!(p.prepared_paused);
+                assert!(p.queue.is_empty());
+                p.toggle_pause(cx);
+            });
+        });
+        cx.background_executor.advance_clock(UNAVAILABLE_SKIP_DELAY);
+        assert_eq!(state(&player, cx), (None, Some(failed.into()), true, false));
     }
 
     #[gpui_kit::test]

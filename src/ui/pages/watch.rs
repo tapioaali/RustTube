@@ -3,7 +3,7 @@ use crate::i18n::{t as translate, tf};
 use crate::api::json::compact_number;
 use crate::api::services::{self, Votes};
 use crate::api::types::*;
-use crate::player::controller::{Player, PlayerEvent, RestoredLaunchPolicy, player};
+use crate::player::controller::{Player, PlayerEvent, RestoredLaunchPolicy, WatchQueueOpen, player};
 use crate::store;
 use crate::ui::app::{Route, UiState, navigate, open_in_new_tab, open_menu};
 use crate::ui::cards::*;
@@ -140,6 +140,13 @@ fn comment_window(count: usize, heights: &[f32], list_top: Option<f32>, vp_top: 
     (start, end, top_h, bottom_h)
 }
 static CHAPTERS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Headless transport tests exercise real Watch construction without fetching metadata.
+#[cfg(test)]
+pub(crate) struct SkipWatchDetails;
+
+#[cfg(test)]
+impl Global for SkipWatchDetails {}
 
 /// How constructing a watch page initializes the player for the routed video (#159).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,18 +400,7 @@ impl WatchPage {
     }
 
     pub fn new(id: String, playlist_id: Option<String>, start: Option<f64>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_with_pause(id, playlist_id, start, false, window, cx)
-    }
-
-    pub(crate) fn new_with_pause(
-        id: String,
-        playlist_id: Option<String>,
-        start: Option<f64>,
-        initially_paused: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::new_with_resume(id, playlist_id, start, initially_paused, None, window, cx)
+        Self::new_with_resume(id, playlist_id, start, false, None, WatchQueueOpen::Route, window, cx)
     }
 
     pub(crate) fn new_with_resume(
@@ -413,6 +409,7 @@ impl WatchPage {
         start: Option<f64>,
         initially_paused: bool,
         resume: Option<WatchResume>,
+        queue_open: WatchQueueOpen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -508,7 +505,7 @@ impl WatchPage {
         let page = cx.entity_id();
         let local_queue = local_playlist.as_ref().map(|(_, _, items)| items.as_slice());
         pl.update(cx, |p, cx| {
-            p.claim_watch_page(page, playlist_id.as_deref(), local_queue, reused, cx);
+            p.claim_watch_page(page, playlist_id.as_deref(), local_queue, reused, queue_open, cx);
         });
         let (queue_scroll, queue_scrolled_to) = {
             let scroll = ScrollHandle::new();
@@ -851,7 +848,7 @@ impl WatchPage {
         if !p.owns_watch_page(page) && p.video.as_ref().is_some_and(|video| video.id == self.id) {
             let local_queue = self.local_playlist.as_ref().map(|(_, _, items)| items.as_slice());
             self.player.update(cx, |p, cx| {
-                p.claim_watch_page(page, self.playlist_id.as_deref(), local_queue, true, cx);
+                p.claim_watch_page(page, self.playlist_id.as_deref(), local_queue, true, WatchQueueOpen::Route, cx);
                 if let Load::Ready(info) = &self.info
                     && let Some(playlist) = &info.playlist
                     && !playlist.items.is_empty()
@@ -866,6 +863,10 @@ impl WatchPage {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if cx.try_global::<SkipWatchDetails>().is_some() {
+            return;
+        }
         let id = self.id.clone();
         let pid = self.playlist_id.clone().filter(|p| !p.starts_with("local:"));
         let page = cx.entity_id();

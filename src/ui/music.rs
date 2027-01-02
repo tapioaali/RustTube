@@ -7,7 +7,7 @@ use crate::i18n::t as translate;
 use crate::player::controller::{Player, PlayerHandle, player};
 use crate::player::view::{chapter_spans, hovered_sb_categories, sb_segment_bg, visible_sb_spans};
 use crate::store;
-use crate::ui::app::{Route, navigate_playing};
+use crate::ui::app::{Route, navigate_following_player};
 use crate::ui::{icon, pal, toast_with_actions};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -570,7 +570,7 @@ impl Render for MusicBar {
             .on_click(move |_, window, cx| {
                 let playlist = state(cx).playlist;
                 // returning to the song already playing in music mode
-                navigate_playing(Route::Watch { id: open_id.clone(), playlist, start: None }, window, cx);
+                navigate_following_player(Route::Watch { id: open_id.clone(), playlist, start: None }, window, cx);
             })
             .child(div().size(px(48.)).flex_none().rounded_md().overflow_hidden().bg(p.surface2).child(cover(&id, px(6.))))
             .child(
@@ -677,7 +677,7 @@ impl Render for MusicBar {
                 } else {
                     let playlist = state(cx).playlist;
                     // showing the already-playing song's watch page
-                    navigate_playing(Route::Watch { id: expand_id.clone(), playlist, start: None }, window, cx);
+                    navigate_following_player(Route::Watch { id: expand_id.clone(), playlist, start: None }, window, cx);
                 }
             }))
             .child(button("music-exit", "x", px(16.), p.text3, cx).on_click(|_, _, cx| set(false, cx)));
