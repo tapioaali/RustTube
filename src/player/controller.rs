@@ -1564,6 +1564,15 @@ impl Player {
         cx.notify();
     }
 
+    pub(crate) fn detach_watch_queue(&mut self, cx: &mut Context<Self>) {
+        self.unavailable_skip.pending = None;
+        if !self.queue.is_empty() {
+            // Bump the queue generation so delayed skips and playlist pagination
+            // scheduled under its old ownership cannot affect standalone playback.
+            self.clear_queue(cx);
+        }
+    }
+
     /// Drops watched videos (90% played, see `store::is_watched`) from the
     /// queue, keeping the one that is playing. Returns how many were removed.
     pub fn remove_watched(&mut self, watched: &HashSet<String>, cx: &mut Context<Self>) -> usize {
@@ -1901,6 +1910,12 @@ impl Player {
     #[cfg(test)]
     pub(crate) fn disable_engine_for_test(&mut self) {
         self.test_disable_engine = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_unavailable_for_test(&mut self, cx: &mut Context<Self>) {
+        self.error = Some("Video unavailable".into());
+        self.skip_unavailable(cx);
     }
 
     /// Restored launch policy a displaced/evicted restored tab must carry back.

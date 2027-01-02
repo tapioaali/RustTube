@@ -923,6 +923,12 @@ pub fn navigate(route: Route, window: &mut Window, cx: &mut App) {
     navigate_in_current_tab(route, window, cx);
 }
 
+pub(crate) fn navigate_external_link(link: &str, window: &mut Window, cx: &mut App) {
+    if let Some(route) = route_from_link(link) {
+        navigate_in_current_tab(route, window, cx);
+    }
+}
+
 pub(crate) fn navigate_in_current_tab(route: Route, window: &mut Window, cx: &mut App) {
     if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
         app.update(cx, |a, cx| a.go(route, window, cx));
@@ -2165,6 +2171,114 @@ impl Tab {
 /// engines are bounded separately by MAX_BACKGROUND_PLAYERS.
 const MAX_TABS: usize = 64;
 const MAX_BACKGROUND_PLAYERS: usize = 2;
+
+#[cfg(test)]
+mod watch_queue_navigation_tests {
+    use super::{AppView, Route, navigate_external_link, navigate_playlist_playing, route_from_link};
+    use crate::api::types::VideoItem;
+    use crate::player::controller::{Player, player};
+    use crate::store;
+    use crate::ui::{Pal, pages::watch};
+    use gpui_kit::{App, AppContext, Entity, TestAppContext, Window};
+    use std::time::Duration;
+
+    fn test_app(window: &mut Window, cx: &mut App) -> Entity<AppView> {
+        gpui_kit::init(cx);
+        crate::player::preview::init(cx);
+        crate::player::controller::init(cx);
+        cx.set_global(Pal::new(true, store::settings_snapshot().accent));
+        cx.set_global(watch::SkipWatchDetails);
+        cx.new(|cx| {
+            let mut app = AppView::new_at_route(Route::LocalPlaylist(0), window, cx);
+            app.session_writes_allowed = false;
+            app
+        })
+    }
+
+    fn video(id: &str) -> VideoItem {
+        VideoItem { id: id.into(), ..Default::default() }
+    }
+
+    fn shuffle(ids: &[&str], window: &mut Window, cx: &mut App) -> (Entity<Player>, Route) {
+        let playback = player(cx);
+        playback.update(cx, |p, cx| {
+            p.disable_engine_for_test();
+            p.set_playlist_queue(ids.iter().map(|id| video(id)).collect(), 0, None, false, true, cx);
+            p.play_paused(video(ids[0]), None, cx);
+        });
+        let route = Route::Watch { id: ids[0].into(), playlist: None, start: None };
+        navigate_playlist_playing(route.clone(), window, cx);
+        assert!(!playback.read(cx).paused);
+        (playback, route)
+    }
+
+    #[gpui_kit::test]
+    fn activating_an_advanced_background_watch_follows_its_live_shuffle(cx: &mut TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let app = test_app(window, cx);
+            let (background, first_route) = shuffle(&["background-a", "background-b", "background-c"], window, cx);
+            let tab = app.update(cx, |app, cx| {
+                let tab = app.active_tab;
+                app.independent_tab_playback = true;
+                app.tabs[tab].player = Some(background.clone());
+                app.new_tab(Route::LocalPlaylist(1), true, window, cx);
+                assert_ne!(player(cx), background);
+                tab
+            });
+            background.update(cx, |p, cx| p.play_queue_index(1, cx));
+            assert!(!background.read(cx).paused);
+            assert_eq!(app.read(cx).tabs[tab].route, first_route);
+
+            app.update(cx, |app, cx| {
+                app.switch_tab_with_mode(tab, store::VideoOpenMode::PausedPage, window, cx);
+            });
+
+            let app = app.read(cx);
+            assert_eq!(app.route, Route::Watch { id: "background-b".into(), playlist: None, start: None });
+            assert_eq!(player(cx), background);
+            let p = background.read(cx);
+            assert!(p.owns_watch_page(app.page.entity_id()));
+            assert_eq!(p.queue_pos, Some(1));
+            assert_eq!(p.queue.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["background-a", "background-b", "background-c"]);
+            assert!(!p.paused);
+            assert!(!p.tab_prepared_paused());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_identical_running_instance_link_detaches_the_shuffle_and_its_armed_skip(cx: &mut TestAppContext) {
+        const FIRST: &str = "queueTest01";
+        const LINK: &str = "https://youtu.be/queueTest01";
+        let cx = cx.add_empty_window();
+        let (app, playback, route) = cx.update(|window, cx| {
+            let app = test_app(window, cx);
+            let (playback, route) = shuffle(&[FIRST, "queueTest02"], window, cx);
+            assert_eq!(app.read(cx).route, route_from_link(LINK).unwrap());
+            playback.update(cx, |p, cx| p.mark_unavailable_for_test(cx));
+            (app, playback, route)
+        });
+
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.update(|window, cx| {
+            assert_eq!(playback.read(cx).queue_pos, Some(0));
+            let page = app.read(cx).page.entity_id();
+            navigate_external_link(LINK, window, cx);
+            assert_eq!(app.read(cx).route, route);
+            assert_eq!(app.read(cx).page.entity_id(), page);
+            let p = playback.read(cx);
+            assert!(p.queue.is_empty());
+            assert!(!p.paused);
+        });
+
+        cx.background_executor.advance_clock(Duration::from_secs(3));
+        cx.update(|_, cx| {
+            let p = playback.read(cx);
+            assert_eq!(p.video.as_ref().map(|v| v.id.as_str()), Some(FIRST));
+            assert_eq!(p.queue_pos, None);
+            assert!(p.error.is_some());
+        });
+    }
+}
 
 #[cfg(all(test, windows))]
 mod tab_playback_smoke {
@@ -4358,6 +4472,16 @@ impl AppView {
         crate::ui::image_cache::on_navigate(cx);
         self.drawer_open = false;
         if route == self.route {
+            if let Route::Watch { id, playlist: None, .. } = &route {
+                if intent == PlaybackIntent::Ordinary && self.inert.is_none() {
+                    let active = player(cx);
+                    if active.read(cx).video.as_ref().is_some_and(|video| &video.id == id) {
+                        // Shuffle has the same route as a plain link. Reuse the
+                        // page and media, but let the standalone open own the queue.
+                        active.update(cx, |p, cx| p.detach_watch_queue(cx));
+                    }
+                }
+            }
             // re-navigating to the same place refreshes it (like clicking Home again)
             if !matches!(route, Route::Watch { .. }) {
                 crate::ui::slot::clear_slot(cx);
@@ -4531,10 +4655,19 @@ impl AppView {
     }
 
     pub fn switch_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_tab_with_mode(index, store::settings_snapshot().video_open_mode, window, cx);
+    }
+
+    fn switch_tab_with_mode(
+        &mut self,
+        index: usize,
+        open_mode: store::VideoOpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if index >= self.tabs.len() || index == self.active_tab {
             return;
         }
-        let open_mode = store::settings_snapshot().video_open_mode;
         let old_route = self.route.clone();
         let old_was_inert = self.inert.is_some();
         let was_explicit_miniplayer = self.explicit_miniplayer;
@@ -4674,17 +4807,17 @@ impl AppView {
         ) {
             stale = true;
         }
+        let mut following_player = false;
         if self.independent_tab_playback {
-            if stale {
-                if let Some(id) = playing.as_ref() {
-                    self.route = Route::Watch { id: id.clone(), playlist: None, start: None };
-                }
+            if let (true, Some(id), Route::Watch { playlist, .. }) = (stale, playing.as_ref(), &self.route) {
+                self.route = Route::Watch { id: id.clone(), playlist: playlist.clone(), start: None };
+                following_player = true;
             }
             stale |= matches!(&self.route, Route::Shorts(_)) && playing.is_none();
         }
         let mut saved_paused = None;
         let mut resumed = None;
-        if stale {
+        if stale && !following_player {
             // put back this displaced tab's queue, raw saved position (including
             // zero), pause intent and restored launch policy into the first load
             if let Some(restore) = displaced_tab_restore(&self.route, next.playback.as_ref()) {
@@ -4709,7 +4842,9 @@ impl AppView {
                 p
             }
             _ => {
-                if stale && resumed.is_some() {
+                if following_player {
+                    build_page_from_player(&self.route, WatchQueueOpen::FollowPlayer, window, cx)
+                } else if stale && resumed.is_some() {
                     build_page_resumed(&self.route.clone(), prepare_paused, resumed, window, cx)
                 } else if prepare_paused {
                     build_page_with_pause(&self.route.clone(), true, window, cx)
